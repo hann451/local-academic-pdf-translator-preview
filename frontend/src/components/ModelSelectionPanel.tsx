@@ -441,19 +441,19 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
           justifyContent: "space-between",
           alignItems: "center",
           flexWrap: "wrap",
-          gap: "8px",
-          marginBottom: "10px",
+          gap: "var(--space-2)",
+          marginBottom: "var(--space-3)",
         }}
       >
         <div>
-          <strong style={{ fontSize: compact ? "14px" : "15px" }}>
+          <strong style={{ fontSize: compact ? "var(--text-ui)" : "var(--text-h3)" }}>
             翻訳モデル選択・取得・登録管理
           </strong>
           {overview.active_model ? (
             <span
               data-testid="active-model-summary-badge"
               className="badge badge-info"
-              style={{ marginLeft: "8px" }}
+              style={{ marginLeft: "var(--space-2)" }}
             >
               使用中: {overview.active_model.display_name}
             </span>
@@ -461,7 +461,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
             <span
               data-testid="active-model-summary-badge"
               className="badge badge-warning"
-              style={{ marginLeft: "8px" }}
+              style={{ marginLeft: "var(--space-2)" }}
             >
               使用モデル未選択
             </span>
@@ -484,7 +484,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
           role="alert"
           data-testid="model-active-job-lock"
           className="alert alert-warning"
-          style={{ marginBottom: "10px", fontSize: "12px" }}
+          style={{ marginBottom: "var(--space-3)" }}
         >
           <strong>ジョブ実行中ロック:</strong>{" "}
           翻訳ジョブの進行中は使用モデルの切替を行えません。完了または停止後に切り替えてください。
@@ -500,10 +500,10 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
             <div
               data-testid="model-current-server-status"
               className="alert alert-info"
-              style={{ marginBottom: "10px", fontSize: "12px" }}
+              style={{ marginBottom: "var(--space-3)" }}
             >
               <strong>{headingPrefix}</strong>{" "}
-              <span className={`badge ${matchDisplay.badgeClass}`} style={{ marginRight: "6px" }}>
+              <span className={`badge ${matchDisplay.badgeClass}`} style={{ marginRight: "var(--space-2)" }}>
                 {matchDisplay.labelJa}
               </span>
               {matchDisplay.detailJa}
@@ -519,15 +519,15 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 : "model-server-match-banner"
             }
             className={`alert ${matchDisplay.alertClass}`}
-            style={{ marginBottom: "10px", fontSize: "12px" }}
+            style={{ marginBottom: "var(--space-3)" }}
           >
             <strong>{headingPrefix}</strong>{" "}
-            <span className={`badge ${matchDisplay.badgeClass}`} style={{ marginRight: "6px" }}>
+            <span className={`badge ${matchDisplay.badgeClass}`} style={{ marginRight: "var(--space-2)" }}>
               {matchDisplay.labelJa}
             </span>
             {matchDisplay.detailJa}
             {serverMatch.match_status === "mismatch" && (
-              <div style={{ marginTop: "4px" }}>
+              <div style={{ marginTop: "var(--space-1)" }}>
                 <div>
                   選択中: <code>{serverMatch.active_display_name ?? "-"}</code>（
                   <code>{serverMatch.active_file_path ?? "-"}</code>） / サーバー応答側:{" "}
@@ -539,7 +539,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                   （<code>{serverMatch.running_model_path ?? serverMatch.running_model_file ?? "-"}</code>）
                 </div>
                 {onRestartLlamaServer && (
-                  <div style={{ marginTop: "8px", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <div style={{ marginTop: "var(--space-2)", display: "flex", alignItems: "center", gap: "var(--space-2)", flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -565,7 +565,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
           role="alert"
           data-testid="model-panel-error"
           className="alert alert-error"
-          style={{ marginBottom: "10px", fontSize: "12px" }}
+          style={{ marginBottom: "var(--space-3)" }}
         >
           <strong>モデル操作エラー:</strong> {displayError}
         </div>
@@ -574,27 +574,22 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
         <div
           data-testid="model-panel-feedback"
           className="alert alert-info"
-          style={{ marginBottom: "10px", fontSize: "12px" }}
+          style={{ marginBottom: "var(--space-3)" }}
         >
           {actionMessage}
         </div>
       )}
 
       {/* Registered Models Section */}
-      <div style={{ marginBottom: "14px" }}>
-        <div style={{ fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
+      <div style={{ marginBottom: "var(--space-4)" }}>
+        <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
           登録済みローカルモデル一覧（複数保持・即時切替可能）
         </div>
         {overview.registered.length === 0 ? (
           <div
             data-testid="registered-models-empty"
-            style={{
-              padding: "10px",
-              border: "1px dashed #cbd5e1",
-              borderRadius: "6px",
-              fontSize: "12px",
-              color: "#475569",
-            }}
+            className="subpanel-subtle text-ui"
+            style={{ borderStyle: "dashed" }}
           >
             登録済みモデルはありません。下から公式モデルをダウンロードするか、手元の GGUF
             ファイルを参照登録してください。
@@ -602,7 +597,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
         ) : (
           <div
             data-testid="registered-models-list"
-            style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+            style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}
           >
             {overview.registered.map((reg) => {
               const isActive = reg.registration_id === overview.active_model_id;
@@ -618,13 +613,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 <div
                   key={reg.registration_id}
                   data-testid={`registered-model-item-${reg.registration_id}`}
-                  style={{
-                    padding: "10px",
-                    border: isActive ? "2px solid #2563eb" : "1px solid #cbd5e1",
-                    borderRadius: "6px",
-                    backgroundColor: isActive ? "#eff6ff" : "#ffffff",
-                    fontSize: "12px",
-                  }}
+                  className={`selectable-item${isActive ? " is-selected" : ""} text-ui`}
+                  style={{ cursor: "default" }}
                 >
                   <div
                     style={{
@@ -632,10 +622,10 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                       justifyContent: "space-between",
                       alignItems: "center",
                       flexWrap: "wrap",
-                      gap: "6px",
+                      gap: "var(--space-2)",
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", flexWrap: "wrap" }}>
                       <strong>{reg.display_name}</strong>
                       {isActive && (
                         <span
@@ -645,7 +635,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                           使用中
                         </span>
                       )}
-                      <span style={{ color: "#475569", fontSize: "11px" }}>
+                      <span className="text-meta">
                         過去の検証実績:
                       </span>
                       <span
@@ -660,7 +650,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                         {SOURCE_TYPE_LABELS[reg.source_type]}
                       </span>
                     </div>
-                    <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
@@ -705,19 +695,20 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div style={{ marginTop: "4px", color: "#475569", wordBreak: "break-all" }}>
+                  <div className="text-meta" style={{ marginTop: "var(--space-1)", wordBreak: "break-all" }}>
                     ファイル: <code>{reg.file_path}</code> （
                     {formatBytesHuman(reg.file_size_bytes)} / SHA-256:{" "}
                     <code>{reg.measured_sha256 ? reg.measured_sha256.slice(0, 12) : "未計測"}</code>）
                   </div>
                   <div
                     data-testid={`verification-detail-${reg.registration_id}`}
-                    style={{ marginTop: "2px", color: "#475569", fontSize: "11px" }}
+                    className="text-meta"
+                    style={{ marginTop: "2px" }}
                   >
                     {verInfo.detailText}
                   </div>
                   {reg.verification.validation_error && (
-                    <div style={{ marginTop: "4px", color: "#b91c1c" }}>
+                    <div className="field-error">
                       {reg.verification.validation_error}
                     </div>
                   )}
@@ -729,19 +720,12 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       </div>
 
       {/* Add / Provision Model From Catalog or Local File */}
-      <div
-        style={{
-          padding: "12px",
-          border: "1px solid #cbd5e1",
-          borderRadius: "6px",
-          backgroundColor: "#f8fafc",
-        }}
-      >
-        <div style={{ fontWeight: 600, fontSize: "13px", marginBottom: "8px" }}>
+      <div className="subpanel-subtle">
+        <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
           新しいモデルを導入・追加登録（ダウンロード または 手元ファイルの参照登録）
         </div>
 
-        <div className="form-group" style={{ marginBottom: "8px" }}>
+        <div className="form-group" style={{ marginBottom: "var(--space-2)" }}>
           <label className="form-label" htmlFor="catalog-model-select">
             カタログからモデルを選択
           </label>
@@ -777,16 +761,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
         {selectedCatalog && (
           <div
             data-testid="selected-catalog-details"
-            style={{
-              padding: "8px 10px",
-              backgroundColor: "#ffffff",
-              border: "1px solid #e2e8f0",
-              borderRadius: "6px",
-              fontSize: "12px",
-              color: "#334155",
-              marginBottom: "8px",
-              lineHeight: 1.5,
-            }}
+            className="subpanel text-ui"
+            style={{ marginBottom: "var(--space-2)" }}
           >
             <div>
               <strong>サイズ / 保存予定先:</strong> {formatBytesHuman(selectedCatalog.known_size_bytes)}{" "}
@@ -807,13 +783,14 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
 
         {selectedCatalog?.license.requires_agreement && (
           <label
+            className="text-ui"
             style={{
               display: "flex",
               alignItems: "flex-start",
-              gap: "8px",
-              fontSize: "12px",
-              marginBottom: "10px",
+              gap: "var(--space-2)",
+              marginBottom: "var(--space-3)",
               cursor: "pointer",
+              color: "var(--color-text-primary)",
             }}
           >
             <input
@@ -835,10 +812,10 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
         <div
           style={{
             display: "flex",
-            gap: "8px",
+            gap: "var(--space-2)",
             alignItems: "center",
             flexWrap: "wrap",
-            marginBottom: "10px",
+            marginBottom: "var(--space-3)",
           }}
         >
           <button
@@ -881,7 +858,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 ? "alert-success"
                 : "alert-info"
             }`}
-            style={{ marginBottom: "10px", fontSize: "12px" }}
+            style={{ marginBottom: "var(--space-3)" }}
           >
             <div>
               <strong>ダウンロード状態 [{activeDownload.display_name}]:</strong>{" "}
@@ -894,12 +871,12 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
         )}
 
         {/* Local File Registration */}
-        <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: "10px" }}>
+        <div style={{ borderTop: "1px solid var(--color-border-subtle)", paddingTop: "var(--space-3)" }}>
           {relocateTarget && (
             <div
               data-testid="relocate-target-banner"
               className="alert alert-info"
-              style={{ marginBottom: "8px", fontSize: "12px" }}
+              style={{ marginBottom: "var(--space-2)" }}
             >
               <strong>場所の再指定モード:</strong> {relocateTarget.display_name}（旧パス:{" "}
               <code>{relocateTarget.file_path}</code>）の新しい場所を指定してください。{" "}
@@ -913,7 +890,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
             </div>
           )}
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" }}>
             <input
               type="text"
               data-testid="local-model-path-input"
@@ -949,8 +926,17 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
             </button>
           </div>
 
-          <div style={{ marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+          <div
+            className="text-ui"
+            style={{
+              marginTop: "var(--space-2)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "var(--space-1)",
+              color: "var(--color-text-primary)",
+            }}
+          >
+            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 data-testid="local-copy-mode-checkbox"
@@ -962,7 +948,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 管理フォルダーへコピーして配置する（OFFの既定値では元ファイルを移動・複製せず参照登録します）
               </span>
             </label>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 data-testid="local-strict-catalog-match-checkbox"

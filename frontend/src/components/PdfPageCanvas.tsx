@@ -353,9 +353,6 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         flexShrink: 0,
         width: `${dims.cssWidthPx}px`,
         height: `${dims.cssHeightPx}px`,
-        backgroundColor: "#ffffff",
-        boxShadow: "0 2px 10px rgba(15, 23, 42, 0.14)",
-        border: "1px solid #cbd5e1",
         userSelect: "none",
         overflow: "hidden",
       }}
@@ -382,11 +379,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             position: "absolute",
             bottom: 4,
             right: 4,
-            fontSize: "11px",
-            background: "rgba(254, 242, 242, 0.92)",
-            color: "#991b1b",
+            fontSize: "var(--text-badge)",
+            background: "var(--color-danger-bg)",
+            color: "var(--color-danger-text)",
             padding: "2px 6px",
-            borderRadius: "4px",
+            borderRadius: "var(--radius-sm)",
             pointerEvents: "none",
           }}
         >

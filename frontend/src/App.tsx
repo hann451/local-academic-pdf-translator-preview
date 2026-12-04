@@ -1077,36 +1077,44 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
           <button
             type="button"
             data-testid="nav-screen1-btn"
+            aria-current={activeScreen === "screen1" ? "step" : undefined}
             className={`nav-tab-btn ${activeScreen === "screen1" ? "active" : ""}`}
             onClick={() => handleNavigate("screen1")}
           >
-            1. ホーム・設定
+            <span className="nav-step-num" aria-hidden="true">1</span>
+            <span>ホーム・設定</span>
           </button>
           <button
             type="button"
             data-testid="nav-screen2-btn"
             disabled={!currentDocument}
+            aria-current={activeScreen === "screen2" ? "step" : undefined}
             className={`nav-tab-btn ${activeScreen === "screen2" ? "active" : ""}`}
             onClick={() => handleNavigate("screen2")}
           >
-            2. PDF・保護編集
+            <span className="nav-step-num" aria-hidden="true">2</span>
+            <span>PDF・保護編集</span>
           </button>
           <button
             type="button"
             data-testid="nav-screen3-btn"
             disabled={!currentJob || !currentDocument}
+            aria-current={activeScreen === "screen3" ? "step" : undefined}
             className={`nav-tab-btn ${activeScreen === "screen3" ? "active" : ""}`}
             onClick={() => handleNavigate("screen3")}
           >
-            3. 進行・対訳レビュー
+            <span className="nav-step-num" aria-hidden="true">3</span>
+            <span>進行・対訳レビュー</span>
           </button>
           <button
             type="button"
             data-testid="nav-screen4-btn"
+            aria-current={activeScreen === "screen4" ? "step" : undefined}
             className={`nav-tab-btn ${activeScreen === "screen4" ? "active" : ""}`}
             onClick={() => handleNavigate("screen4")}
           >
-            4. 用語集・診断
+            <span className="nav-step-num" aria-hidden="true">4</span>
+            <span>用語集・診断</span>
           </button>
         </nav>
       </header>
@@ -1116,13 +1124,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         <div
           role="alert"
           data-testid="nav-unsaved-warning"
-          className="alert alert-warning"
-          style={{
-            margin: "12px 20px 0 20px",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
+          className="alert alert-warning nav-unsaved-banner"
         >
           <div>
             <strong>画面移動の確認:</strong>{" "}
@@ -1130,7 +1132,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
               ? "画面2（保護領域・分割エディタ）に未確定の分割プレビューまたは入力中のメモがあります。破棄して画面を切り替えますか？"
               : "手動修正エディタに未保存の変更があります。破棄して画面を切り替えますか？"}
           </div>
-          <div style={{ display: "flex", gap: "8px" }}>
+          <div className="nav-unsaved-actions">
             <button
               type="button"
               className="btn btn-secondary"

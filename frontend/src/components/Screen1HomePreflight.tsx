@@ -156,6 +156,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
 
           <div
             data-testid="pdf-dropzone"
+            className={`dropzone${isDraggingOver ? " is-dragging" : ""}`}
             onDragOver={(ev) => {
               ev.preventDefault();
               setIsDraggingOver(true);
@@ -169,14 +170,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 void handleFileChosen(file);
               }
             }}
-            style={{
-              border: isDraggingOver ? "2px solid #2563eb" : "2px dashed #94a3b8",
-              backgroundColor: isDraggingOver ? "#eff6ff" : "#f8fafc",
-              borderRadius: "8px",
-              padding: "24px",
-              textAlign: "center",
-              marginBottom: "16px",
-            }}
+            style={{ marginBottom: "var(--space-4)" }}
           >
             <input
               ref={fileInputRef}
@@ -192,7 +186,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 }
               }}
             />
-            <div style={{ fontWeight: 600, marginBottom: "8px", color: "#1e293b" }}>
+            <div className="text-ui" style={{ fontWeight: 600, marginBottom: "var(--space-2)", color: "var(--color-text-primary)" }}>
               {isUploading
                 ? "PDFを登録・プリフライト検査中..."
                 : "ここに論文PDFをドラッグ＆ドロップ、またはファイルを選択"}
@@ -213,7 +207,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
               role="alert"
               data-testid="upload-error-banner"
               className="alert alert-error"
-              style={{ marginBottom: "16px" }}
+              style={{ marginBottom: "var(--space-4)" }}
             >
               <div>
                 <strong>アップロード失敗:</strong> {uploadError}
@@ -224,7 +218,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                   className="btn btn-secondary"
                   data-testid="retry-upload-btn"
                   disabled={isUploading}
-                  style={{ marginTop: "8px" }}
+                  style={{ marginTop: "var(--space-2)" }}
                   onClick={() => void handleFileChosen(lastSelectedFile)}
                 >
                   同じファイルで再試行 ({lastSelectedFile.name})
@@ -236,22 +230,20 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {currentDocument && (
             <div
               data-testid="preflight-result-card"
-              style={{
-                border: "1px solid #cbd5e1",
-                borderRadius: "8px",
-                padding: "16px",
-                backgroundColor: "#ffffff",
-              }}
+              className="subpanel"
+              style={{ padding: "var(--space-4)" }}
             >
               <div
                 style={{
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
-                  marginBottom: "12px",
+                  flexWrap: "wrap",
+                  gap: "var(--space-2)",
+                  marginBottom: "var(--space-3)",
                 }}
               >
-                <h3 style={{ margin: 0, fontSize: "16px" }}>
+                <h3 style={{ margin: 0, fontSize: "var(--text-h3)" }}>
                   プリフライト検査結果: {currentDocument.original_filename}
                 </h3>
                 <span
@@ -297,11 +289,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     <dt>原本 SHA-256 ハッシュ</dt>
                     <dd
                       data-testid="doc-sha256"
-                      style={{
-                        fontFamily: "monospace",
-                        fontSize: "12px",
-                        wordBreak: "break-all",
-                      }}
+                      className="text-mono"
+                      style={{ wordBreak: "break-all" }}
                     >
                       {currentDocument.sha256_hash}
                     </dd>
@@ -311,9 +300,9 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 <div
                   style={{
                     display: "flex",
-                    gap: "8px",
+                    gap: "var(--space-2)",
                     flexWrap: "wrap",
-                    marginTop: "10px",
+                    marginTop: "var(--space-3)",
                   }}
                 >
                   <span
@@ -345,7 +334,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                   role="alert"
                   data-testid="unsupported-pdf-alert"
                   className="alert alert-error"
-                  style={{ marginTop: "12px" }}
+                  style={{ marginTop: "var(--space-3)" }}
                 >
                   <strong>処理対象外PDF（無断OCR・暗黙変換は行いません）:</strong>{" "}
                   {currentDocument.unsupported_reason ||
@@ -354,8 +343,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
               )}
 
               {currentDocument.pages.length > 0 && (
-                <div style={{ marginTop: "14px" }}>
-                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>
+                <div style={{ marginTop: "var(--space-4)" }}>
+                  <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
                     ページ別ジオメトリ・CropBox情報（1始まり表示）:
                   </div>
                   <div style={{ maxHeight: "140px", overflowY: "auto" }}>
@@ -388,7 +377,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
               )}
 
               {!isDocumentUnsupported && (
-                <div style={{ marginTop: "16px", display: "flex", gap: "10px" }}>
+                <div style={{ marginTop: "var(--space-4)", display: "flex", gap: "var(--space-3)" }}>
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -412,8 +401,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {/* Page Range */}
           <div className="form-group">
             <label className="form-label">対象ページ範囲（1始まり）</label>
-            <div style={{ display: "flex", gap: "16px", marginBottom: "8px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+            <div style={{ display: "flex", gap: "var(--space-4)", marginBottom: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
                 <input
                   type="radio"
                   name="pageRangeMode"
@@ -425,7 +414,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 全ページ ({totalPages}ページ)
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
                 <input
                   type="radio"
                   name="pageRangeMode"
@@ -500,8 +489,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {/* Output Formats */}
           <div className="form-group">
             <label className="form-label">出力成果物モード</label>
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="output-mono-checkbox"
@@ -515,7 +504,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 日本語単一PDF（数式・図表をそのまま保持）
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="output-dual-checkbox"
@@ -529,7 +518,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 見開き対訳PDF（左：英語 ／ 右：日本語）
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="roundtrip-only-checkbox"
@@ -578,13 +567,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 {modelsOverview && (
                   <div
                     data-testid="screen1-model-card"
-                    style={{
-                      marginBottom: "14px",
-                      padding: "10px 12px",
-                      border: "1px solid #cbd5e1",
-                      borderRadius: "6px",
-                      backgroundColor: "#f8fafc",
-                    }}
+                    className="subpanel-subtle"
+                    style={{ marginBottom: "var(--space-4)" }}
                   >
                     <div
                       style={{
@@ -592,11 +576,11 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                         justifyContent: "space-between",
                         alignItems: "center",
                         flexWrap: "wrap",
-                        gap: "8px",
-                        marginBottom: "6px",
+                        gap: "var(--space-2)",
+                        marginBottom: "var(--space-2)",
                       }}
                     >
-                      <div style={{ fontSize: "13px" }}>
+                      <div className="text-ui" style={{ color: "var(--color-text-primary)" }}>
                         <strong>使用中の翻訳モデル:</strong>{" "}
                         <span data-testid="screen1-active-model-display">
                           {activeModel
@@ -607,7 +591,10 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                           (() => {
                             const verInfo = verificationStatusLabel(activeModel);
                             return (
-                              <span style={{ marginLeft: "8px", fontSize: "12px", color: "#334155" }}>
+                              <span
+                                className="text-meta"
+                                style={{ marginLeft: "var(--space-2)", color: "var(--color-text-secondary)" }}
+                              >
                                 （この登録モデルの過去の検証実績:{" "}
                                 <span
                                   data-testid="screen1-active-model-verification-badge"
@@ -622,7 +609,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                             );
                           })()}
                       </div>
-                      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
                         {hasModelActions && (
                           <button
                             type="button"
@@ -649,13 +636,17 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     </div>
 
                     {activeModel && (
-                      <div style={{ fontSize: "12px", color: "#334155", marginBottom: "6px" }}>
+                      <div
+                        className="text-meta"
+                        style={{ color: "var(--color-text-secondary)", marginBottom: "var(--space-2)" }}
+                      >
                         <div>
                           ファイル: <code>{activeModel.file_path}</code>
                         </div>
                         <div
                           data-testid="screen1-verification-history-note"
-                          style={{ fontSize: "11px", color: "#475569", marginTop: "2px" }}
+                          className="text-meta"
+                          style={{ marginTop: "2px" }}
                         >
                           {verificationStatusLabel(activeModel).detailText}
                         </div>
@@ -667,16 +658,17 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                       return (
                         <div
                           data-testid="screen1-current-server-status"
-                          style={{ fontSize: "12px", color: "#334155", marginBottom: "6px" }}
+                          className="text-ui"
+                          style={{ marginBottom: "var(--space-2)" }}
                         >
                           <strong>現在の接続・一致状態:</strong>{" "}
                           <span
                             className={`badge ${matchDisplay.badgeClass}`}
-                            style={{ marginRight: "6px" }}
+                            style={{ marginRight: "var(--space-2)" }}
                           >
                             {matchDisplay.summaryJa}
                           </span>
-                          <span style={{ fontSize: "11px", color: "#475569" }}>
+                          <span className="text-meta">
                             {matchDisplay.detailJa}
                           </span>
                         </div>
@@ -684,10 +676,11 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     })()}
 
                     {usableRegistered.length > 0 && onSelectModel && (
-                      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", flexWrap: "wrap" }}>
                         <label
                           htmlFor="screen1-quick-model-select"
-                          style={{ fontSize: "12px", fontWeight: 600 }}
+                          className="text-meta"
+                          style={{ fontWeight: 600, color: "var(--color-text-primary)" }}
                         >
                           登録済みモデル切替:
                         </label>
@@ -695,7 +688,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                           id="screen1-quick-model-select"
                           data-testid="screen1-quick-model-select"
                           className="form-input"
-                          style={{ width: "auto", minWidth: "240px", padding: "4px 8px" }}
+                          style={{ width: "auto", minWidth: "240px", padding: "var(--space-1) var(--space-2)" }}
                           value={modelsOverview.active_model_id || ""}
                           disabled={
                             isQuickSwitching ||
@@ -724,7 +717,10 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                           ))}
                         </select>
                         {modelsOverview.has_active_translation_job && (
-                          <span style={{ fontSize: "11px", color: "#b45309" }}>
+                          <span
+                            className="text-meta"
+                            style={{ color: "var(--color-warning-text)", fontWeight: 600 }}
+                          >
                             翻訳ジョブ実行中のため切替不可
                           </span>
                         )}
@@ -736,7 +732,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                         role="alert"
                         data-testid="screen1-quick-switch-error"
                         className="alert alert-error"
-                        style={{ marginTop: "8px", fontSize: "12px" }}
+                        style={{ marginTop: "var(--space-2)" }}
                       >
                         {quickSwitchError}
                       </div>
@@ -746,7 +742,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                       <div
                         data-testid="screen1-quick-switch-feedback"
                         className="alert alert-success"
-                        style={{ marginTop: "8px", fontSize: "12px" }}
+                        style={{ marginTop: "var(--space-2)" }}
                       >
                         {quickSwitchMessage}
                       </div>
@@ -759,13 +755,13 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                           role="alert"
                           data-testid="screen1-model-server-mismatch"
                           className="alert alert-error"
-                          style={{ marginTop: "8px", fontSize: "12px" }}
+                          style={{ marginTop: "var(--space-2)" }}
                         >
                           <div>
                             <strong>モデル不整合・起動切替が必要:</strong> {serverMatch.message_ja}
                           </div>
                           {serverMatch.match_status === "mismatch" && onRestartLlamaServer && (
-                            <div style={{ marginTop: "8px" }}>
+                            <div style={{ marginTop: "var(--space-2)" }}>
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
@@ -818,9 +814,9 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                         <div
                           data-testid="screen1-model-drawer"
                           style={{
-                            marginTop: "12px",
-                            paddingTop: "12px",
-                            borderTop: "1px solid #cbd5e1",
+                            marginTop: "var(--space-3)",
+                            paddingTop: "var(--space-3)",
+                            borderTop: "1px solid var(--color-border-subtle)",
                           }}
                         >
                           <ModelSelectionPanel
@@ -883,7 +879,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     <div
                       data-testid="mock-selected-warning"
                       className="alert alert-warning"
-                      style={{ marginTop: "8px", fontSize: "13px" }}
+                      style={{ marginTop: "var(--space-2)" }}
                     >
                       <strong>[MOCK 選択中]</strong>{" "}
                       現在はモック推論が明示選択されています。モックはUI・パイプライン確認用の決定論的疑似翻訳であり、実翻訳ではありません。生成される成果物には{" "}
@@ -895,7 +891,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                       <div
                         data-testid="real-inference-prerequisite-note"
                         className="field-hint"
-                        style={{ marginTop: "6px", fontSize: "12px", color: "#334155" }}
+                        style={{ marginTop: "var(--space-2)" }}
                       >
                         実機翻訳には、本アプリとは別ターミナルで推論サーバ（選択中の翻訳モデルを指定した{" "}
                         <code>llama-server</code>、
@@ -955,13 +951,13 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
               role="alert"
               data-testid="job-start-error"
               className="alert alert-error"
-              style={{ marginBottom: "12px" }}
+              style={{ marginBottom: "var(--space-3)" }}
             >
               <strong>ジョブ開始エラー:</strong> {jobStartError}
             </div>
           )}
 
-          <div style={{ display: "flex", gap: "12px", marginTop: "16px" }}>
+          <div style={{ display: "flex", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
             <button
               type="button"
               className="btn btn-primary"
