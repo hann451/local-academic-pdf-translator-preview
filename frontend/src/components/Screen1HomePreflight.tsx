@@ -103,6 +103,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
   const [quickSwitchError, setQuickSwitchError] = useState<string | null>(null);
   const [quickSwitchMessage, setQuickSwitchMessage] = useState<string | null>(null);
   const [isQuickSwitching, setIsQuickSwitching] = useState<boolean>(false);
+  const [isGuideDismissed, setIsGuideDismissed] = useState<boolean>(false);
   const [rangeMode, setRangeMode] = useState<"all" | "custom">(
     jobConfig.page_range_spec ? "custom" : "all"
   );
@@ -122,6 +123,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
       currentDocument.is_encrypted ||
       currentDocument.is_scanned_pdf ||
       currentDocument.extractable_Sync_status !== "ok");
+
+  const isPdfReady = Boolean(currentDocument && !isDocumentUnsupported);
 
   const hasAtLeastOneOutput =
     jobConfig.output_mono_pdf ||
@@ -144,6 +147,42 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
 
   return (
     <div className="screen-container" data-testid="screen1-home">
+      {!isGuideDismissed && (
+        <aside
+          className="first-run-guide"
+          data-testid="first-run-guide"
+          aria-label="はじめての使い方"
+        >
+          <div className="first-run-guide-body">
+            <span className="first-run-guide-title">はじめての使い方</span>
+            <ol className="first-run-steps">
+              <li className={`first-run-step${isPdfReady ? " is-done" : " is-current"}`}>
+                <span className="first-run-step-num" aria-hidden="true">
+                  {isPdfReady ? "✓" : "1"}
+                </span>
+                <span>PDFを登録</span>
+              </li>
+              <li className={`first-run-step${isPdfReady ? " is-current" : ""}`}>
+                <span className="first-run-step-num" aria-hidden="true">2</span>
+                <span>設定を確認して翻訳開始</span>
+              </li>
+              <li className="first-run-step">
+                <span className="first-run-step-num" aria-hidden="true">3</span>
+                <span>結果を確認して保存</span>
+              </li>
+            </ol>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            data-testid="dismiss-first-run-guide-btn"
+            aria-label="はじめての使い方を閉じる"
+            onClick={() => setIsGuideDismissed(true)}
+          >
+            閉じる
+          </button>
+        </aside>
+      )}
       <div className="grid-2col">
         {/* Left Column: PDF Upload & Preflight Inspection */}
         <section className="card card-primary-stage" aria-labelledby="upload-section-title">
@@ -151,7 +190,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
             1. 論文PDFの登録
           </h2>
           <p className="card-subtitle">
-            ローカル環境で安全に処理します（外部送信・Word変換・無断OCRは行いません）。
+            外部送信なし・PC内だけで安全に翻訳します。
           </p>
 
           <div
@@ -188,8 +227,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
             />
             <div className="text-ui" style={{ fontWeight: 600, marginBottom: "var(--space-2)", color: "var(--color-text-primary)" }}>
               {isUploading
-                ? "PDFを登録・プリフライト検査中..."
-                : "ここに論文PDFをドラッグ＆ドロップ、またはファイルを選択"}
+                ? "PDFを確認中..."
+                : "PDFをここにドロップ、または選択"}
             </div>
             <button
               type="button"
@@ -244,7 +283,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 }}
               >
                 <h3 style={{ margin: 0, fontSize: "var(--text-h3)" }}>
-                  プリフライト検査結果: {currentDocument.original_filename}
+                  登録済みPDF: {currentDocument.original_filename}
                 </h3>
                 <span
                   data-testid="preflight-status-badge"
@@ -273,7 +312,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
               </dl>
 
               <details className="details-drawer">
-                <summary>詳細メタデータ（ID・SHA-256・検査内訳）</summary>
+                <summary>PDFの詳細情報（ID・SHA-256・ページ詳細）</summary>
                 <dl className="meta-grid">
                   <div>
                     <dt>ドキュメントID</dt>
@@ -327,6 +366,40 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     暗号化判定: {currentDocument.is_encrypted ? "暗号化あり" : "なし"}
                   </span>
                 </div>
+
+                {currentDocument.pages.length > 0 && (
+                  <div style={{ marginTop: "var(--space-4)" }}>
+                    <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
+                      ページ別ジオメトリ・CropBox情報（1始まり表示）:
+                    </div>
+                    <div style={{ maxHeight: "140px", overflowY: "auto" }}>
+                      <table className="compact-table">
+                        <thead>
+                          <tr>
+                            <th>ページ</th>
+                            <th>寸法 (pt)</th>
+                            <th>回転</th>
+                            <th>段組推定</th>
+                            <th>CID率</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {currentDocument.pages.map((p) => (
+                            <tr key={p.page_index}>
+                              <td>Page {p.page_index + 1}</td>
+                              <td>
+                                {p.width_pt.toFixed(1)} × {p.height_pt.toFixed(1)}
+                              </td>
+                              <td>{p.rotation_deg}°</td>
+                              <td>{p.column_count}段</td>
+                              <td>{(p.cid_ratio * 100).toFixed(1)}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
               </details>
 
               {isDocumentUnsupported && (
@@ -342,40 +415,6 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 </div>
               )}
 
-              {currentDocument.pages.length > 0 && (
-                <div style={{ marginTop: "var(--space-4)" }}>
-                  <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
-                    ページ別ジオメトリ・CropBox情報（1始まり表示）:
-                  </div>
-                  <div style={{ maxHeight: "140px", overflowY: "auto" }}>
-                    <table className="compact-table">
-                      <thead>
-                        <tr>
-                          <th>ページ</th>
-                          <th>寸法 (pt)</th>
-                          <th>回転</th>
-                          <th>段組推定</th>
-                          <th>CID率</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {currentDocument.pages.map((p) => (
-                          <tr key={p.page_index}>
-                            <td>Page {p.page_index + 1}</td>
-                            <td>
-                              {p.width_pt.toFixed(1)} × {p.height_pt.toFixed(1)}
-                            </td>
-                            <td>{p.rotation_deg}°</td>
-                            <td>{p.column_count}段</td>
-                            <td>{(p.cid_ratio * 100).toFixed(1)}%</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
               {!isDocumentUnsupported && (
                 <div style={{ marginTop: "var(--space-4)", display: "flex", gap: "var(--space-3)" }}>
                   <button
@@ -384,7 +423,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     data-testid="open-screen2-btn"
                     onClick={onOpenProtectionScreen}
                   >
-                    画面2へ：PDFプレビューと保護領域を確認・編集
+                    画面2へ：数式・図表の保護を確認
                   </button>
                 </div>
               )}
@@ -395,12 +434,12 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
         {/* Right Column: Job Configuration */}
         <section className="card" aria-labelledby="job-config-title">
           <h2 id="job-config-title" className="card-title">
-            2. 翻訳ジョブ設定
+            2. 翻訳設定
           </h2>
 
           {/* Page Range */}
           <div className="form-group">
-            <label className="form-label">対象ページ範囲（1始まり）</label>
+            <label className="form-label">翻訳するページ</label>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-4)", rowGap: "var(--space-2)", marginBottom: "var(--space-2)" }}>
               <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
@@ -412,7 +451,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     onUpdateJobConfig({ ...jobConfig, page_range_spec: null });
                   }}
                 />
-                全ページ ({totalPages}ページ)
+                {currentDocument ? `全ページ (${totalPages}ページ)` : "全ページ"}
               </label>
               <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
@@ -428,7 +467,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     });
                   }}
                 />
-                範囲指定（「1, 3-5」形式）
+                ページを指定
               </label>
             </div>
 
@@ -467,7 +506,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {/* Style Form */}
           <div className="form-group">
             <label className="form-label" htmlFor="style-form-select">
-              日本語文体（PFML3 form タグ）
+              日本語の文体
             </label>
             <select
               id="style-form-select"
@@ -481,14 +520,14 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 })
               }
             >
-              <option value="plain">常体（plain: だ・である調 — 学術論文推奨・初期値）</option>
-              <option value="polite">敬体（polite: です・ます調）</option>
+              <option value="plain">だ・である調（論文向け・既定）</option>
+              <option value="polite">です・ます調</option>
             </select>
           </div>
 
           {/* Output Formats */}
           <div className="form-group">
-            <label className="form-label">出力成果物モード</label>
+            <label className="form-label">出力するPDF</label>
             <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}>
               <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
@@ -502,7 +541,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     })
                   }
                 />
-                日本語単一PDF（数式・図表をそのまま保持）
+                日本語PDF（数式・図表を保持）
               </label>
               <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
@@ -516,8 +555,11 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     })
                   }
                 />
-                見開き対訳PDF（左：英語 ／ 右：日本語）
+                見開き対訳PDF（英日並記）
               </label>
+            </div>
+            <details className="details-drawer details-drawer-compact">
+              <summary>詳細オプション</summary>
               <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
@@ -530,9 +572,9 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     })
                   }
                 />
-                非翻訳ラウンドトリップ検証（PDF再構成のみ確認）
+                非翻訳ラウンドトリップ検証（PDF再構成のみ）
               </label>
-            </div>
+            </details>
             {!hasAtLeastOneOutput && (
               <div className="field-error" role="alert">
                 少なくとも1つの出力形式を選択してください。
@@ -581,30 +623,24 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                       }}
                     >
                       <div className="text-ui" style={{ color: "var(--color-text-primary)" }}>
-                        <strong>使用中の翻訳モデル:</strong>{" "}
+                        <strong>翻訳モデル:</strong>{" "}
                         <span data-testid="screen1-active-model-display">
                           {activeModel
                             ? `${activeModel.display_name} (${activeModel.quantization})`
-                            : "未登録（画面4または下ボタンからダウンロード・参照登録してください）"}
+                            : "未登録（下のボタンから導入）"}
                         </span>
                         {activeModel &&
                           (() => {
                             const verInfo = verificationStatusLabel(activeModel);
                             return (
                               <span
-                                className="text-meta"
-                                style={{ marginLeft: "var(--space-2)", color: "var(--color-text-secondary)" }}
+                                data-testid="screen1-active-model-verification-badge"
+                                data-verification-stage={verInfo.stage}
+                                title="この登録モデルについての過去の検証実績"
+                                className={`badge ${verInfo.badgeClass}`}
+                                style={{ marginLeft: "var(--space-2)" }}
                               >
-                                （この登録モデルの過去の検証実績:{" "}
-                                <span
-                                  data-testid="screen1-active-model-verification-badge"
-                                  data-verification-stage={verInfo.stage}
-                                  title="この登録モデルについての過去の検証実績"
-                                  className={`badge ${verInfo.badgeClass}`}
-                                >
-                                  {verInfo.label}
-                                </span>
-                                ）
+                                {verInfo.label}
                               </span>
                             );
                           })()}
@@ -613,13 +649,15 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                         {hasModelActions && (
                           <button
                             type="button"
-                            className="btn btn-secondary"
+                            className={activeModel ? "btn btn-secondary" : "btn btn-primary"}
                             data-testid="toggle-screen1-model-drawer-btn"
                             onClick={() => setShowModelDrawer((prev) => !prev)}
                           >
                             {showModelDrawer
-                              ? "▲ モデル選択・導入を閉じる"
-                              : "📦 モデル選択・導入 / 参照登録"}
+                              ? "▲ 閉じる"
+                              : activeModel
+                              ? "📦 モデルを変更・追加"
+                              : "📦 モデルを導入・追加"}
                           </button>
                         )}
                         {onOpenModelsScreen && (
@@ -629,49 +667,58 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                             data-testid="open-screen4-models-btn"
                             onClick={() => onOpenModelsScreen()}
                           >
-                            画面4で詳細管理
+                            詳細管理
                           </button>
                         )}
                       </div>
                     </div>
 
-                    {activeModel && (
-                      <div
-                        className="text-meta"
-                        style={{ color: "var(--color-text-secondary)", marginBottom: "var(--space-2)" }}
-                      >
-                        <div>
-                          ファイル: <code>{activeModel.file_path}</code>
-                        </div>
-                        <div
-                          data-testid="screen1-verification-history-note"
-                          className="text-meta"
-                          style={{ marginTop: "2px" }}
-                        >
-                          {verificationStatusLabel(activeModel).detailText}
-                        </div>
-                      </div>
-                    )}
-
                     {(() => {
                       const matchDisplay = describeServerMatchStatus(serverMatch);
                       return (
-                        <div
-                          data-testid="screen1-current-server-status"
-                          className="text-ui"
-                          style={{ marginBottom: "var(--space-2)" }}
-                        >
-                          <strong>現在の接続・一致状態:</strong>{" "}
-                          <span
-                            className={`badge ${matchDisplay.badgeClass}`}
-                            style={{ marginRight: "var(--space-2)" }}
+                        <>
+                          <div
+                            data-testid="screen1-current-server-status"
+                            className="text-ui"
+                            style={{ marginBottom: "var(--space-2)" }}
                           >
-                            {matchDisplay.summaryJa}
-                          </span>
-                          <span className="text-meta">
-                            {matchDisplay.detailJa}
-                          </span>
-                        </div>
+                            <strong>接続状態:</strong>{" "}
+                            <span className={`badge ${matchDisplay.badgeClass}`}>
+                              {matchDisplay.summaryJa}
+                            </span>
+                          </div>
+
+                          {(activeModel || matchDisplay.detailJa) && (
+                            <details
+                              className="details-drawer details-drawer-compact"
+                              style={{ marginBottom: "var(--space-2)" }}
+                            >
+                              <summary>モデル詳細・検証履歴・接続メモ</summary>
+                              {activeModel && (
+                                <div
+                                  className="text-meta"
+                                  style={{ color: "var(--color-text-secondary)" }}
+                                >
+                                  <div>
+                                    ファイル: <code>{activeModel.file_path}</code>
+                                  </div>
+                                  <div
+                                    data-testid="screen1-verification-history-note"
+                                    className="text-meta"
+                                    style={{ marginTop: "2px" }}
+                                  >
+                                    過去の検証実績: {verificationStatusLabel(activeModel).detailText}
+                                  </div>
+                                </div>
+                              )}
+                              {matchDisplay.detailJa && (
+                                <div className="text-meta" style={{ marginTop: activeModel ? "4px" : 0 }}>
+                                  {matchDisplay.detailJa}
+                                </div>
+                              )}
+                            </details>
+                          )}
+                        </>
                       );
                     })()}
 
@@ -682,7 +729,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                           className="text-meta"
                           style={{ fontWeight: 600, color: "var(--color-text-primary)" }}
                         >
-                          登録済みモデル切替:
+                          モデル切替:
                         </label>
                         <select
                           id="screen1-quick-model-select"
@@ -843,12 +890,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 {/* Inference Mode (Real Default vs Explicit Mock) */}
                 <div className="form-group">
                   <label className="form-label" htmlFor="inference-mode-select">
-                    推論エンジン（選択中：
-                    {activeModel
-                      ? activeModel.display_name
-                      : defaultCatalogModel
-                      ? defaultCatalogModel.display_name
-                      : "PLaMo 3 Translate 0.8B"}）
+                    翻訳エンジン
                   </label>
                   <select
                     id="inference-mode-select"
@@ -872,7 +914,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                       {endpointDisplay ? `@ ${endpointDisplay}` : "/ 設定済みllama-server"}）
                     </option>
                     <option value="mock">
-                      モック推論（UI・パイプライン検証用の決定論的疑似翻訳）
+                      テスト用モック（疑似翻訳・動作確認用）
                     </option>
                   </select>
                   {jobConfig.use_mock_translator ? (
@@ -887,7 +929,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                     </div>
                   ) : (
                     <details className="details-drawer">
-                      <summary>接続要件・ローカル推論の前提条件</summary>
+                      <summary>接続の前提条件</summary>
                       <div
                         data-testid="real-inference-prerequisite-note"
                         className="field-hint"
@@ -908,7 +950,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                   )}
 
                   <details className="details-drawer">
-                    <summary>モデル利用規約・ライセンス表示</summary>
+                    <summary>ライセンス・利用規約</summary>
                     <ModelLicenseNotice
                       variant="screen1"
                       catalogModel={activeCatalogModel}
@@ -923,7 +965,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {/* Glossary Selection */}
           <div className="form-group">
             <label className="form-label" htmlFor="glossary-select">
-              適用する用語集（任意）
+              用語集（任意）
             </label>
             <select
               id="glossary-select"
@@ -937,7 +979,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 })
               }
             >
-              <option value="">用語集を使用しない</option>
+              <option value="">使用しない</option>
               {glossaries.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.name} ({g.entries.length}語 / v{g.version})
@@ -976,7 +1018,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 : "実機 PLaMo 翻訳ジョブを開始"}
             </button>
             <p className="text-meta start-job-hint">
-              左の「1. 論文PDFの登録」完了後に開始できます。
+              PDFを登録すると翻訳を開始できます。
             </p>
           </div>
         </section>

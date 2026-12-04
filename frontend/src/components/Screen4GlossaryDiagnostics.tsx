@@ -260,7 +260,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
     if (status === "not_probed" || (!hasProbedLlama && status === "not_connected")) {
       return (
         <span data-testid="diag-llama-status" className="badge badge-neutral">
-          未確認 (not_probed: `probe_llama=false` — 「推論サーバ疎通確認」を押してください)
+          未確認 (not_probed)
         </span>
       );
     }
@@ -329,16 +329,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
         data-testid="software-update-card"
         style={{ marginBottom: "var(--space-4)" }}
       >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: "var(--space-3)",
-            marginBottom: "var(--space-3)",
-          }}
-        >
+        <div className="card-header-row">
           <div>
             <h2 className="card-title" style={{ margin: 0 }}>
               ソフトウェア更新
@@ -442,7 +433,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           </div>
         )}
 
-        {updateCheckResult && !updateCheckResult.update_available && (
+        {updateCheckResult && !updateCheckResult.update_available && updateCheckResult.message && (
           <div
             data-testid="update-status-banner"
             className={`alert ${
@@ -459,7 +450,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
 
         {!updateCheckResult && !displayedUpdateError && (
           <div className="text-meta">
-            「🔄 更新を確認」を押すと GitHub の最新版と比較し、利用可能なアップデートがある場合はワンクリックで更新・再起動できます（モデル GGUF・ユーザーデータ・ローカル設定は保持されます）。
+            最新版を確認し、ワンクリックで更新できます（モデルや設定は保持されます）。
           </div>
         )}
       </section>
@@ -663,7 +654,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             style={{ marginBottom: "var(--space-4)" }}
           >
             <h2 className="card-title" style={{ marginBottom: "var(--space-2)" }}>
-              0. 翻訳モデルの選択・ダウンロード・ローカル登録
+              1. 翻訳モデル管理
             </h2>
             <ModelSelectionPanel
               overview={modelsOverview}
@@ -686,18 +677,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
       <div className="grid-2col">
         {/* Left Column: Glossary Management (Section 8) */}
         <section className="card" data-testid="glossary-management-panel">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: "var(--space-2)",
-              marginBottom: "var(--space-3)",
-            }}
-          >
-            <h2 className="card-title" style={{ margin: 0 }}>
-              1. 学術用語集（Glossary）管理
+          <div className="card-header-row">
+            <h2 className="card-title">
+              2. 用語集管理
             </h2>
             <button
               type="button"
@@ -705,13 +687,13 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               data-testid="new-glossary-btn"
               onClick={() => selectGlossary(null)}
             >
-              ＋ 新規用語集を作成
+              ＋ 新規作成
             </button>
           </div>
 
           {/* Saved Glossaries Selector */}
           <div className="form-group">
-            <label className="form-label">登録済み用語集一覧 ({glossaries.length}件)</label>
+            <label className="form-label">登録済み ({glossaries.length}件)</label>
             <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
               {glossaries.map((g) => (
                 <button
@@ -739,6 +721,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 data-testid="glossary-name-input"
                 type="text"
                 className="form-input"
+                style={{ flex: 1, minWidth: 0 }}
                 value={glossaryName}
                 onChange={(ev) => setGlossaryName(ev.target.value)}
               />
@@ -752,8 +735,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 {isSavingGlossary
                   ? "保存中..."
                   : selectedGlossaryId
-                  ? "💾 用語集を更新保存"
-                  : "💾 新規用語集として保存"}
+                  ? "💾 更新を保存"
+                  : "💾 新規保存"}
               </button>
               {selectedGlossaryId && (
                 <button
@@ -790,23 +773,21 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           )}
 
           {/* TSV / JSON Bulk Import with Preview & Per-Row Error Display */}
-          <div
-            className="subpanel-subtle"
+          <details
+            className="details-drawer"
             style={{ marginBottom: "var(--space-4)" }}
           >
+            <summary>TSV / JSON から一括インポート</summary>
             <div
               style={{
                 display: "flex",
-                justifyContent: "space-between",
+                justifyContent: "flex-end",
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: "var(--space-2)",
                 marginBottom: "var(--space-2)",
               }}
             >
-              <strong style={{ fontSize: "var(--text-ui)" }}>
-                TSV / JSON 一括インポート（保存前プレビュー・行単位エラー検査）
-              </strong>
               <select
                 data-testid="import-format-select"
                 className="form-input"
@@ -886,7 +867,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 )}
               </div>
             )}
-          </div>
+          </details>
 
           {/* Single Term Addition & Search Filter */}
           <div style={{ display: "flex", gap: "var(--space-2)", marginBottom: "var(--space-3)" }}>
@@ -929,7 +910,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               type="search"
               className="form-input"
               data-testid="glossary-search-input"
-              placeholder={`登録用語を検索・絞り込み (現在 ${editableEntries.length} 語登録中)...`}
+              placeholder={`用語を検索（${editableEntries.length}語）`}
               value={searchQuery}
               onChange={(ev) => setSearchQuery(ev.target.value)}
             />
@@ -948,8 +929,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             <table className="compact-table" data-testid="glossary-entries-table">
               <thead>
                 <tr>
-                  <th>原語 (source)</th>
-                  <th>訳語 (target)</th>
+                  <th>原語</th>
+                  <th>訳語</th>
                   <th>備考</th>
                   <th>操作</th>
                 </tr>
@@ -982,18 +963,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
 
         {/* Right Column: Dynamic System Diagnostics & Security Controls (Section 9) */}
         <section className="card" data-testid="system-diagnostics-panel">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: "var(--space-2)",
-              marginBottom: "var(--space-3)",
-            }}
-          >
-            <h2 className="card-title" style={{ margin: 0 }}>
-              2. システム診断・推論サーバ接続・セキュリティ境界
+          <div className="card-header-row">
+            <h2 className="card-title">
+              3. システム診断
             </h2>
             <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
               <button
@@ -1003,7 +975,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 disabled={isLoadingDiagnostics}
                 onClick={() => void onRefreshDiagnostics(false)}
               >
-                診断情報を再取得
+                再取得
               </button>
               <button
                 type="button"
@@ -1012,13 +984,13 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 disabled={isLoadingDiagnostics}
                 onClick={() => void onRefreshDiagnostics(true)}
               >
-                {isLoadingDiagnostics ? "確認中..." : "🔌 推論サーバ疎通確認 (probe_llama=true)"}
+                {isLoadingDiagnostics ? "確認中..." : "🔌 推論サーバ疎通確認"}
               </button>
             </div>
           </div>
 
           <p className="card-subtitle">
-            実行環境・GPU・推論サーバ（<code>llama-server</code>）の実接続状態を確認します。
+            GPUと推論サーバの接続状態を確認します。
           </p>
 
           {diagnosticsError && (
@@ -1038,14 +1010,14 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             <>
               <dl className="meta-grid" data-testid="diagnostics-dl">
                 <div>
-                  <dt>GPU / VRAM / ドライバ</dt>
+                  <dt>GPU</dt>
                   <dd data-testid="diag-gpu">
                     {diagnostics.gpu_name} ({diagnostics.gpu_vram_mb.toLocaleString()} MB / Driver:{" "}
                     {diagnostics.gpu_driver_version})
                   </dd>
                 </div>
                 <div>
-                  <dt>UI選択中の翻訳モデル / 過去の検証実績（履歴）</dt>
+                  <dt>選択中の翻訳モデル</dt>
                   <dd data-testid="diag-active-model">
                     {diagnostics.active_model_display_name || "未登録 / 既定"} (
                     {diagnostics.active_model_status || "unregistered"})
@@ -1053,38 +1025,46 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                       (() => {
                         const verInfo = verificationStatusLabel(modelsOverview.active_model);
                         return (
-                          <>
-                            {" "}
-                            <span
-                              data-testid="diag-active-model-verification-badge"
-                              data-verification-stage={verInfo.stage}
-                              title="この登録モデルについての過去の検証実績"
-                              className={`badge ${verInfo.badgeClass}`}
-                              style={{ marginLeft: "var(--space-2)" }}
-                            >
-                              {verInfo.label}
-                            </span>
-                            <div
-                              data-testid="diag-verification-history-note"
-                              className="text-meta"
-                              style={{ marginTop: "var(--space-1)" }}
-                            >
-                              {verInfo.detailText}
-                            </div>
-                          </>
+                          <span
+                            data-testid="diag-active-model-verification-badge"
+                            data-verification-stage={verInfo.stage}
+                            title="この登録モデルについての過去の検証実績"
+                            className={`badge ${verInfo.badgeClass}`}
+                            style={{ marginLeft: "var(--space-2)" }}
+                          >
+                            {verInfo.label}
+                          </span>
                         );
                       })()}
-                    {diagnostics.active_model_file_path && (
-                      <>
-                        <code className="text-mono" style={{ wordBreak: "break-all" }}>
-                          {diagnostics.active_model_file_path}
-                        </code>
-                      </>
+                    {(modelsOverview?.active_model || diagnostics.active_model_file_path) && (
+                      <details className="details-drawer details-drawer-compact">
+                        <summary>パス・検証履歴</summary>
+                        {modelsOverview?.active_model && (
+                          <div
+                            data-testid="diag-verification-history-note"
+                            className="text-meta"
+                          >
+                            {verificationStatusLabel(modelsOverview.active_model).detailText}
+                          </div>
+                        )}
+                        {diagnostics.active_model_file_path && (
+                          <code
+                            className="text-mono"
+                            style={{
+                              display: "block",
+                              marginTop: modelsOverview?.active_model ? "var(--space-1)" : 0,
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {diagnostics.active_model_file_path}
+                          </code>
+                        )}
+                      </details>
                     )}
                   </dd>
                 </div>
                 <div>
-                  <dt>現在のサーバー接続・モデル一致状態</dt>
+                  <dt>モデル一致状態</dt>
                   <dd data-testid="diag-model-server-match">
                     {(() => {
                       const fallbackCode = diagnostics.model_server_match_status || "not_probed";
@@ -1122,7 +1102,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   </dd>
                 </div>
                 <div style={{ gridColumn: "1 / -1" }}>
-                  <dt>現在の推論エンドポイント接続状態・ロード済みモデル</dt>
+                  <dt>推論サーバ接続</dt>
                   <dd style={{ marginTop: "var(--space-1)" }}>
                     {renderConnectionBadge(diagnostics)}
                     {diagnostics.model_server_mismatch && (
@@ -1184,31 +1164,33 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                       </div>
                     )}
                     {diagnostics.llama_connection_status !== "connected" && (
-                      <div
-                        data-testid="diag-llama-disconnected-guide"
-                        className="text-meta"
-                        style={{
-                          marginTop: "var(--space-2)",
-                          color: "var(--color-text-secondary)",
-                        }}
-                      >
-                        {diagnostics.llama_connection_status === "server_unreachable"
-                          ? "推論エンドポイントへ接続できません（サーバー未起動のほか、ポート・URL設定の差異や接続制限により接続できない可能性があります）。"
-                          : "現在の推論エンドポイント接続状態はまだ確認されていません。"}{" "}
-                        実機翻訳を行う場合は、選択中の翻訳モデルを指定した{" "}
-                        <code>llama-server</code>（接続先設定:{" "}
-                        <code>{diagnostics.llama_server_url}</code>
-                        ）へ接続できる状態にしたうえで、上部の「🔌 推論サーバ疎通確認 (probe_llama=true)」を押してください（疎通確認は{" "}
-                        <code>GET /v1/models</code>{" "}
-                        の軽量確認のみを行い、翻訳リクエストは送信しません）。モデル未導入で画面遷移のみ試す場合は画面1で「モック推論」を選択できますが、モックは決定論的な疑似翻訳であり実翻訳ではありません。
-                      </div>
+                      <details className="details-drawer details-drawer-compact">
+                        <summary>接続できない場合の対処手順</summary>
+                        <div
+                          data-testid="diag-llama-disconnected-guide"
+                          className="text-meta"
+                          style={{
+                            color: "var(--color-text-secondary)",
+                          }}
+                        >
+                          {diagnostics.llama_connection_status === "server_unreachable"
+                            ? "推論エンドポイントへ接続できません（サーバー未起動のほか、ポート・URL設定の差異や接続制限により接続できない可能性があります）。"
+                            : "現在の推論エンドポイント接続状態はまだ確認されていません。"}{" "}
+                          実機翻訳を行う場合は、選択中の翻訳モデルを指定した{" "}
+                          <code>llama-server</code>（接続先設定:{" "}
+                          <code>{diagnostics.llama_server_url}</code>
+                          ）へ接続できる状態にしたうえで、上部の「🔌 推論サーバ疎通確認 (probe_llama=true)」を押してください（疎通確認は{" "}
+                          <code>GET /v1/models</code>{" "}
+                          の軽量確認のみを行い、翻訳リクエストは送信しません）。モデル未導入で画面遷移のみ試す場合は画面1で「モック推論」を選択できますが、モックは決定論的な疑似翻訳であり実翻訳ではありません。
+                        </div>
+                      </details>
                     )}
                   </dd>
                 </div>
               </dl>
 
               <details className="details-drawer">
-                <summary>詳細な環境情報（OS・CPU・パス・接続先 URL）を表示</summary>
+                <summary>環境詳細（OS・CPU・URL）</summary>
                 <dl className="meta-grid">
                   <div>
                     <dt>OS / バージョン</dt>
@@ -1269,7 +1251,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           )}
 
           <details className="details-drawer">
-            <summary>モデルライセンス表記・セキュリティ・メンテナンス操作</summary>
+            <summary>ライセンス・メンテナンス</summary>
             <ModelLicenseNotice
               variant="screen4"
               catalogModel={activeCatalogModel}

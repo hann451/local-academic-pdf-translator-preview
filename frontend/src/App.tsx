@@ -1196,8 +1196,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
           <div>
             <strong>画面移動の確認:</strong>{" "}
             {pendingUnsavedSource === "screen2"
-              ? "画面2（保護領域・分割エディタ）に未確定の分割プレビューまたは入力中のメモがあります。破棄して画面を切り替えますか？"
-              : "手動修正エディタに未保存の変更があります。破棄して画面を切り替えますか？"}
+              ? "画面2に未確定の編集があります。破棄して移動しますか？"
+              : "未保存の手動修正があります。破棄して移動しますか？"}
           </div>
           <div className="nav-unsaved-actions">
             <button
@@ -1232,7 +1232,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
                 }
               }}
             >
-              未保存の変更を破棄して移動
+              破棄して移動
             </button>
           </div>
         </div>

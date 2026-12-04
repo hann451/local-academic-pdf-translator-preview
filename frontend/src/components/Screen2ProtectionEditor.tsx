@@ -565,7 +565,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               >
                 {ROTATION_OPTIONS.map((r) => (
                   <option key={r} value={r}>
-                    +{r}° (PDF元回転: {pageMeta.rotation_deg}°)
+                    +{r}°（元: {pageMeta.rotation_deg}°）
                   </option>
                 ))}
               </select>
@@ -620,7 +620,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 disabled={syncStatus === "loading" || isParsing || saveStatus === "saving"}
                 onClick={() => void handleRequestSync(false)}
               >
-                {syncStatus === "loading" ? "取得中..." : "🔄 最新状態を再取得"}
+                {syncStatus === "loading" ? "取得中..." : "🔄 再同期"}
               </button>
             )}
             <button
@@ -630,7 +630,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               disabled={isParsing || syncStatus === "loading"}
               onClick={() => void onReparseBlocks()}
             >
-              {isParsing ? "解析中..." : "保護領域を反映してブロック再解析"}
+              {isParsing ? "解析中..." : "ブロック再解析"}
             </button>
             {onReapplyAutoProtection && (
               <button
@@ -640,7 +640,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 disabled={isParsing || syncStatus === "loading"}
                 onClick={() => void onReapplyAutoProtection()}
               >
-                初期非翻訳判定を再適用
+                自動判定を再適用
               </button>
             )}
             <button
@@ -757,10 +757,9 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             style={{ marginTop: "var(--space-3)", fontSize: "var(--text-meta)" }}
           >
             <div>
-              <strong>⚠ 適用保留中（pending）の分割設定が {pendingSplits.length} 件あります:</strong>{" "}
-              対象ページ:{" "}
-              {Array.from(new Set(pendingSplits.map((s) => `${s.page_index + 1}`))).join(", ")}。
-              保留状態のまま翻訳を開始すると、該当箇所は数式分離されず元の親ブロックのまま処理されます。不要な場合は右側の「分割指定一覧」から削除・再設定してください。
+              <strong>⚠ 適用保留中の分割設定が {pendingSplits.length} 件あります</strong>（P.
+              {Array.from(new Set(pendingSplits.map((s) => `${s.page_index + 1}`))).join(", ")}）。
+              このまま開始すると元のブロックのまま処理されます。
             </div>
             <label
               style={{
@@ -777,7 +776,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 checked={allowPendingSplitsStart}
                 onChange={(ev) => setAllowPendingSplitsStart(ev.target.checked)}
               />
-              適用保留中の分割設定を除いてそのまま翻訳を開始することを了承する
+              保留中の分割を除いて翻訳を開始する
             </label>
           </div>
         )}
@@ -794,77 +793,72 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
         )}
 
         {/* Legend (Color + Icon + Line Style + Source Distinction) */}
-        <div
+        <details
+          className="details-drawer details-drawer-compact"
           data-testid="block-legend"
-          style={{
-            marginTop: "var(--space-3)",
-            paddingTop: "var(--space-3)",
-            borderTop: "1px solid var(--color-border-subtle)",
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "var(--space-3)",
-            fontSize: "var(--text-badge)",
-          }}
+          style={{ marginTop: "var(--space-3)" }}
         >
-          <strong style={{ color: "var(--color-text-secondary)" }}>凡例（色＋記号＋線種）:</strong>
-          {(
-            [
-              "paragraph",
-              "heading",
-              "isolated_formula",
-              "figure",
-              "table",
-              "reference",
-            ] as BlockKind[]
-          ).map((k) => {
-            const st = BLOCK_KIND_STYLES[k];
-            return (
-              <span
-                key={k}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "var(--space-1)",
-                  padding: "2px 6px",
-                  borderRadius: "var(--radius-sm)",
-                  border: `2px ${st.dashArray === "none" ? "solid" : "dashed"} ${st.stroke}`,
-                  backgroundColor: st.fill,
-                  color: "var(--color-text-primary)",
-                }}
-              >
-                <code>{st.shortIcon}</code> {st.labelJa}
-              </span>
-            );
-          })}
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "var(--space-1)",
-              padding: "2px 6px",
-              borderRadius: "var(--radius-sm)",
-              border: "2px dashed var(--color-danger-solid)",
-              backgroundColor: "var(--color-danger-bg)",
-              color: "var(--color-danger-text)",
-            }}
-          >
-            <code>[🔒手動]</code> 手動保護領域 (Manual)
-          </span>
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "var(--space-1)",
-              padding: "2px 6px",
-              borderRadius: "var(--radius-sm)",
-              border: "2px dotted var(--color-warning-text)",
-              backgroundColor: "var(--color-warning-bg)",
-              color: "var(--color-warning-text)",
-            }}
-          >
-            <code>[⚠原文保持]</code> フォールバック (Fallback)
-          </span>
-        </div>
+          <summary>凡例を表示（色・記号・線種）</summary>
+          <div className="block-legend-items">
+            {(
+              [
+                "paragraph",
+                "heading",
+                "isolated_formula",
+                "figure",
+                "table",
+                "reference",
+              ] as BlockKind[]
+            ).map((k) => {
+              const st = BLOCK_KIND_STYLES[k];
+              return (
+                <span
+                  key={k}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "var(--space-1)",
+                    padding: "2px 6px",
+                    borderRadius: "var(--radius-sm)",
+                    border: `2px ${st.dashArray === "none" ? "solid" : "dashed"} ${st.stroke}`,
+                    backgroundColor: st.fill,
+                    color: "var(--color-text-primary)",
+                  }}
+                >
+                  <code>{st.shortIcon}</code> {st.labelJa}
+                </span>
+              );
+            })}
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "var(--space-1)",
+                padding: "2px 6px",
+                borderRadius: "var(--radius-sm)",
+                border: "2px dashed var(--color-danger-solid)",
+                backgroundColor: "var(--color-danger-bg)",
+                color: "var(--color-danger-text)",
+              }}
+            >
+              <code>[🔒手動]</code> 手動保護領域 (Manual)
+            </span>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "var(--space-1)",
+                padding: "2px 6px",
+                borderRadius: "var(--radius-sm)",
+                border: "2px dotted var(--color-warning-text)",
+                backgroundColor: "var(--color-warning-bg)",
+                color: "var(--color-warning-text)",
+              }}
+            >
+              <code>[⚠原文保持]</code> フォールバック (Fallback)
+            </span>
+          </div>
+        </details>
       </div>
 
       {(dragNotice || saveMessage) && (
@@ -1186,7 +1180,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
         {/* Right Sidebar: Drag Mode Configuration, Manual Regions List & Block Inspector */}
         <aside className="card" style={{ alignSelf: "start" }}>
           <h3 className="card-title" style={{ fontSize: "var(--text-h3)" }}>
-            PDFドラッグ操作ツール
+            保護・分割ツール
           </h3>
 
           <div
@@ -1209,7 +1203,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 setSplitActionError(null);
               }}
             >
-              手動保護領域を追加
+              保護領域を追加
             </button>
             <button
               type="button"
@@ -1224,19 +1218,19 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 );
               }}
             >
-              選択範囲を分離して原文保護
+              数式を分離・保護
             </button>
           </div>
 
           {dragToolMode === "protection_region" ? (
             <>
               <p className="card-subtitle" style={{ fontSize: "var(--text-meta)" }}>
-                左のPDFページ上をマウスでドラッグすると、指定モードの保護領域（PDF座標pt）を追加できます。
+                PDF上をドラッグして保護範囲を追加します。
               </p>
 
               <div className="form-group">
                 <label className="form-label" htmlFor="protection-mode-select">
-                  ドラッグ追加時の保護モード
+                  保護モード
                 </label>
                 <select
                   id="protection-mode-select"
@@ -1246,16 +1240,16 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   onChange={(ev) => setNewRegionMode(ev.target.value as ProtectionMode)}
                 >
                   <option value="do_not_translate">
-                    🔒 翻訳しない (do_not_translate)
+                    🔒 翻訳しない
                   </option>
                   <option value="protect_as_formula">
-                    ∑ 数式として保護 (protect_as_formula)
+                    ∑ 数式として保護
                   </option>
                   <option value="protect_as_figure">
-                    ▣ 図として保護 (protect_as_figure)
+                    ▣ 図として保護
                   </option>
                   <option value="translate_as_body">
-                    ✎ 本文として翻訳 (translate_as_body)
+                    ✎ 本文として翻訳
                   </option>
                 </select>
               </div>
@@ -1278,7 +1272,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           ) : (
             <div data-testid="split-tool-panel">
               <p className="card-subtitle" style={{ fontSize: "var(--text-meta)" }}>
-                混在ブロック内の独立数式と式番号をドラッグで囲むと、「選択数式（原文保護）」と前後の「本文（翻訳対象）」に安全に分割するプレビューを作成します。
+                数式をドラッグで囲むと、前後の本文と分離して原文保護できます。
               </p>
 
               <label
@@ -1545,7 +1539,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           </h4>
           {pageSplits.length === 0 ? (
             <div className="text-meta" style={{ marginBottom: "var(--space-3)" }}>
-              このページにはブロック分割指定はまだありません。
+              分割指定はありません。
             </div>
           ) : (
             <ul
@@ -1645,7 +1639,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           </h4>
           {pageRegions.length === 0 ? (
             <div className="text-meta" style={{ marginBottom: "var(--space-3)" }}>
-              手動保護領域はまだ登録されていません。PDF上をドラッグして追加できます。
+              まだありません（PDF上をドラッグして追加）。
             </div>
           ) : (
             <ul
@@ -1813,7 +1807,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                         color: "var(--color-formula-text)",
                       }}
                     >
-                      ※分割指定で分離した数式のため原文保護に固定されています。翻訳対象に戻すには上の「分割指定」を削除してください。
+                      数式保護に固定中（解除は上の「分割指定」を削除）。
                     </div>
                   ) : (
                     onSetBlockOverride && (

@@ -195,8 +195,7 @@ export function describeServerMatchStatus(
       statusCode: "not_probed",
       labelJa: "未確認 (not_probed)",
       summaryJa: "未確認",
-      detailJa:
-        "現在の推論エンドポイント接続・一致状態は未確認です（初期表示では自動接続確認を行っていません）。「再確認」または画面4の「推論サーバ疎通確認」で確認できます。",
+      detailJa: "「🔄 状態を再確認」で確認できます。",
       badgeClass: "badge-neutral",
       alertClass: "alert-info",
     };
@@ -209,8 +208,8 @@ export function describeServerMatchStatus(
       labelJa: meta.labelJa,
       summaryJa: "接続できない",
       detailJa: backendMsg
-        ? `${backendMsg}（接続できない事実のみの報告であり、未起動のほかにポート・URL設定差異や接続制限の可能性があります）`
-        : "推論エンドポイントへ接続できません（未起動のほか、ポート・URL設定差異や接続制限の可能性があります）。",
+        ? backendMsg
+        : "推論サーバーに接続できません（未起動またはURL・ポート設定を確認してください）。",
       badgeClass: meta.badgeClass,
       alertClass: meta.alertClass,
     };
@@ -447,7 +446,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       >
         <div>
           <strong style={{ fontSize: compact ? "var(--text-ui)" : "var(--text-h3)" }}>
-            翻訳モデル選択・取得・登録管理
+            現在のモデル
           </strong>
           {overview.active_model ? (
             <span
@@ -474,7 +473,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
           disabled={isLoading || actionBusy || isSwitchingServer}
           onClick={() => void onRefreshModels(true)}
         >
-          {isLoading ? "確認中..." : "🔄 登録状態・サーバ一致を再確認"}
+          {isLoading ? "確認中..." : "🔄 状態を再確認"}
         </button>
       </div>
 
@@ -494,7 +493,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       {/* Running Server vs Selected Model Current Connection & Consistency */}
       {(() => {
         const matchDisplay = describeServerMatchStatus(serverMatch);
-        const headingPrefix = "現在の接続・一致状態:";
+        const headingPrefix = "接続状態:";
         if (!serverMatch) {
           return (
             <div
@@ -583,7 +582,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       {/* Registered Models Section */}
       <div style={{ marginBottom: "var(--space-4)" }}>
         <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
-          登録済みローカルモデル一覧（複数保持・即時切替可能）
+          登録済みモデル
         </div>
         {overview.registered.length === 0 ? (
           <div
@@ -635,9 +634,6 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                           使用中
                         </span>
                       )}
-                      <span className="text-meta">
-                        過去の検証実績:
-                      </span>
                       <span
                         data-testid={`verification-badge-${reg.registration_id}`}
                         data-verification-stage={verInfo.stage}
@@ -658,7 +654,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                         disabled={isActive || !isUsable || hasActiveJob || actionBusy || isSwitchingServer}
                         onClick={() => void handleSelect(reg.registration_id)}
                       >
-                        {isActive ? "選択中" : "使用モデルに切替"}
+                        {isActive ? "選択中" : "切替"}
                       </button>
                       <button
                         type="button"
@@ -667,7 +663,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                         disabled={actionBusy}
                         onClick={() => void handleRelocateWithDialog(reg)}
                       >
-                        場所を再指定...
+                        パス変更...
                       </button>
                       {!reg.verification.file_exists && cat && (
                         <button
@@ -695,18 +691,21 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div className="text-meta" style={{ marginTop: "var(--space-1)", wordBreak: "break-all" }}>
-                    ファイル: <code>{reg.file_path}</code> （
-                    {formatBytesHuman(reg.file_size_bytes)} / SHA-256:{" "}
-                    <code>{reg.measured_sha256 ? reg.measured_sha256.slice(0, 12) : "未計測"}</code>）
-                  </div>
-                  <div
-                    data-testid={`verification-detail-${reg.registration_id}`}
-                    className="text-meta"
-                    style={{ marginTop: "2px" }}
-                  >
-                    {verInfo.detailText}
-                  </div>
+                  <details className="details-drawer details-drawer-compact">
+                    <summary>ファイル・検証詳細</summary>
+                    <div className="text-meta" style={{ wordBreak: "break-all" }}>
+                      ファイル: <code>{reg.file_path}</code> （
+                      {formatBytesHuman(reg.file_size_bytes)} / SHA-256:{" "}
+                      <code>{reg.measured_sha256 ? reg.measured_sha256.slice(0, 12) : "未計測"}</code>）
+                    </div>
+                    <div
+                      data-testid={`verification-detail-${reg.registration_id}`}
+                      className="text-meta"
+                      style={{ marginTop: "2px" }}
+                    >
+                      {verInfo.detailText}
+                    </div>
+                  </details>
                   {reg.verification.validation_error && (
                     <div className="field-error">
                       {reg.verification.validation_error}
@@ -720,10 +719,11 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       </div>
 
       {/* Add / Provision Model From Catalog or Local File */}
-      <div className="subpanel-subtle">
-        <div className="form-label" style={{ marginBottom: "var(--space-2)" }}>
-          新しいモデルを導入・追加登録（ダウンロード または 手元ファイルの参照登録）
-        </div>
+      <details
+        className="details-drawer"
+        open={overview.registered.length === 0 || isDownloading || Boolean(relocateTarget)}
+      >
+        <summary>＋ モデルをダウンロード・追加登録</summary>
 
         <div className="form-group" style={{ marginBottom: "var(--space-2)" }}>
           <label className="form-label" htmlFor="catalog-model-select">
@@ -802,8 +802,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
               style={{ marginTop: "3px" }}
             />
             <span>
-              選択中モデル「{selectedCatalog.display_name}」の利用条件（
-              {selectedCatalog.license.name}）およびファイルサイズを確認し、同意します。
+              「{selectedCatalog.display_name}」の利用条件（
+              {selectedCatalog.license.name}）に同意する
             </span>
           </label>
         )}
@@ -922,7 +922,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
               }
               onClick={() => void handleRegisterLocal()}
             >
-              {relocateTarget ? "再指定したファイルを検証登録" : "手元モデルを検証・登録（再DL不要）"}
+              {relocateTarget ? "再指定したファイルを検証登録" : "手元ファイルを登録"}
             </button>
           </div>
 
@@ -945,7 +945,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 onChange={(ev) => setCopyToManagedDir(ev.target.checked)}
               />
               <span>
-                管理フォルダーへコピーして配置する（OFFの既定値では元ファイルを移動・複製せず参照登録します）
+                アプリ管理フォルダへコピー（OFFなら元ファイルを参照）
               </span>
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", cursor: "pointer" }}>
@@ -957,13 +957,12 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                 onChange={(ev) => setStrictCatalogMatch(ev.target.checked)}
               />
               <span>
-                上で選んだカタログモデル（{selectedCatalog?.short_name ?? "-"}
-                ）との一致を厳密チェックする（OFF時は 0.8B/2B/8B の SHA-256 から自動識別）
+                選択カタログと厳密一致チェック（OFF時は自動識別）
               </span>
             </label>
           </div>
         </div>
-      </div>
+      </details>
     </div>
   );
 };

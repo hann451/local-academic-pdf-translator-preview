@@ -145,9 +145,50 @@ Update notification (new):
 
 Deferred by design (auditor suggestions not adopted this round):
 right-column background demotion, sticky primary card on desktop,
-serif editorial headings (`Yu Mincho` stack) for brand/card titles,
 horizontal-scroll nav stepper on mobile. Each changes identity or
 navigation pattern and needs a deliberate decision first.
+(Serif editorial headings were adopted in Round 3 below.)
+
+## Round 3 (2026-12-05): copy diet, first-run guide, ETA hero
+
+Owner request: less text, first-time friendly, cleaner/stylish, better
+remaining-time display. Plan: `docs/UI_REFRESH3_PLAN.md` (copy audit
+KEEP / SHORTEN / MOVE per screen). Measured visible characters on
+initial views (details bodies closed): Screen 1 ≈ -44%, Screen 4 ≈ -73%.
+
+- Progressive disclosure: model file paths, verification history,
+  geometry tables, glossary bulk import, disconnected-server guide and
+  similar detail now live in `.details-drawer` / `.details-drawer-compact`
+  (compact drawers render borderless while closed). Asserted test
+  strings were preserved inside their original `data-testid` elements.
+- First-run guide (`.first-run-guide`): one slim 3-step bar on Screen 1
+  （① PDFを登録 → ② 設定を確認して翻訳開始 → ③ 結果を確認して保存）,
+  dismissible, step 1 checks itself once a PDF is registered. When no
+  model is registered, the model button becomes primary and reads
+  「モデルを導入・追加」.
+- Progress hero (Screen 3): remaining time is now a co-hero with the
+  percent — `.hero-eta-block` (label 残り時間の目安 + large value) and
+  `.hero-percent-block` side by side; a plain-language activity line
+  (`.hero-activity-line`, e.g. 「6 / 10 ページ目を翻訳しています
+  （120 / 200 ブロック完了）」) replaces the raw stage string on the
+  surface (raw detail moved into the technical drawer).
+- ETA smoothing (`useSmoothedEtaSeconds`): asymmetric EWMA — fast
+  follow downward (α=0.40), damped upward (α=0.15) with a per-update
+  rise cap of max(5s, 10%); first render and job/stage changes show
+  the raw backend value; completed state unchanged. Progress bar is
+  10px with a 0.6s cubic-bezier width transition (reduced-motion safe)
+  and turns success-green when done (`.is-done`).
+- Editorial serif adopted: `--font-editorial` ("Yu Mincho",
+  "Hiragino Mincho ProN", "Noto Serif CJK JP", Georgia, serif) for the
+  brand h1 and `.card-title` only. Card padding and 2-col gap widened
+  to `--space-6`. `.card-header-row` carries the full-width hairline
+  for cards with header actions (title itself has no border there).
+- `.btn` never wraps or shrinks (`white-space: nowrap; flex-shrink: 0`)
+  — this fixed a clipped glossary save button on Screen 4.
+- Re-audit scores (independent): progress clarity 8/10; copy lightness
+  7, first-time friendliness 7, consistency 7, style 6 (residual:
+  spacing rhythm unification across cards). The empty-message update
+  banner is now guarded (no empty alert box).
 
 ## Future work
 

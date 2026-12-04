@@ -2,7 +2,7 @@
  * Screen 3: 13-Stage Job Progress, Side-by-Side Review, Separated Manual Edit & Zero-LLM Retypeset (Section 7).
  */
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   PIPELINE_STAGES_13,
   type ArtifactSaveResult,
@@ -201,6 +201,132 @@ function sanitizeJobErrorMessage(rawMessage: string | null | undefined, fallback
   return safe;
 }
 
+function derivePlainActivityLine(job: Job): string {
+  const totalPages = Math.max(0, job.total_pages || 0);
+  const activePage =
+    typeof job.current_page === "number" && job.current_page > 0
+      ? Math.min(job.current_page, totalPages || job.current_page)
+      : totalPages > 0
+      ? Math.min(job.processed_pages + 1, totalPages)
+      : null;
+  const pageLabel =
+    totalPages > 0 && activePage !== null ? `${activePage} / ${totalPages} ページ目` : null;
+
+  switch (job.state) {
+    case "created":
+    case "preflight":
+      return "PDFファイルを確認して翻訳の準備をしています...";
+    case "parsing":
+      return pageLabel
+        ? `${pageLabel}のレイアウトと数式を解析しています...`
+        : "PDFのレイアウトと数式を解析しています...";
+    case "awaiting_review":
+      return "保護範囲の確認待ちです。準備ができたら再開してください。";
+    case "translating":
+      if (pageLabel && job.total_blocks > 0) {
+        return `${pageLabel}を翻訳しています（${job.processed_blocks} / ${job.total_blocks} ブロック完了）`;
+      }
+      if (pageLabel) {
+        return `${pageLabel}を翻訳しています...`;
+      }
+      return "本文を翻訳しています...";
+    case "validating":
+      return "訳文と数式・記号の保護状態を確認しています...";
+    case "typesetting":
+      return pageLabel
+        ? `${pageLabel}の日本語PDFを組版・出力しています...`
+        : "日本語PDFを組版・出力しています...";
+    case "completed":
+      return totalPages > 0
+        ? `全 ${totalPages} ページの翻訳とPDF作成が完了しました。`
+        : "翻訳とPDF作成が完了しました。";
+    case "completed_with_warnings":
+      return totalPages > 0
+        ? `全 ${totalPages} ページの翻訳が完了しました（要確認箇所があります）。`
+        : "翻訳が完了しました（要確認箇所があります）。";
+    case "canceled":
+      return "安全停止により翻訳を停止しました。続きから再開できます。";
+    case "interrupted":
+      return "処理が中断されました。問題を確認のうえ再開できます。";
+    case "failed":
+      return "エラーにより停止しました。下のエラー内容を確認してください。";
+    default:
+      return job.current_stage || "処理を進めています...";
+  }
+}
+
+interface EtaSmoothState {
+  jobId: string;
+  jobState: JobState;
+  lastRawEta: number;
+  smoothed: number;
+}
+
+function useSmoothedEtaSeconds(
+  jobId: string,
+  jobState: JobState,
+  isRunning: boolean,
+  rawEta: number | null | undefined
+): number | null {
+  const stateRef = useRef<EtaSmoothState | null>(null);
+
+  if (!isRunning) {
+    stateRef.current = null;
+    return null;
+  }
+
+  const hasValidRaw =
+    rawEta !== null &&
+    rawEta !== undefined &&
+    Number.isFinite(rawEta) &&
+    rawEta >= 0;
+
+  if (!hasValidRaw) {
+    if (
+      stateRef.current &&
+      stateRef.current.jobId === jobId &&
+      stateRef.current.jobState === jobState
+    ) {
+      return stateRef.current.smoothed;
+    }
+    return null;
+  }
+
+  const prev = stateRef.current;
+
+  if (!prev || prev.jobId !== jobId || prev.jobState !== jobState) {
+    stateRef.current = {
+      jobId,
+      jobState,
+      lastRawEta: rawEta,
+      smoothed: rawEta,
+    };
+    return rawEta;
+  }
+
+  if (prev.lastRawEta === rawEta) {
+    return prev.smoothed;
+  }
+
+  let next: number;
+  if (rawEta <= prev.smoothed) {
+    next = prev.smoothed * 0.6 + rawEta * 0.4;
+  } else {
+    const damped = prev.smoothed * 0.85 + rawEta * 0.15;
+    const maxUpStep = Math.max(5, prev.smoothed * 0.1);
+    next = Math.min(damped, prev.smoothed + maxUpStep);
+  }
+
+  const clamped = Math.max(0, next);
+  stateRef.current = {
+    jobId,
+    jobState,
+    lastRawEta: rawEta,
+    smoothed: clamped,
+  };
+  return clamped;
+}
+
 export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   document,
   originalPdfBytes,
@@ -381,6 +507,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
     job.state === "awaiting_review" ||
     job.state === "failed";
 
+  const isCompleted =
+    job.state === "completed" || job.state === "completed_with_warnings";
   const displayPercent = computeDisplayPercent(job);
   const startIso = job.started_at || job.created_at;
   const startMs = Date.parse(startIso);
@@ -390,18 +518,23 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
     Number.isFinite(startMs) && Number.isFinite(endMs)
       ? Math.max(0, (endMs - startMs) / 1000)
       : null;
+  const smoothedEtaSeconds = useSmoothedEtaSeconds(
+    job.id,
+    job.state,
+    isJobRunning,
+    job.estimated_remaining_seconds
+  );
   const etaText =
     job.state === "completed" || job.state === "completed_with_warnings"
       ? "完了"
       : isJobRunning
-      ? job.estimated_remaining_seconds !== null &&
-        job.estimated_remaining_seconds !== undefined &&
-        Number.isFinite(job.estimated_remaining_seconds)
-        ? `残り約 ${formatDurationJa(job.estimated_remaining_seconds)}`
+      ? smoothedEtaSeconds !== null
+        ? `残り約 ${formatDurationJa(smoothedEtaSeconds)}`
         : "計算中..."
       : job.state === "canceled"
       ? "停止済み"
       : "中断中";
+  const activityLine = derivePlainActivityLine(job);
 
   const pageMeta = document.pages.find((p) => p.page_index === currentPageIndex0) || {
     width_pt: 595,
@@ -452,73 +585,92 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
       )}
 
       {/* Top Panel: Hero Progress Card, 4-Step Stepper & Job Control */}
-      <section className="hero-progress-card">
+      <section className={`hero-progress-card${isCompleted ? " is-completed" : ""}`}>
+        {/* Top Title + Badges Row */}
+        <div className="hero-top-row">
+          <h2 className="card-title" style={{ margin: 0, paddingBottom: 0, borderBottom: "none" }}>
+            翻訳の進行状況
+          </h2>
+          <div className="hero-badge-group">
+            <span
+              data-testid="job-state-badge"
+              className={`badge ${
+                job.state === "completed"
+                  ? "badge-success"
+                  : job.state === "completed_with_warnings"
+                  ? "badge-warning"
+                  : job.state === "failed"
+                  ? "badge-error"
+                  : "badge-info"
+              }`}
+            >
+              状態: {job.state} ({job.current_stage})
+            </span>
+
+            <span
+              data-testid="job-engine-mode-badge"
+              className={`badge ${job.is_mock_run ? "badge-warning" : "badge-success"}`}
+            >
+              {job.is_mock_run
+                ? "[MOCK 疑似翻訳]"
+                : `[実機 ${
+                    job.execution_provenance?.model_display_name ||
+                    (job.config.model_name === "plamo-3-translate-0.8b-Q4_K_M"
+                      ? "PLaMo 3 Translate 0.8B"
+                      : job.config.model_name === "plamo-3-translate-2b-Q4_K_M"
+                      ? "PLaMo 3 Translate 2B"
+                      : job.config.model_name)
+                  }]`}
+            </span>
+
+            {job.outputs_stale && (
+              <span data-testid="job-stale-badge" className="badge badge-warning">
+                ⚠ 成果物未同期（要再翻訳・再組版）
+              </span>
+            )}
+
+            {isCancelRequestedWaiting && (
+              <span
+                data-testid="cancel-requested-badge"
+                className="badge badge-warning"
+              >
+                ⏳ 停止要求中（安全区切り待機中）
+              </span>
+            )}
+            {isCancelCompleted && (
+              <span
+                data-testid="cancel-completed-badge"
+                className="badge badge-error"
+              >
+                ⏹ 停止完了（キャンセル済み）
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Primary KPI Strip: Remaining Time (Hero #1) + Percent (Hero #2) + Actions */}
         <div className="hero-progress-header">
-          <div>
-            <h2 className="card-title" style={{ marginBottom: "var(--space-2)" }}>
-              翻訳の進行状況 <span className="text-meta">({job.id})</span>
-            </h2>
-            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "center" }}>
-              <span
-                data-testid="job-state-badge"
-                className={`badge ${
-                  job.state === "completed"
-                    ? "badge-success"
-                    : job.state === "completed_with_warnings"
-                    ? "badge-warning"
-                    : job.state === "failed"
-                    ? "badge-error"
-                    : "badge-info"
-                }`}
-              >
-                状態: {job.state} ({job.current_stage})
+          <div className="hero-kpi-pair">
+            <div className="hero-eta-block" data-testid="job-eta">
+              <span className="hero-kpi-label">
+                {isCompleted ? "ステータス" : "残り時間の目安"}
               </span>
+              <strong className={`hero-eta-value${isCompleted ? " is-done" : ""}`}>
+                {etaText}
+              </strong>
+            </div>
 
-              <span
-                data-testid="job-engine-mode-badge"
-                className={`badge ${job.is_mock_run ? "badge-warning" : "badge-success"}`}
-              >
-                {job.is_mock_run
-                  ? "[MOCK 疑似翻訳]"
-                  : `[実機 ${
-                      job.execution_provenance?.model_display_name ||
-                      (job.config.model_name === "plamo-3-translate-0.8b-Q4_K_M"
-                        ? "PLaMo 3 Translate 0.8B"
-                        : job.config.model_name === "plamo-3-translate-2b-Q4_K_M"
-                        ? "PLaMo 3 Translate 2B"
-                        : job.config.model_name)
-                    }]`}
-              </span>
+            <span className="hero-kpi-divider" aria-hidden="true" />
 
-              {job.outputs_stale && (
-                <span data-testid="job-stale-badge" className="badge badge-warning">
-                  ⚠ 成果物未同期（要再翻訳・再組版）
-                </span>
-              )}
-
-              {isCancelRequestedWaiting && (
-                <span
-                  data-testid="cancel-requested-badge"
-                  className="badge badge-warning"
-                >
-                  ⏳ 停止要求中（安全区切り待機中）
-                </span>
-              )}
-              {isCancelCompleted && (
-                <span
-                  data-testid="cancel-completed-badge"
-                  className="badge badge-error"
-                >
-                  ⏹ 停止完了（キャンセル済み）
-                </span>
-              )}
+            <div className="hero-percent-block">
+              <span className="hero-kpi-label">進捗</span>
+              <div className="hero-percent" data-testid="job-progress-percent">
+                {displayPercent}%
+              </div>
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "var(--space-3)", flexWrap: "wrap" }}>
-            <div className="hero-percent" data-testid="job-progress-percent">
-              {displayPercent}%
-            </div>
+          <div className="hero-action-group">
             {isJobRunning && (
               <button
                 type="button"
@@ -545,7 +697,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           </div>
         </div>
 
-        {/* Visual Progress Bar & Live ETA */}
+        {/* Smooth Progress Bar */}
         <div
           className="progress-bar-track"
           role="progressbar"
@@ -555,26 +707,19 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           aria-valuemax={100}
         >
           <div
-            className="progress-bar-fill"
+            className={`progress-bar-fill${isCompleted ? " is-done" : ""}`}
             style={{ width: `${displayPercent}%` }}
           />
         </div>
 
+        {/* Plain-Language Current Activity + Elapsed Time */}
         <div className="hero-eta-row">
-          <div
-            data-testid="job-stage-detail"
-            style={{ fontWeight: 600, color: "var(--color-text-primary)" }}
-          >
-            {job.stage_detail || job.current_stage}
+          <div className="hero-activity-line" data-testid="job-activity-summary">
+            {activityLine}
           </div>
-          <div style={{ display: "flex", gap: "var(--space-4)", flexWrap: "wrap" }}>
-            <span data-testid="job-elapsed-time">
-              経過時間: <strong>{formatDurationJa(elapsedSeconds)}</strong>
-            </span>
-            <span data-testid="job-eta">
-              予測残り時間: <strong>{etaText}</strong>
-            </span>
-          </div>
+          <span className="hero-elapsed-meta" data-testid="job-elapsed-time">
+            経過時間: <strong>{formatDurationJa(elapsedSeconds)}</strong>
+          </span>
         </div>
 
         {/* 4-Step High-Level Milestone Stepper */}
@@ -594,14 +739,6 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               </div>
             );
           })}
-        </div>
-
-        <div className="stat-strip">
-          <span className="stat-chip" data-testid="job-progress-counts">
-            ページ: {job.processed_pages}/{job.total_pages} | ブロック:{" "}
-            {job.processed_blocks}/{job.total_blocks} | 再試行: {job.retry_count}回 | 警告:{" "}
-            {job.warning_count}件 | 再組版rev: {job.retypeset_revision}
-          </span>
         </div>
 
         {(() => {
@@ -679,7 +816,20 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
 
         {/* Collapsible Technical Pipeline Details Drawer */}
         <details className="details-drawer">
-          <summary>詳細な処理ステップ（13ステージ・実行詳細）を表示</summary>
+          <summary>処理の詳細（13ステージ・実行情報）</summary>
+          <div className="hero-tech-meta">
+            <div data-testid="job-stage-detail" className="text-meta">
+              {job.stage_detail || job.current_stage}
+            </div>
+            <div className="text-mono text-meta">ジョブID: {job.id}</div>
+          </div>
+          <div className="stat-strip" style={{ marginBottom: "var(--space-3)" }}>
+            <span className="stat-chip" data-testid="job-progress-counts">
+              ページ: {job.processed_pages}/{job.total_pages} | ブロック:{" "}
+              {job.processed_blocks}/{job.total_blocks} | 再試行: {job.retry_count}回 | 警告:{" "}
+              {job.warning_count}件 | 再組版rev: {job.retypeset_revision}
+            </span>
+          </div>
           {job.execution_provenance && job.execution_provenance.total_blocks !== undefined && (
             <div
               data-testid="job-execution-provenance"
@@ -765,24 +915,16 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
 
       {/* Artifacts & Zero-LLM Retypeset Bar */}
       <section className="card" style={{ marginBottom: "var(--space-4)" }}>
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "var(--space-3)",
-          }}
-        >
+        <div className="card-header-row">
           <div>
             <h3
               className="card-title"
               style={{ fontSize: "var(--text-h3)", marginBottom: "2px" }}
             >
-              成果物ダウンロード ＆ PDF再組版
+              PDFの保存・再組版
             </h3>
             <div className="text-meta">
-              手動修正後、LLM呼び出し0回でPDFのみを高速に更新します。「保存先を選んで保存」から任意のフォルダ・ファイル名を指定して保存できます。
+              手動修正をPDFへ即反映できます（AI再翻訳なし）。
             </div>
           </div>
 
@@ -809,7 +951,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 checked={strictRetypesetGate}
                 onChange={(ev) => setStrictRetypesetGate(ev.target.checked)}
               />
-              警告・エラーがある場合は再組版を拒否 (422検査)
+              警告があれば再組版を中止
             </label>
             <button
               type="button"
@@ -820,7 +962,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             >
               {isRetypesetting
                 ? "再組版中..."
-                : "🔄 LLM呼び出しなしでPDF再組版 (Retypeset)"}
+                : "🔄 PDFを再組版"}
             </button>
           </div>
         </div>
@@ -889,9 +1031,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           ) : (
             artifacts.map((art) => {
               const labelMap: Record<ArtifactType, string> = {
-                mono_ja_pdf: "📄 日本語単一PDF (mono_ja_pdf)",
-                dual_bilingual_pdf: "📖 見開き対訳PDF (dual_bilingual_pdf)",
-                roundtrip_pdf: "🔁 非翻訳ラウンドトリップPDF",
+                mono_ja_pdf: "📄 日本語PDF",
+                dual_bilingual_pdf: "📖 見開き対訳PDF",
+                roundtrip_pdf: "🔁 検証用ラウンドトリップPDF",
                 validation_report_json: "📊 検証レポートJSON",
               };
               const suggestedName = buildSuggestedArtifactFilename(
@@ -965,9 +1107,12 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                       <span className="badge badge-warning">[MOCK]</span>
                     )}
                   </div>
-                  <div className="text-mono" style={{ color: "var(--color-text-muted)" }}>
-                    SHA-256: {art.sha256_hash.slice(0, 16)}... ({art.file_size_bytes.toLocaleString()}{" "}
-                    bytes)
+                  <div
+                    className="text-mono"
+                    style={{ color: "var(--color-text-muted)" }}
+                    title={`SHA-256: ${art.sha256_hash}`}
+                  >
+                    サイズ: {art.file_size_bytes.toLocaleString()} bytes
                   </div>
                   <div className="artifact-card-actions">
                     <button
@@ -1011,14 +1156,14 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             className="card-title"
             style={{ fontSize: "var(--text-h3)", marginBottom: "var(--space-2)" }}
           >
-            要確認箇所・検証イシュー一覧 ({issues.length}件 — クリックで該当ページ・ブロックへジャンプ)
+            要確認箇所 ({issues.length}件)
           </h3>
           <div style={{ maxHeight: "160px", overflowY: "auto" }}>
             <table className="compact-table">
               <thead>
                 <tr>
                   <th>重要度</th>
-                  <th>ページ (1始まり)</th>
+                  <th>ページ</th>
                   <th>コード</th>
                   <th>内容</th>
                   <th>操作</th>
@@ -1072,18 +1217,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
       <div className="grid-2col">
         {/* Left: Original PDF Preview + Page Block Selector */}
         <section className="card">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: "var(--space-2)",
-              marginBottom: "var(--space-3)",
-            }}
-          >
-            <h3 className="card-title" style={{ fontSize: "var(--text-h3)", margin: 0 }}>
-              左：原本ページ ＆ ブロック一覧 (Page {safeDisplayPage}/{totalPages})
+          <div className="card-header-row">
+            <h3 className="card-title" style={{ fontSize: "var(--text-h3)" }}>
+              原本とブロック一覧 (P.{safeDisplayPage}/{totalPages})
             </h3>
             <div style={{ display: "flex", gap: "var(--space-2)" }}>
               <button
@@ -1092,7 +1228,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 disabled={safeDisplayPage <= 1}
                 onClick={() => requestSelectPageAndBlock(safeDisplayPage - 1, null)}
               >
-                ◀ 前頁
+                ◀ 前へ
               </button>
               <button
                 type="button"
@@ -1100,7 +1236,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 disabled={safeDisplayPage >= totalPages}
                 onClick={() => requestSelectPageAndBlock(safeDisplayPage + 1, null)}
               >
-                次頁 ▶
+                次へ ▶
               </button>
             </div>
           </div>
@@ -1267,27 +1403,23 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             <div>ブロックを選択してください。</div>
           ) : (
             <>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: "var(--space-2)",
-                  marginBottom: "var(--space-3)",
-                }}
-              >
-                <h3 className="card-title" style={{ fontSize: "var(--text-h3)", margin: 0 }}>
-                  右：対訳検査・手動修正 ({selectedBlock.id})
+              <div className="card-header-row">
+                <h3 className="card-title" style={{ fontSize: "var(--text-h3)" }}>
+                  対訳の確認・手動修正
                 </h3>
-                <span className="badge badge-neutral" data-testid="selected-block-rev">
-                  edit_revision: {selectedBlock.edit_revision}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: "var(--space-2)", flexWrap: "wrap" }}>
+                  <span className="text-mono text-meta" title={selectedBlock.id}>
+                    {selectedBlock.id}
+                  </span>
+                  <span className="badge badge-neutral" data-testid="selected-block-rev">
+                    edit_revision: {selectedBlock.edit_revision}
+                  </span>
+                </div>
               </div>
 
               {/* 1. Original Source & Masked Source */}
               <div className="form-group">
-                <label className="form-label">英語原文 (source_text)</label>
+                <label className="form-label">原文（英語）</label>
                 <div
                   data-testid="inspector-source-text"
                   className="subpanel-subtle text-prose"
@@ -1299,7 +1431,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               {selectedBlock.protected_items.length > 0 && (
                 <div className="form-group">
                   <label className="form-label">
-                    インライン保護プレースホルダ（訳文内で必ず維持）
+                    保護記号（削除しないでください）
                   </label>
                   <div
                     data-testid="inspector-protected-items"
@@ -1328,7 +1460,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   }}
                 >
                   <label className="form-label">
-                    AIモデル訳文 (<code>translation_text</code> — 読み取り専用・分離保持)
+                    AI訳文（読み取り専用）
                   </label>
                   <button
                     type="button"
@@ -1350,7 +1482,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                       ? "部分再翻訳中..."
                       : selectedBlock.split_role === "formula"
                       ? "分割数式（原文保護）"
-                      : "このブロックのみ部分再翻訳"}
+                      : "このブロックを再翻訳"}
                   </button>
                 </div>
                 <div
@@ -1358,7 +1490,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   className="subpanel-subtle text-prose"
                   style={{ minHeight: "42px" }}
                 >
-                  {selectedBlock.translation_text ?? "（AI訳なし / 保護またはフォールバック）"}
+                  {selectedBlock.translation_text ?? "（訳文なし・原文保護）"}
                 </div>
               </div>
 
@@ -1372,7 +1504,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   }}
                 >
                   <label className="form-label" htmlFor="manual-translation-textarea">
-                    手動修正訳文 (<code>manual_translation_text</code>)
+                    手動修正（任意）
                     {isDirty && (
                       <span
                         data-testid="dirty-indicator"
@@ -1391,7 +1523,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                       disabled={isSavingBlock}
                       onClick={() => void handleRevertToAiTranslation()}
                     >
-                      手動修正を解除（AI訳に戻す）
+                      AI訳に戻す
                     </button>
                   )}
                 </div>
