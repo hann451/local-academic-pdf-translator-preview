@@ -16,9 +16,14 @@ Windows 環境では自動セットアップによる導入を推奨していま
 
 * **`<> Code` → `Download ZIP`** → すべて展開 → **`初回セットアップ.bat`** → モデル選択（既定は軽量な **0.8B**）・利用条件への同意 → ツール＆モデルの自動構築 → デスクトップからの起動まで、コマンド入力なしで完了します。
 
+<video src="https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4" controls muted loop playsinline width="100%"></video>
+
+<details>
+<summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
+
 ![GitHub ZIP取得から初回セットアップ・起動までの導入デモ](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_setup_walkthrough_demo.gif)
 
-<p><sub>▶ 滑らかな動画版（MP4）は<a href="https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4">こちら</a></sub></p>
+</details>
 
 1. リポジトリの [ダウンロードリンク（ZIP）](https://github.com/hann451/local-academic-pdf-translator-preview/archive/refs/heads/main.zip) から最新版 ZIP をダウンロードします（`<> Code` → `Download ZIP`）。
 2. ZIP ファイルを右クリックして **「すべて展開」** で通常使うフォルダーに展開します。ZIP内から直接実行せず、必ず展開してから利用してください。また、セットアップ後の移動は避けてください。
@@ -62,9 +67,14 @@ Windows 環境では自動セットアップによる導入を推奨していま
 3. **画面3（進行・対訳レビュー）:** 翻訳中の進捗率（％）・経過時間・予測残り時間（ETA）をリアルタイム表示し、完了後は見開き対訳の確認や気になる訳文の手動修正（LLM 呼び出し 0 回での高速再組版）を経て、日本語単一 PDF・見開き対訳 PDF・検証レポート JSON を保存できます。
 4. **画面4（用語集・診断）:** 用語集の管理や推論サーバーの診断に加え、導入済みモデルの切替（0.8B / 2B / 8B）と GitHub 最新版へのソフトウェア更新をワンクリックで行えます。
 
+<video src="https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_app_showcase_demo.mp4" controls muted loop playsinline width="100%"></video>
+
+<details>
+<summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
+
 ![現行UIデモ：PDF登録・進捗と残り時間・対訳レビュー・モデル切替と更新](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_app_showcase_demo.gif)
 
-<p><sub>▶ 滑らかな動画版（MP4）は<a href="https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/12_app_showcase_demo.mp4">こちら</a></sub></p>
+</details>
 
 ---
 
