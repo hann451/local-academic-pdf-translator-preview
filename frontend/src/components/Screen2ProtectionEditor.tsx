@@ -93,71 +93,71 @@ const BLOCK_KIND_STYLES: Record<BlockKind, BlockVisualStyle> = {
   title: {
     labelJa: "タイトル",
     shortIcon: "[T]",
-    stroke: "#1d4ed8",
-    fill: "rgba(29, 78, 216, 0.08)",
+    stroke: "#1E3A5F",
+    fill: "rgba(30, 58, 95, 0.08)",
     dashArray: "none",
   },
   heading: {
     labelJa: "見出し",
     shortIcon: "[§]",
-    stroke: "#1d4ed8",
-    fill: "rgba(29, 78, 216, 0.08)",
+    stroke: "#1E3A5F",
+    fill: "rgba(30, 58, 95, 0.08)",
     dashArray: "none",
   },
   paragraph: {
     labelJa: "本文段落",
     shortIcon: "[¶]",
-    stroke: "#0f766e",
-    fill: "rgba(15, 118, 110, 0.07)",
+    stroke: "#115E59",
+    fill: "rgba(17, 94, 89, 0.07)",
     dashArray: "none",
   },
   caption: {
     labelJa: "キャプション",
     shortIcon: "[Cap]",
-    stroke: "#0369a1",
-    fill: "rgba(3, 105, 161, 0.08)",
+    stroke: "#1B4980",
+    fill: "rgba(27, 73, 128, 0.08)",
     dashArray: "4 2",
   },
   isolated_formula: {
     labelJa: "独立数式 (保護)",
     shortIcon: "[∑]",
-    stroke: "#7c3aed",
-    fill: "rgba(124, 58, 237, 0.14)",
+    stroke: "#732343",
+    fill: "rgba(115, 35, 67, 0.16)",
     dashArray: "6 3",
   },
   figure: {
     labelJa: "図・ベクター (保護)",
     shortIcon: "[▣]",
-    stroke: "#b45309",
-    fill: "rgba(180, 83, 9, 0.12)",
+    stroke: "#7C4206",
+    fill: "rgba(124, 66, 6, 0.12)",
     dashArray: "8 3 2 3",
   },
   table: {
     labelJa: "表・グリッド (保護)",
     shortIcon: "[⊞]",
-    stroke: "#be123c",
-    fill: "rgba(190, 18, 60, 0.11)",
+    stroke: "#981B1B",
+    fill: "rgba(152, 27, 27, 0.11)",
     dashArray: "3 3",
   },
   reference: {
     labelJa: "参考文献 (保護)",
     shortIcon: "[Ref]",
-    stroke: "#475569",
-    fill: "rgba(71, 85, 105, 0.10)",
+    stroke: "#3F4650",
+    fill: "rgba(63, 70, 80, 0.10)",
     dashArray: "2 2",
   },
   header_footer: {
     labelJa: "ヘッダ/フッタ (保護)",
     shortIcon: "[H/F]",
-    stroke: "#64748b",
-    fill: "rgba(100, 116, 139, 0.08)",
+    stroke: "#555D68",
+    fill: "rgba(85, 93, 104, 0.08)",
     dashArray: "2 4",
   },
   unknown: {
     labelJa: "未分類",
     shortIcon: "[?]",
-    stroke: "#6b7280",
-    fill: "rgba(107, 114, 128, 0.08)",
+    stroke: "#555D68",
+    fill: "rgba(85, 93, 104, 0.08)",
     dashArray: "4 4",
   },
 };
@@ -169,25 +169,25 @@ const PROTECTION_MODE_LABELS: Record<
   do_not_translate: {
     label: "翻訳しない (DO_NOT_TRANSLATE)",
     icon: "[🔒不翻訳]",
-    color: "#dc2626",
+    color: "#981B1B",
     dash: "5 2",
   },
   protect_as_formula: {
     label: "数式として保護 (PROTECT_AS_FORMULA)",
     icon: "[🔒∑数式]",
-    color: "#7c3aed",
+    color: "#732343",
     dash: "7 3",
   },
   protect_as_figure: {
     label: "図として保護 (PROTECT_AS_FIGURE)",
     icon: "[🔒▣図]",
-    color: "#d97706",
+    color: "#7C4206",
     dash: "9 3 2 3",
   },
   translate_as_body: {
     label: "本文として翻訳 (TRANSLATE_AS_BODY)",
     icon: "[✎本文指定]",
-    color: "#059669",
+    color: "#155734",
     dash: "none",
   },
 };
@@ -498,18 +498,18 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
   return (
     <div className="screen-container" data-testid="screen2-protection-editor">
       {/* Toolbar */}
-      <div className="card" style={{ marginBottom: "16px", padding: "12px 16px" }}>
+      <div className="card" style={{ marginBottom: "var(--space-4)", padding: "var(--space-3) var(--space-4)" }}>
         <div
           style={{
             display: "flex",
             flexWrap: "wrap",
-            gap: "14px",
+            gap: "var(--space-3)",
             alignItems: "center",
             justifyContent: "space-between",
           }}
         >
           {/* Page Navigation (1-indexed) */}
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
             <button
               type="button"
               className="btn btn-secondary"
@@ -534,13 +534,13 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           </div>
 
           {/* Zoom & Rotation */}
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <label style={{ fontSize: "13px", fontWeight: 600 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--space-3)" }}>
+            <label style={{ fontSize: "var(--text-meta)", fontWeight: 600 }}>
               倍率:
               <select
                 data-testid="zoom-select"
                 className="form-input"
-                style={{ width: "auto", marginLeft: "6px", display: "inline-block" }}
+                style={{ width: "auto", marginLeft: "var(--space-2)", display: "inline-block" }}
                 value={scale}
                 onChange={(ev) => setScale(Number(ev.target.value))}
               >
@@ -552,12 +552,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               </select>
             </label>
 
-            <label style={{ fontSize: "13px", fontWeight: 600 }}>
+            <label style={{ fontSize: "var(--text-meta)", fontWeight: 600 }}>
               表示回転:
               <select
                 data-testid="rotation-select"
                 className="form-input"
-                style={{ width: "auto", marginLeft: "6px", display: "inline-block" }}
+                style={{ width: "auto", marginLeft: "var(--space-2)", display: "inline-block" }}
                 value={userRotation}
                 onChange={(ev) =>
                   setUserRotation(Number(ev.target.value) as 0 | 90 | 180 | 270)
@@ -573,7 +573,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           </div>
 
           {/* Save Status & Actions */}
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--space-3)", flexWrap: "wrap" }}>
             <span
               data-testid="screen2-sync-status"
               className={`badge ${
@@ -667,7 +667,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           <div
             data-testid="screen2-sync-loading-banner"
             className="alert alert-info"
-            style={{ marginTop: "10px", fontSize: "13px" }}
+            style={{ marginTop: "var(--space-3)", fontSize: "var(--text-meta)" }}
           >
             選択中文書の最新のブロック一覧およびブロック分割指定を取得しています...
           </div>
@@ -679,13 +679,13 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             data-testid="screen2-sync-error-banner"
             className="alert alert-error"
             style={{
-              marginTop: "10px",
-              fontSize: "13px",
+              marginTop: "var(--space-3)",
+              fontSize: "var(--text-meta)",
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
               flexWrap: "wrap",
-              gap: "8px",
+              gap: "var(--space-2)",
             }}
           >
             <div>
@@ -712,20 +712,20 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             data-testid="screen2-unsaved-sync-warning"
             className="alert alert-warning"
             style={{
-              marginTop: "10px",
-              fontSize: "13px",
+              marginTop: "var(--space-3)",
+              fontSize: "var(--text-meta)",
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
               flexWrap: "wrap",
-              gap: "8px",
+              gap: "var(--space-2)",
             }}
           >
             <div>
               <strong>未保存の編集を保護しました:</strong>{" "}
               未確定の分割プレビューまたは入力中のメモがあるため、最新状態による無断上書きを行っていません。
             </div>
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -754,7 +754,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             role="alert"
             data-testid="pending-splits-job-warning"
             className="alert alert-warning"
-            style={{ marginTop: "10px", fontSize: "13px" }}
+            style={{ marginTop: "var(--space-3)", fontSize: "var(--text-meta)" }}
           >
             <div>
               <strong>⚠ 適用保留中（pending）の分割設定が {pendingSplits.length} 件あります:</strong>{" "}
@@ -766,8 +766,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: "6px",
-                marginTop: "6px",
+                gap: "var(--space-2)",
+                marginTop: "var(--space-2)",
                 fontWeight: 600,
               }}
             >
@@ -787,7 +787,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             role="alert"
             data-testid="screen2-job-start-error"
             className="alert alert-error"
-            style={{ marginTop: "10px", fontSize: "13px" }}
+            style={{ marginTop: "var(--space-3)", fontSize: "var(--text-meta)" }}
           >
             <strong>ジョブ開始エラー:</strong> {jobStartError}
           </div>
@@ -797,16 +797,16 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
         <div
           data-testid="block-legend"
           style={{
-            marginTop: "12px",
-            paddingTop: "10px",
-            borderTop: "1px solid #e2e8f0",
+            marginTop: "var(--space-3)",
+            paddingTop: "var(--space-3)",
+            borderTop: "1px solid var(--color-border-subtle)",
             display: "flex",
             flexWrap: "wrap",
-            gap: "12px",
-            fontSize: "12px",
+            gap: "var(--space-3)",
+            fontSize: "var(--text-badge)",
           }}
         >
-          <strong style={{ color: "#334155" }}>凡例（色＋記号＋線種）:</strong>
+          <strong style={{ color: "var(--color-text-secondary)" }}>凡例（色＋記号＋線種）:</strong>
           {(
             [
               "paragraph",
@@ -824,12 +824,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
-                  gap: "4px",
+                  gap: "var(--space-1)",
                   padding: "2px 6px",
-                  borderRadius: "4px",
+                  borderRadius: "var(--radius-sm)",
                   border: `2px ${st.dashArray === "none" ? "solid" : "dashed"} ${st.stroke}`,
                   backgroundColor: st.fill,
-                  color: "#0f172a",
+                  color: "var(--color-text-primary)",
                 }}
               >
                 <code>{st.shortIcon}</code> {st.labelJa}
@@ -840,11 +840,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: "4px",
+              gap: "var(--space-1)",
               padding: "2px 6px",
-              borderRadius: "4px",
-              border: "2px dashed #dc2626",
-              backgroundColor: "rgba(220, 38, 38, 0.12)",
+              borderRadius: "var(--radius-sm)",
+              border: "2px dashed var(--color-danger-solid)",
+              backgroundColor: "var(--color-danger-bg)",
+              color: "var(--color-danger-text)",
             }}
           >
             <code>[🔒手動]</code> 手動保護領域 (Manual)
@@ -853,11 +854,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: "4px",
+              gap: "var(--space-1)",
               padding: "2px 6px",
-              borderRadius: "4px",
-              border: "2px dotted #ea580c",
-              backgroundColor: "rgba(234, 88, 12, 0.15)",
+              borderRadius: "var(--radius-sm)",
+              border: "2px dotted var(--color-warning-text)",
+              backgroundColor: "var(--color-warning-bg)",
+              color: "var(--color-warning-text)",
             }}
           >
             <code>[⚠原文保持]</code> フォールバック (Fallback)
@@ -869,7 +871,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
         <div
           data-testid="screen2-notice-banner"
           className="alert alert-info"
-          style={{ marginBottom: "12px", fontSize: "13px" }}
+          style={{ marginBottom: "var(--space-3)", fontSize: "var(--text-meta)" }}
         >
           {dragNotice || saveMessage}
         </div>
@@ -882,9 +884,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
           style={{
             overflow: "auto",
             minWidth: 0,
-            backgroundColor: "#e2e8f0",
-            padding: "16px",
-            borderRadius: "8px",
+            backgroundColor: "var(--color-surface-subtle)",
+            border: "1px solid var(--color-border-subtle)",
+            padding: "var(--space-4)",
+            borderRadius: "var(--radius-lg)",
             minHeight: "520px",
           }}
         >
@@ -959,18 +962,18 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     height={h}
                     fill={
                       isFallback
-                        ? "rgba(234, 88, 12, 0.18)"
+                        ? "rgba(124, 66, 6, 0.16)"
                         : blk.split_role === "formula"
-                        ? "rgba(124, 58, 237, 0.15)"
+                        ? "rgba(115, 35, 67, 0.16)"
                         : st.fill
                     }
                     stroke={
                       isFallback
-                        ? "#ea580c"
+                        ? "#7C4206"
                         : blk.split_role === "formula"
-                        ? "#7c3aed"
+                        ? "#732343"
                         : isManualProtected
-                        ? "#dc2626"
+                        ? "#981B1B"
                         : st.stroke
                     }
                     strokeWidth={isSelected ? 2.5 : isSplitChild ? 2 : 1.4}
@@ -981,7 +984,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     y={Math.max(11, y + 11)}
                     fontSize={10}
                     fontWeight={700}
-                    fill="#0f172a"
+                    fill="#1A1D21"
                     style={{ pointerEvents: "none" }}
                   >
                     {st.shortIcon} #{blk.reading_order + 1} ({sourceBadge})
@@ -1021,7 +1024,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     y={y}
                     width={w}
                     height={h}
-                    fill="rgba(220, 38, 38, 0.14)"
+                    fill="rgba(152, 27, 27, 0.12)"
                     stroke={modeInfo.color}
                     strokeWidth={isSelected ? 3 : 2}
                     strokeDasharray={modeInfo.dash}
@@ -1060,8 +1063,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     y={vp[1]}
                     width={Math.max(4, vp[2] - vp[0])}
                     height={Math.max(4, vp[3] - vp[1])}
-                    fill="rgba(217, 119, 6, 0.12)"
-                    stroke="#d97706"
+                    fill="rgba(124, 66, 6, 0.12)"
+                    stroke="#7C4206"
                     strokeWidth={2}
                     strokeDasharray="6 3"
                   />
@@ -1085,10 +1088,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                           height={Math.max(4, pvp[3] - pvp[1])}
                           fill={
                             isFormulaPart
-                              ? "rgba(124, 58, 237, 0.22)"
-                              : "rgba(13, 148, 136, 0.14)"
+                              ? "rgba(115, 35, 67, 0.16)"
+                              : "rgba(17, 94, 89, 0.14)"
                           }
-                          stroke={isFormulaPart ? "#7c3aed" : "#0d9488"}
+                          stroke={isFormulaPart ? "#732343" : "#115E59"}
                           strokeWidth={2}
                           strokeDasharray={isFormulaPart ? "none" : "5 3"}
                         />
@@ -1097,7 +1100,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                           y={Math.max(12, pvp[1] + 12)}
                           fontSize={10}
                           fontWeight={700}
-                          fill={isFormulaPart ? "#5b21b6" : "#115e59"}
+                          fill={isFormulaPart ? "#732343" : "#115E59"}
                           style={{ pointerEvents: "none" }}
                         >
                           {part.will_protect ? "🔒" : "📝"} {part.label_ja}
@@ -1116,7 +1119,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                           width={Math.max(4, svp[2] - svp[0])}
                           height={Math.max(4, svp[3] - svp[1])}
                           fill="none"
-                          stroke="#6d28d9"
+                          stroke="#732343"
                           strokeWidth={2}
                           strokeDasharray="2 2"
                         />
@@ -1132,8 +1135,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                           y={evp[1]}
                           width={Math.max(4, evp[2] - evp[0])}
                           height={Math.max(4, evp[3] - evp[1])}
-                          fill="rgba(217, 119, 6, 0.25)"
-                          stroke="#d97706"
+                          fill="rgba(124, 66, 6, 0.22)"
+                          stroke="#7C4206"
                           strokeWidth={2}
                         />
                       );
@@ -1149,8 +1152,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                       y={rvp[1]}
                       width={Math.max(4, rvp[2] - rvp[0])}
                       height={Math.max(4, rvp[3] - rvp[1])}
-                      fill="rgba(220, 38, 38, 0.14)"
-                      stroke="#dc2626"
+                      fill="rgba(152, 27, 27, 0.14)"
+                      stroke="#981B1B"
                       strokeWidth={2}
                       strokeDasharray="4 2"
                     />
@@ -1168,10 +1171,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 height={Math.max(1, activeDragRect[3] - activeDragRect[1])}
                 fill={
                   dragToolMode === "split_formula"
-                    ? "rgba(124, 58, 237, 0.2)"
-                    : "rgba(37, 99, 235, 0.18)"
+                    ? "rgba(115, 35, 67, 0.16)"
+                    : "rgba(30, 58, 95, 0.16)"
                 }
-                stroke={dragToolMode === "split_formula" ? "#7c3aed" : "#2563eb"}
+                stroke={dragToolMode === "split_formula" ? "#732343" : "#1E3A5F"}
                 strokeWidth={2}
                 strokeDasharray="4 2"
               />
@@ -1182,13 +1185,18 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
 
         {/* Right Sidebar: Drag Mode Configuration, Manual Regions List & Block Inspector */}
         <aside className="card" style={{ alignSelf: "start" }}>
-          <h3 className="card-title" style={{ fontSize: "16px" }}>
+          <h3 className="card-title" style={{ fontSize: "var(--text-h3)" }}>
             PDFドラッグ操作ツール
           </h3>
 
           <div
             data-testid="drag-tool-selector"
-            style={{ display: "flex", gap: "6px", marginBottom: "10px", flexWrap: "wrap" }}
+            style={{
+              display: "flex",
+              gap: "var(--space-2)",
+              marginBottom: "var(--space-3)",
+              flexWrap: "wrap",
+            }}
           >
             <button
               type="button"
@@ -1222,7 +1230,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
 
           {dragToolMode === "protection_region" ? (
             <>
-              <p className="card-subtitle" style={{ fontSize: "12px" }}>
+              <p className="card-subtitle" style={{ fontSize: "var(--text-meta)" }}>
                 左のPDFページ上をマウスでドラッグすると、指定モードの保護領域（PDF座標pt）を追加できます。
               </p>
 
@@ -1269,7 +1277,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             </>
           ) : (
             <div data-testid="split-tool-panel">
-              <p className="card-subtitle" style={{ fontSize: "12px" }}>
+              <p className="card-subtitle" style={{ fontSize: "var(--text-meta)" }}>
                 混在ブロック内の独立数式と式番号をドラッグで囲むと、「選択数式（原文保護）」と前後の「本文（翻訳対象）」に安全に分割するプレビューを作成します。
               </p>
 
@@ -1277,9 +1285,9 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 style={{
                   display: "flex",
                   alignItems: "center",
-                  gap: "6px",
-                  fontSize: "12px",
-                  marginBottom: "10px",
+                  gap: "var(--space-2)",
+                  fontSize: "var(--text-meta)",
+                  marginBottom: "var(--space-3)",
                 }}
               >
                 <input
@@ -1294,13 +1302,13 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
 
               <div data-testid="split-preview-panel">
                 {isPreviewLoading && (
-                  <div className="alert alert-info" style={{ fontSize: "12px" }}>
+                  <div className="alert alert-info" style={{ fontSize: "var(--text-meta)" }}>
                     分割候補を解析しています...
                   </div>
                 )}
 
                 {!isPreviewLoading && !splitPreview && (
-                  <div style={{ fontSize: "12px", color: "#475569", marginBottom: "8px" }}>
+                  <div className="text-meta" style={{ marginBottom: "var(--space-2)" }}>
                     PDFページ上で独立数式をドラッグして分割プレビューを生成してください。
                   </div>
                 )}
@@ -1308,22 +1316,30 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 {splitPreview && splitPreview.valid && (
                   <div
                     data-testid="split-preview-valid-box"
+                    className="formula-box"
                     style={{
-                      border: "2px solid #7c3aed",
-                      borderRadius: "8px",
-                      padding: "10px",
-                      backgroundColor: "#faf5ff",
-                      marginBottom: "10px",
-                      fontSize: "12px",
+                      borderWidth: "2px",
+                      borderColor: "var(--color-formula-text)",
+                      marginBottom: "var(--space-3)",
+                      fontSize: "var(--text-meta)",
                     }}
                   >
-                    <div style={{ fontWeight: 700, marginBottom: "6px", color: "#5b21b6" }}>
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        marginBottom: "var(--space-2)",
+                        color: "var(--color-formula-text)",
+                      }}
+                    >
                       分割プレビュー（確定前）— 親ブロック: {splitPreview.parent_block_id}
                     </div>
                     {splitPreview.equation_number_text && (
                       <div
                         data-testid="split-preview-eqnum-info"
-                        style={{ marginBottom: "6px", color: "#92400e" }}
+                        style={{
+                          marginBottom: "var(--space-2)",
+                          color: "var(--color-warning-text)",
+                        }}
                       >
                         検出された式番号: <code>{splitPreview.equation_number_text}</code>{" "}
                         （{splitIncludeEqNum ? "数式保護に含む" : "除外"}）
@@ -1333,7 +1349,11 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                       <div
                         data-testid="split-manual-warning"
                         className="alert alert-warning"
-                        style={{ padding: "6px 8px", marginBottom: "8px", fontSize: "11px" }}
+                        style={{
+                          padding: "var(--space-2)",
+                          marginBottom: "var(--space-2)",
+                          fontSize: "var(--text-meta)",
+                        }}
                       >
                         ⚠ 対象ブロック（{splitPreview.affected_manual_block_ids.join(", ")}）の手動修正訳文は分割確定後に無効化され、再翻訳または再編集が必要になります。
                       </div>
@@ -1341,13 +1361,23 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     {splitPreview.has_active_job && (
                       <div
                         className="alert alert-warning"
-                        style={{ padding: "6px 8px", marginBottom: "8px", fontSize: "11px" }}
+                        style={{
+                          padding: "var(--space-2)",
+                          marginBottom: "var(--space-2)",
+                          fontSize: "var(--text-meta)",
+                        }}
                       >
                         実行中ジョブがあるため確定時に 409 Conflict で拒否される場合があります。
                       </div>
                     )}
                     {splitPreview.warnings.map((w, idx) => (
-                      <div key={idx} style={{ color: "#b45309", marginBottom: "4px" }}>
+                      <div
+                        key={idx}
+                        style={{
+                          color: "var(--color-warning-text)",
+                          marginBottom: "var(--space-1)",
+                        }}
+                      >
                         ※ {w}
                       </div>
                     ))}
@@ -1356,24 +1386,18 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                       style={{
                         listStyle: "none",
                         padding: 0,
-                        margin: "6px 0 8px 0",
+                        margin: "var(--space-2) 0",
                         display: "flex",
                         flexDirection: "column",
-                        gap: "6px",
+                        gap: "var(--space-2)",
                       }}
                     >
                       {splitPreview.parts.map((p) => (
                         <li
                           key={p.role}
                           data-testid={`split-preview-part-${p.role}`}
-                          style={{
-                            border: p.will_protect
-                              ? "1px solid #7c3aed"
-                              : "1px solid #0d9488",
-                            borderRadius: "6px",
-                            padding: "6px",
-                            backgroundColor: "#ffffff",
-                          }}
+                          className={p.will_protect ? "formula-box" : "subpanel"}
+                          style={{ padding: "var(--space-2)" }}
                         >
                           <div
                             style={{
@@ -1391,13 +1415,22 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                               {p.will_protect ? "原文保護" : "翻訳対象"}
                             </span>
                           </div>
-                          <div style={{ color: "#334155", wordBreak: "break-word" }}>
+                          <div
+                            className={
+                              p.will_protect ? "formula-part-protected" : "formula-part-translate"
+                            }
+                            style={{
+                              display: "block",
+                              wordBreak: "break-word",
+                              marginTop: "var(--space-1)",
+                            }}
+                          >
                             {p.source_text}
                           </div>
                         </li>
                       ))}
                     </ul>
-                    <div className="form-group" style={{ marginBottom: "8px" }}>
+                    <div className="form-group" style={{ marginBottom: "var(--space-2)" }}>
                       <label className="form-label" htmlFor="split-note-input">
                         分割メモ（任意）
                       </label>
@@ -1415,12 +1448,16 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                       <div
                         data-testid="split-action-error"
                         className="alert alert-error"
-                        style={{ padding: "6px 8px", marginBottom: "8px", fontSize: "11px" }}
+                        style={{
+                          padding: "var(--space-2)",
+                          marginBottom: "var(--space-2)",
+                          fontSize: "var(--text-meta)",
+                        }}
                       >
                         {splitActionError}
                       </div>
                     )}
-                    <div style={{ display: "flex", gap: "8px" }}>
+                    <div style={{ display: "flex", gap: "var(--space-2)" }}>
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -1450,21 +1487,26 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   <div
                     data-testid="split-rejection-box"
                     className="alert alert-error"
-                    style={{ fontSize: "12px", marginBottom: "10px" }}
+                    style={{ fontSize: "var(--text-meta)", marginBottom: "var(--space-3)" }}
                   >
-                    <div style={{ fontWeight: 700, marginBottom: "4px" }}>
+                    <div style={{ fontWeight: 700, marginBottom: "var(--space-1)" }}>
                       分割できません（{splitPreview.rejection_code || "REJECTED"}）
                     </div>
                     <div>{splitPreview.rejection_reason}</div>
                     {splitPreview.retry_guidance && (
-                      <div style={{ marginTop: "4px", color: "#7f1d1d" }}>
+                      <div
+                        style={{
+                          marginTop: "var(--space-1)",
+                          color: "var(--color-danger-text)",
+                        }}
+                      >
                         <strong>対処方法:</strong> {splitPreview.retry_guidance}
                       </div>
                     )}
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      style={{ marginTop: "6px" }}
+                      style={{ marginTop: "var(--space-2)" }}
                       onClick={() => setSplitPreview(null)}
                     >
                       閉じる
@@ -1476,7 +1518,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   <div
                     data-testid="split-action-error"
                     className="alert alert-error"
-                    style={{ fontSize: "12px", marginBottom: "10px" }}
+                    style={{ fontSize: "var(--text-meta)", marginBottom: "var(--space-3)" }}
                   >
                     {splitActionError}
                   </div>
@@ -1485,18 +1527,24 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             </div>
           )}
 
-          <hr style={{ border: "none", borderTop: "1px solid #e2e8f0", margin: "14px 0" }} />
+          <hr
+            style={{
+              border: "none",
+              borderTop: "1px solid var(--color-border-subtle)",
+              margin: "var(--space-4) 0",
+            }}
+          />
 
-          <h4 style={{ margin: "0 0 8px 0", fontSize: "14px" }}>
+          <h4 style={{ margin: "0 0 var(--space-2) 0", fontSize: "var(--text-ui)" }}>
             このページの分割指定 ({pageSplits.length}件)
             {syncStatus === "error" && (
-              <span className="badge badge-error" style={{ marginLeft: "6px" }}>
+              <span className="badge badge-error" style={{ marginLeft: "var(--space-2)" }}>
                 古い表示の可能性
               </span>
             )}
           </h4>
           {pageSplits.length === 0 ? (
-            <div style={{ fontSize: "12px", color: "#64748b", marginBottom: "12px" }}>
+            <div className="text-meta" style={{ marginBottom: "var(--space-3)" }}>
               このページにはブロック分割指定はまだありません。
             </div>
           ) : (
@@ -1505,10 +1553,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               style={{
                 listStyle: "none",
                 padding: 0,
-                margin: "0 0 14px 0",
+                margin: "0 0 var(--space-4) 0",
                 display: "flex",
                 flexDirection: "column",
-                gap: "8px",
+                gap: "var(--space-2)",
               }}
             >
               {pageSplits.map((sp) => {
@@ -1518,16 +1566,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   <li
                     key={sp.id}
                     data-testid={`split-item-${sp.id}`}
+                    className={
+                      sp.applied_status === "applied" ? "formula-box" : "alert alert-warning"
+                    }
                     style={{
-                      border:
-                        sp.applied_status === "applied"
-                          ? "1px solid #7c3aed"
-                          : "1px solid #d97706",
-                      borderRadius: "6px",
-                      padding: "8px",
-                      fontSize: "12px",
-                      backgroundColor:
-                        sp.applied_status === "applied" ? "#faf5ff" : "#fffbeb",
+                      padding: "var(--space-2)",
+                      fontSize: "var(--text-meta)",
                     }}
                   >
                     <div
@@ -1535,7 +1579,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
-                        gap: "6px",
+                        gap: "var(--space-2)",
                       }}
                     >
                       <span
@@ -1555,25 +1599,32 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                         </button>
                       )}
                     </div>
-                    <div style={{ fontFamily: "monospace", marginTop: "4px" }}>
+                    <div
+                      className="text-mono"
+                      style={{ marginTop: "var(--space-1)", color: "var(--color-text-primary)" }}
+                    >
                       親: {sp.parent_block_id || "-"} / snapped: [
                       {sp.snapped_bbox.map((v) => v.toFixed(1)).join(", ")}] pt
                     </div>
                     {sp.status_reason && (
                       <div
                         data-testid={`split-status-reason-${sp.id}`}
-                        style={{ color: "#b45309", marginTop: "3px" }}
+                        style={{ color: "var(--color-warning-text)", marginTop: "var(--space-1)" }}
                       >
                         理由: {sp.status_reason}
                       </div>
                     )}
                     {sp.parent_source_preview && (
-                      <div style={{ color: "#475569", marginTop: "3px" }}>
+                      <div
+                        style={{ color: "var(--color-text-secondary)", marginTop: "var(--space-1)" }}
+                      >
                         {sp.parent_source_preview}
                       </div>
                     )}
                     {sp.note && (
-                      <div style={{ color: "#475569", marginTop: "2px" }}>備考: {sp.note}</div>
+                      <div style={{ color: "var(--color-text-secondary)", marginTop: "2px" }}>
+                        備考: {sp.note}
+                      </div>
                     )}
                   </li>
                 );
@@ -1581,13 +1632,19 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             </ul>
           )}
 
-          <hr style={{ border: "none", borderTop: "1px solid #e2e8f0", margin: "14px 0" }} />
+          <hr
+            style={{
+              border: "none",
+              borderTop: "1px solid var(--color-border-subtle)",
+              margin: "var(--space-4) 0",
+            }}
+          />
 
-          <h4 style={{ margin: "0 0 8px 0", fontSize: "14px" }}>
+          <h4 style={{ margin: "0 0 var(--space-2) 0", fontSize: "var(--text-ui)" }}>
             このページの手動保護領域 ({pageRegions.length}件)
           </h4>
           {pageRegions.length === 0 ? (
-            <div style={{ fontSize: "12px", color: "#64748b", marginBottom: "12px" }}>
+            <div className="text-meta" style={{ marginBottom: "var(--space-3)" }}>
               手動保護領域はまだ登録されていません。PDF上をドラッグして追加できます。
             </div>
           ) : (
@@ -1596,10 +1653,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               style={{
                 listStyle: "none",
                 padding: 0,
-                margin: "0 0 14px 0",
+                margin: "0 0 var(--space-4) 0",
                 display: "flex",
                 flexDirection: "column",
-                gap: "8px",
+                gap: "var(--space-2)",
               }}
             >
               {pageRegions.map((reg) => {
@@ -1608,15 +1665,10 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   <li
                     key={reg.id}
                     data-testid={`region-item-${reg.id}`}
+                    className={`selectable-item${selectedRegionId === reg.id ? " is-selected" : ""}`}
                     style={{
-                      border:
-                        selectedRegionId === reg.id
-                          ? "2px solid #2563eb"
-                          : "1px solid #cbd5e1",
-                      borderRadius: "6px",
-                      padding: "8px",
-                      fontSize: "12px",
-                      backgroundColor: "#f8fafc",
+                      padding: "var(--space-2)",
+                      fontSize: "var(--text-meta)",
                     }}
                     onClick={() => setSelectedRegionId(reg.id)}
                   >
@@ -1640,22 +1692,28 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                         削除
                       </button>
                     </div>
-                    <div style={{ fontFamily: "monospace", marginTop: "4px" }}>
+                    <div className="text-mono" style={{ marginTop: "var(--space-1)" }}>
                       pt: [{reg.bbox.map((v) => v.toFixed(1)).join(", ")}]
                     </div>
-                    {reg.note && <div style={{ color: "#475569" }}>備考: {reg.note}</div>}
+                    {reg.note && <div className="text-meta">備考: {reg.note}</div>}
                   </li>
                 );
               })}
             </ul>
           )}
 
-          <hr style={{ border: "none", borderTop: "1px solid #e2e8f0", margin: "14px 0" }} />
+          <hr
+            style={{
+              border: "none",
+              borderTop: "1px solid var(--color-border-subtle)",
+              margin: "var(--space-4) 0",
+            }}
+          />
 
-          <h4 style={{ margin: "0 0 8px 0", fontSize: "14px" }}>
+          <h4 style={{ margin: "0 0 var(--space-2) 0", fontSize: "var(--text-ui)" }}>
             検出ブロック一覧 (Page {safeDisplayPage}: {pageBlocks.length}件)
             {syncStatus === "error" && (
-              <span className="badge badge-error" style={{ marginLeft: "6px" }}>
+              <span className="badge badge-error" style={{ marginLeft: "var(--space-2)" }}>
                 古い表示の可能性
               </span>
             )}
@@ -1667,17 +1725,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 <div
                   key={b.id}
                   data-testid={`block-list-item-${b.id}`}
+                  className={`selectable-item${selectedBlockId === b.id ? " is-selected" : ""}`}
                   onClick={() => setSelectedBlockId(b.id)}
                   style={{
-                    padding: "6px 8px",
-                    marginBottom: "6px",
-                    borderRadius: "6px",
-                    border:
-                      selectedBlockId === b.id
-                        ? "2px solid #2563eb"
-                        : "1px solid #e2e8f0",
-                    fontSize: "12px",
-                    cursor: "pointer",
+                    padding: "var(--space-2)",
+                    marginBottom: "var(--space-2)",
+                    fontSize: "var(--text-meta)",
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -1715,9 +1768,9 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     <div
                       style={{
                         display: "flex",
-                        gap: "4px",
+                        gap: "var(--space-1)",
                         flexWrap: "wrap",
-                        marginTop: "3px",
+                        marginTop: "var(--space-1)",
                       }}
                     >
                       {b.split_role && (
@@ -1740,7 +1793,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   )}
                   {(b.user_protection_override ||
                     b.protection_confidence === "review_candidate") && (
-                    <div style={{ marginTop: "3px", color: "#b45309" }}>
+                    <div
+                      style={{
+                        marginTop: "var(--space-1)",
+                        color: "var(--color-warning-text)",
+                      }}
+                    >
                       {b.user_protection_override === "force_translate" && "利用者指定：翻訳対象"}
                       {b.user_protection_override === "force_protect" && "利用者指定：非翻訳"}
                       {!b.user_protection_override && "要確認候補"}
@@ -1749,13 +1807,17 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   {b.split_role === "formula" ? (
                     <div
                       data-testid={`split-formula-immutable-note-${b.id}`}
-                      style={{ marginTop: "4px", fontSize: "11px", color: "#5b21b6" }}
+                      style={{
+                        marginTop: "var(--space-1)",
+                        fontSize: "var(--text-meta)",
+                        color: "var(--color-formula-text)",
+                      }}
                     >
                       ※分割指定で分離した数式のため原文保護に固定されています。翻訳対象に戻すには上の「分割指定」を削除してください。
                     </div>
                   ) : (
                     onSetBlockOverride && (
-                      <div style={{ display: "flex", gap: "4px", marginTop: "4px" }}>
+                      <div style={{ display: "flex", gap: "var(--space-1)", marginTop: "var(--space-1)" }}>
                         {b.status === "protected_skip" ? (
                           <button
                             type="button"
@@ -1799,8 +1861,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   )}
                   <div
                     style={{
-                      color: "#334155",
-                      marginTop: "3px",
+                      color: "var(--color-text-secondary)",
+                      marginTop: "var(--space-1)",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
                       textOverflow: "ellipsis",

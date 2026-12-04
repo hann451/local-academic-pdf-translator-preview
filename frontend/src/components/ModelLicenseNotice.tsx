@@ -136,21 +136,19 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
   const enLinkTestId =
     variant === "screen1" ? "screen1-link-plamo-license-en" : "link-plamo-license-en";
 
-  const panelStyle: React.CSSProperties = {
-    marginTop: variant === "screen1" ? "10px" : undefined,
-    marginBottom: variant === "screen4" ? "16px" : undefined,
-    padding: variant === "screen1" ? "10px 12px" : "12px",
-    backgroundColor: "#f8fafc",
-    border: "1px solid #cbd5e1",
-    borderRadius: "6px",
-    fontSize: "12px",
-    color: "#334155",
-    lineHeight: 1.5,
-  };
+  const panelMarginStyle: React.CSSProperties =
+    variant === "screen1"
+      ? { marginTop: "var(--space-3)" }
+      : { marginBottom: "var(--space-4)" };
 
   if (!isPlamo) {
     return (
-      <div data-testid={panelTestId} data-model-family={data.family} style={panelStyle}>
+      <div
+        data-testid={panelTestId}
+        data-model-family={data.family}
+        className="license-notice"
+        style={panelMarginStyle}
+      >
         <div>
           {data.license.tagline && (
             <>
@@ -160,7 +158,7 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
           対象モデル：<strong>{data.displayName}</strong>（提供元: {data.provider} /{" "}
           <code>{data.sourceRepo}</code>）
         </div>
-        <div style={{ marginTop: "4px" }}>
+        <div style={{ marginTop: "var(--space-1)" }}>
           アプリ本体のライセンス（<code>AGPL-3.0-only</code>）とモデルのライセンス（
           <strong>{data.license.name}</strong>）は別です。{data.license.summary_ja}
           {data.license.disclosure_note_ja && (
@@ -172,7 +170,7 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
           （本ツールは原著作物の翻訳・配布・公表の許諾まで与えるものではありません。）
         </div>
         {(data.modelCardUrl || data.license.url_ja || data.license.url_en) && (
-          <div style={{ marginTop: "6px", display: "flex", gap: "12px", flexWrap: "wrap" }}>
+          <div style={{ marginTop: "var(--space-2)", display: "flex", gap: "var(--space-3)", flexWrap: "wrap" }}>
             {data.modelCardUrl && (
               <a
                 href={data.modelCardUrl}
@@ -210,9 +208,14 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
   }
 
   return (
-    <div data-testid={panelTestId} data-model-family={data.family} style={panelStyle}>
+    <div
+      data-testid={panelTestId}
+      data-model-family={data.family}
+      className="license-notice"
+      style={panelMarginStyle}
+    >
       {variant === "screen4" ? (
-        <h3 style={{ fontSize: "14px", margin: "0 0 6px 0", color: "#0f172a" }}>
+        <h3 style={{ fontSize: "var(--text-ui)", margin: "0 0 var(--space-2) 0", color: "var(--color-text-primary)" }}>
           モデル・ライセンス案内（Built with PLaMo）
         </h3>
       ) : (
@@ -223,7 +226,7 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
       )}
 
       {variant === "screen4" ? (
-        <ul style={{ margin: "0 0 8px 18px", padding: 0 }}>
+        <ul style={{ margin: "0 0 var(--space-2) 18px", padding: 0 }}>
           <li>
             <strong>使用中のモデル:</strong> {data.displayName}（<code>{data.sourceRepo}</code>
             ） / <strong>Built with PLaMo</strong>
@@ -247,7 +250,7 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
           </li>
         </ul>
       ) : (
-        <div style={{ marginTop: "4px" }}>
+        <div style={{ marginTop: "var(--space-1)" }}>
           本ツールは Preferred Networks（PFN）の公式製品ではありません。アプリ本体のライセンス（
           <code>AGPL-3.0-only</code>
           ）と <strong>PLaMo 3 Translate</strong> のライセンス（{data.license.name}
@@ -264,9 +267,9 @@ export const ModelLicenseNotice: React.FC<ModelLicenseNoticeProps> = ({
 
       <div
         style={{
-          marginTop: variant === "screen1" ? "6px" : undefined,
+          marginTop: variant === "screen1" ? "var(--space-2)" : undefined,
           display: "flex",
-          gap: variant === "screen1" ? "12px" : "14px",
+          gap: variant === "screen1" ? "var(--space-3)" : "var(--space-4)",
           flexWrap: "wrap",
         }}
       >

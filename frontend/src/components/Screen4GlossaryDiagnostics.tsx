@@ -327,7 +327,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
       <section
         className="card"
         data-testid="software-update-card"
-        style={{ marginBottom: "16px" }}
+        style={{ marginBottom: "var(--space-4)" }}
       >
         <div
           style={{
@@ -335,24 +335,30 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             justifyContent: "space-between",
             alignItems: "center",
             flexWrap: "wrap",
-            gap: "10px",
-            marginBottom: "10px",
+            gap: "var(--space-3)",
+            marginBottom: "var(--space-3)",
           }}
         >
           <div>
             <h2 className="card-title" style={{ margin: 0 }}>
               ソフトウェア更新
             </h2>
-            <div style={{ fontSize: "13px", color: "#475569", marginTop: "4px" }}>
+            <div className="text-meta" style={{ marginTop: "var(--space-1)" }}>
               現在のバージョン:{" "}
-              <code data-testid="update-current-version" style={{ fontWeight: 700, color: "#0f172a" }}>
+              <code
+                data-testid="update-current-version"
+                style={{ fontWeight: 700, color: "var(--color-text-primary)" }}
+              >
                 {currentVersionDisplay}
               </code>
               {updateCheckResult?.latest_version && (
                 <>
                   {" "}
                   / 最新バージョン:{" "}
-                  <code data-testid="update-latest-version" style={{ fontWeight: 700, color: "#0f172a" }}>
+                  <code
+                    data-testid="update-latest-version"
+                    style={{ fontWeight: 700, color: "var(--color-text-primary)" }}
+                  >
                     {updateCheckResult.latest_version}
                   </code>
                 </>
@@ -360,7 +366,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn-secondary"
@@ -378,7 +384,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             role="alert"
             data-testid="update-error-banner"
             className="alert alert-error"
-            style={{ marginBottom: "10px", fontSize: "13px" }}
+            style={{ marginBottom: "var(--space-3)", fontSize: "var(--text-meta)" }}
           >
             <strong>更新エラー:</strong> {displayedUpdateError}
           </div>
@@ -393,27 +399,33 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               justifyContent: "space-between",
               alignItems: "center",
               flexWrap: "wrap",
-              gap: "12px",
-              fontSize: "13px",
+              gap: "var(--space-3)",
+              fontSize: "var(--text-meta)",
             }}
           >
             <div>
               <div>
                 <strong>新しいバージョンが利用可能です</strong>
                 {updateCheckResult.latest_version && (
-                  <span className="badge badge-info" style={{ marginLeft: "8px" }}>
+                  <span className="badge badge-info" style={{ marginLeft: "var(--space-2)" }}>
                     {updateCheckResult.latest_version}
                   </span>
                 )}
               </div>
-              <div style={{ marginTop: "4px" }}>{updateCheckResult.message}</div>
+              <div style={{ marginTop: "var(--space-1)" }}>{updateCheckResult.message}</div>
               {updateCheckResult.latest_commit_message && (
-                <div style={{ fontSize: "12px", color: "#334155", marginTop: "2px" }}>
+                <div
+                  className="text-meta"
+                  style={{ color: "var(--color-text-secondary)", marginTop: "2px" }}
+                >
                   最新コミット: {updateCheckResult.latest_commit_message}
                 </div>
               )}
               {hasActiveJobForUpdate && (
-                <div style={{ fontSize: "12px", color: "#b45309", marginTop: "4px" }}>
+                <div
+                  className="text-meta"
+                  style={{ color: "var(--color-warning-text)", fontWeight: 600, marginTop: "var(--space-1)" }}
+                >
                   翻訳ジョブ実行中はアップデートを実行できません。完了または停止後に再試行してください。
                 </div>
               )}
@@ -439,14 +451,14 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 ? "alert-warning"
                 : "alert-success"
             }`}
-            style={{ fontSize: "13px" }}
+            style={{ fontSize: "var(--text-meta)" }}
           >
             {updateCheckResult.message}
           </div>
         )}
 
         {!updateCheckResult && !displayedUpdateError && (
-          <div style={{ fontSize: "12px", color: "#475569" }}>
+          <div className="text-meta">
             「🔄 更新を確認」を押すと GitHub の最新版と比較し、利用可能なアップデートがある場合はワンクリックで更新・再起動できます（モデル GGUF・ユーザーデータ・ローカル設定は保持されます）。
           </div>
         )}
@@ -462,18 +474,24 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           aria-labelledby="update-confirm-modal-title"
         >
           <div className="modal-dialog">
-            <h3 id="update-confirm-modal-title" style={{ margin: "0 0 10px 0", fontSize: "16px" }}>
+            <h3
+              id="update-confirm-modal-title"
+              style={{ margin: "0 0 var(--space-3) 0", fontSize: "var(--text-h3)" }}
+            >
               アップデートの確認
             </h3>
-            <p style={{ margin: "0 0 10px 0", fontSize: "14px", color: "#0f172a" }}>
+            <p
+              className="text-ui"
+              style={{ margin: "0 0 var(--space-3) 0", color: "var(--color-text-primary)" }}
+            >
               アプリを更新して再起動します。よろしいですか？
             </p>
-            <p style={{ margin: "0 0 16px 0", fontSize: "12px", color: "#475569" }}>
+            <p className="text-meta" style={{ margin: "0 0 var(--space-4) 0" }}>
               ダウンロード済みの翻訳モデル（GGUF）、用語集・履歴などのユーザーデータ（
               <code>%LOCALAPPDATA%\PaperBridgeLocal</code>）、ローカル設定（<code>.env</code>
               ）は保持されます。
             </p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "var(--space-2)" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -509,26 +527,28 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               <div data-testid="system-update-timeout-panel">
                 <div
                   className="alert alert-warning"
-                  style={{ textAlign: "left", marginBottom: "14px" }}
+                  style={{ textAlign: "left", marginBottom: "var(--space-4)" }}
                 >
                   <strong>
                     再接続がタイムアウトしました（
                     {updateElapsedSeconds > 0 ? updateElapsedSeconds : 180}秒経過）
                   </strong>
-                  <p style={{ margin: "6px 0 0 0", fontSize: "12px", lineHeight: 1.5 }}>
+                  <p
+                    style={{
+                      margin: "var(--space-2) 0 0 0",
+                      fontSize: "var(--text-meta)",
+                      lineHeight: 1.5,
+                    }}
+                  >
                     アップデート処理に失敗したか、ネットワーク取得等に想定以上の時間がかかっています。
                     デスクトップ上の「アップデート進捗」ウィンドウ、および下記のログファイルをご確認ください。
                   </p>
                 </div>
                 <div
+                  className="subpanel-subtle text-mono"
                   style={{
-                    fontSize: "11px",
-                    color: "#334155",
-                    backgroundColor: "#f8fafc",
-                    border: "1px solid #cbd5e1",
-                    borderRadius: "6px",
-                    padding: "8px 10px",
-                    marginBottom: "14px",
+                    color: "var(--color-text-secondary)",
+                    marginBottom: "var(--space-4)",
                     textAlign: "left",
                     wordBreak: "break-all",
                   }}
@@ -538,7 +558,14 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                     {updateLogPath || "%LOCALAPPDATA%\\PaperBridgeLocal\\logs\\updater.log"}
                   </code>
                 </div>
-                <div style={{ display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "center",
+                    gap: "var(--space-2)",
+                    flexWrap: "wrap",
+                  }}
+                >
                   {onRetryUpdateReconnect && (
                     <button
                       type="button"
@@ -564,10 +591,13 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             ) : (
               <>
                 <div className="loading-spinner" aria-hidden="true" />
-                <h3 style={{ margin: "12px 0 8px 0", fontSize: "17px" }}>
+                <h3 style={{ margin: "var(--space-3) 0 var(--space-2) 0", fontSize: "var(--text-h2)" }}>
                   ソフトウェアを更新して再起動しています...
                 </h3>
-                <p style={{ margin: "0 0 6px 0", fontSize: "13px", color: "#334155" }}>
+                <p
+                  className="text-meta"
+                  style={{ margin: "0 0 var(--space-2) 0", color: "var(--color-text-secondary)" }}
+                >
                   {updateApplyingMessage ||
                     "最新版の取得・適用とサーバーの再起動を行っています。この画面のまましばらくお待ちください。"}
                 </p>
@@ -588,25 +618,30 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 </div>
                 <div
                   data-testid="system-update-elapsed"
-                  style={{ fontSize: "12px", fontWeight: 600, color: "#1e40af", marginBottom: "6px" }}
+                  style={{
+                    fontSize: "var(--text-meta)",
+                    fontWeight: 600,
+                    fontVariantNumeric: "tabular-nums",
+                    color: "var(--color-primary)",
+                    marginBottom: "var(--space-2)",
+                  }}
                 >
                   経過時間: {formatElapsedMmSs(updateElapsedSeconds)}
                 </div>
-                <p style={{ margin: "0 0 6px 0", fontSize: "12px", color: "#475569" }}>
+                <p className="text-meta" style={{ margin: "0 0 var(--space-2) 0" }}>
                   デスクトップの別ウィンドウに詳細なアップデート進捗（%）を表示しています。
                   更新と再起動が完了すると自動的に再接続します。
                 </p>
                 {updateLogPath && (
                   <p
                     data-testid="system-update-log-path"
+                    className="text-meta"
                     style={{
                       margin: 0,
-                      fontSize: "11px",
-                      color: "#64748b",
                       wordBreak: "break-all",
                     }}
                   >
-                    ログ: <code>{updateLogPath}</code>
+                    ログ: <code className="text-mono">{updateLogPath}</code>
                   </p>
                 )}
               </>
@@ -625,9 +660,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           <section
             className="card"
             data-testid="screen4-model-management-panel"
-            style={{ marginBottom: "16px" }}
+            style={{ marginBottom: "var(--space-4)" }}
           >
-            <h2 className="card-title" style={{ marginBottom: "8px" }}>
+            <h2 className="card-title" style={{ marginBottom: "var(--space-2)" }}>
               0. 翻訳モデルの選択・ダウンロード・ローカル登録
             </h2>
             <ModelSelectionPanel
@@ -656,7 +691,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              marginBottom: "10px",
+              flexWrap: "wrap",
+              gap: "var(--space-2)",
+              marginBottom: "var(--space-3)",
             }}
           >
             <h2 className="card-title" style={{ margin: 0 }}>
@@ -675,7 +712,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           {/* Saved Glossaries Selector */}
           <div className="form-group">
             <label className="form-label">登録済み用語集一覧 ({glossaries.length}件)</label>
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
               {glossaries.map((g) => (
                 <button
                   key={g.id}
@@ -696,7 +733,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             <label className="form-label" htmlFor="glossary-name-input">
               用語集名
             </label>
-            <div style={{ display: "flex", gap: "8px" }}>
+            <div style={{ display: "flex", gap: "var(--space-2)" }}>
               <input
                 id="glossary-name-input"
                 data-testid="glossary-name-input"
@@ -736,7 +773,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             <div
               data-testid="glossary-message-banner"
               className="alert alert-info"
-              style={{ marginBottom: "10px", fontSize: "12px" }}
+              style={{ marginBottom: "var(--space-3)", fontSize: "var(--text-meta)" }}
             >
               {glossaryMessage}
             </div>
@@ -746,7 +783,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               role="alert"
               data-testid="glossary-error-banner"
               className="alert alert-error"
-              style={{ marginBottom: "10px", fontSize: "12px" }}
+              style={{ marginBottom: "var(--space-3)", fontSize: "var(--text-meta)" }}
             >
               {glossaryError}
             </div>
@@ -754,23 +791,20 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
 
           {/* TSV / JSON Bulk Import with Preview & Per-Row Error Display */}
           <div
-            style={{
-              border: "1px solid #cbd5e1",
-              borderRadius: "6px",
-              padding: "12px",
-              backgroundColor: "#f8fafc",
-              marginBottom: "14px",
-            }}
+            className="subpanel-subtle"
+            style={{ marginBottom: "var(--space-4)" }}
           >
             <div
               style={{
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "center",
-                marginBottom: "6px",
+                flexWrap: "wrap",
+                gap: "var(--space-2)",
+                marginBottom: "var(--space-2)",
               }}
             >
-              <strong style={{ fontSize: "13px" }}>
+              <strong style={{ fontSize: "var(--text-ui)" }}>
                 TSV / JSON 一括インポート（保存前プレビュー・行単位エラー検査）
               </strong>
               <select
@@ -795,7 +829,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               value={importRawText}
               onChange={(ev) => setImportRawText(ev.target.value)}
             />
-            <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
+            <div style={{ display: "flex", gap: "var(--space-2)", marginTop: "var(--space-2)" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -819,7 +853,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             {importPreview && (
               <div
                 data-testid="import-preview-panel"
-                style={{ marginTop: "10px", fontSize: "12px" }}
+                className="text-meta"
+                style={{ marginTop: "var(--space-3)", color: "var(--color-text-secondary)" }}
               >
                 <div>
                   検出形式: <code>{importPreview.detectedFormat.toUpperCase()}</code> | 有効:{" "}
@@ -837,10 +872,10 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                     role="alert"
                     data-testid="import-row-errors"
                     className="alert alert-error"
-                    style={{ marginTop: "6px", maxHeight: "120px", overflowY: "auto" }}
+                    style={{ marginTop: "var(--space-2)", maxHeight: "120px", overflowY: "auto" }}
                   >
                     <strong>行単位エラー検出:</strong>
-                    <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                    <ul style={{ margin: "var(--space-1) 0 0 18px", padding: 0 }}>
                       {importPreview.rowErrors.map((re, idx) => (
                         <li key={idx}>
                           {re.reason} (<code>{re.rawText}</code>)
@@ -854,7 +889,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           </div>
 
           {/* Single Term Addition & Search Filter */}
-          <div style={{ display: "flex", gap: "6px", marginBottom: "10px" }}>
+          <div style={{ display: "flex", gap: "var(--space-2)", marginBottom: "var(--space-3)" }}>
             <input
               type="text"
               className="form-input"
@@ -902,7 +937,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
 
           <div
             data-testid="glossary-entries-count"
-            style={{ fontSize: "12px", color: "#475569", marginBottom: "6px" }}
+            className="text-meta"
+            style={{ marginBottom: "var(--space-2)" }}
           >
             一致件数: {filteredEntries.length} / 総登録語数: {editableEntries.length}語
             {filteredEntries.length > 200 && " （先頭200件を表示中）"}
@@ -951,13 +987,15 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              marginBottom: "12px",
+              flexWrap: "wrap",
+              gap: "var(--space-2)",
+              marginBottom: "var(--space-3)",
             }}
           >
             <h2 className="card-title" style={{ margin: 0 }}>
               2. システム診断・推論サーバ接続・セキュリティ境界
             </h2>
-            <div style={{ display: "flex", gap: "8px" }}>
+            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -988,7 +1026,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               role="alert"
               data-testid="diagnostics-error-banner"
               className="alert alert-error"
-              style={{ marginBottom: "12px" }}
+              style={{ marginBottom: "var(--space-3)" }}
             >
               {diagnosticsError}
             </div>
@@ -1022,13 +1060,14 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                               data-verification-stage={verInfo.stage}
                               title="この登録モデルについての過去の検証実績"
                               className={`badge ${verInfo.badgeClass}`}
-                              style={{ marginLeft: "6px" }}
+                              style={{ marginLeft: "var(--space-2)" }}
                             >
                               {verInfo.label}
                             </span>
                             <div
                               data-testid="diag-verification-history-note"
-                              style={{ fontSize: "11px", color: "#475569", marginTop: "3px" }}
+                              className="text-meta"
+                              style={{ marginTop: "var(--space-1)" }}
                             >
                               {verInfo.detailText}
                             </div>
@@ -1037,7 +1076,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                       })()}
                     {diagnostics.active_model_file_path && (
                       <>
-                        <code style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                        <code className="text-mono" style={{ wordBreak: "break-all" }}>
                           {diagnostics.active_model_file_path}
                         </code>
                       </>
@@ -1070,7 +1109,12 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                         <>
                           <span className={`badge ${info.badgeClass}`}>{info.labelJa}</span>{" "}
                           {displayMessage && (
-                            <span style={{ fontSize: "12px" }}>{displayMessage}</span>
+                            <span
+                              className="text-meta"
+                              style={{ color: "var(--color-text-secondary)" }}
+                            >
+                              {displayMessage}
+                            </span>
                           )}
                         </>
                       );
@@ -1079,14 +1123,14 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 </div>
                 <div style={{ gridColumn: "1 / -1" }}>
                   <dt>現在の推論エンドポイント接続状態・ロード済みモデル</dt>
-                  <dd style={{ marginTop: "4px" }}>
+                  <dd style={{ marginTop: "var(--space-1)" }}>
                     {renderConnectionBadge(diagnostics)}
                     {diagnostics.model_server_mismatch && (
                       <div
                         role="alert"
                         data-testid="diag-model-server-mismatch-alert"
                         className="alert alert-error"
-                        style={{ marginTop: "8px", fontSize: "12px" }}
+                        style={{ marginTop: "var(--space-2)", fontSize: "var(--text-meta)" }}
                       >
                         <div>
                           <strong>選択モデルと応答中 llama-server が一致していません:</strong>{" "}
@@ -1095,7 +1139,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                         </div>
                         {diagnostics.model_server_match_status === "mismatch" &&
                           onRestartLlamaServer && (
-                            <div style={{ marginTop: "8px" }}>
+                            <div style={{ marginTop: "var(--space-2)" }}>
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
@@ -1127,7 +1171,10 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                                 <div
                                   role="alert"
                                   data-testid="diag-restart-llama-server-error"
-                                  style={{ marginTop: "6px", color: "#b91c1c" }}
+                                  style={{
+                                    marginTop: "var(--space-2)",
+                                    color: "var(--color-danger-text)",
+                                  }}
                                 >
                                   {diagSwitchError}
                                 </div>
@@ -1139,11 +1186,10 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                     {diagnostics.llama_connection_status !== "connected" && (
                       <div
                         data-testid="diag-llama-disconnected-guide"
+                        className="text-meta"
                         style={{
-                          marginTop: "6px",
-                          fontSize: "12px",
-                          color: "#334155",
-                          lineHeight: 1.5,
+                          marginTop: "var(--space-2)",
+                          color: "var(--color-text-secondary)",
                         }}
                       >
                         {diagnostics.llama_connection_status === "server_unreachable"
@@ -1230,19 +1276,19 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               activeModel={modelsOverview?.active_model ?? null}
             />
 
-            <h3 style={{ fontSize: "14px", margin: "12px 0 8px 0" }}>
+            <h3 style={{ fontSize: "var(--text-ui)", margin: "var(--space-3) 0 var(--space-2) 0" }}>
               セキュリティ・メンテナンス操作
             </h3>
             {systemActionFeedback && (
               <div
                 data-testid="system-action-feedback"
                 className="alert alert-info"
-                style={{ marginBottom: "10px", fontSize: "12px" }}
+                style={{ marginBottom: "var(--space-3)", fontSize: "var(--text-meta)" }}
               >
                 {systemActionFeedback}
               </div>
             )}
-            <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: "var(--space-3)", flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn btn-secondary"
