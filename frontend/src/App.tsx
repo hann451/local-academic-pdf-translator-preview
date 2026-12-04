@@ -174,6 +174,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [updateCheckResult, setUpdateCheckResult] = useState<SystemUpdateCheckResponse | null>(
     null
   );
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null | undefined>(
+    undefined
+  );
+  const startupUpdateCheckedRef = useRef<boolean>(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [isApplyingUpdate, setIsApplyingUpdate] = useState<boolean>(false);
   const [updateApplyingMessage, setUpdateApplyingMessage] = useState<string | null>(null);
@@ -256,6 +260,22 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   useEffect(() => {
     void loadInitialSessionAndData();
   }, [loadInitialSessionAndData]);
+
+  // Silent startup check for available updates (swallow errors; never touch updateError/isCheckingUpdate)
+  useEffect(() => {
+    if (startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    void (async () => {
+      try {
+        const res = await checkSystemUpdate();
+        if (res && typeof res === "object") {
+          setUpdateCheckResult(res);
+        }
+      } catch {
+        // Swallow all errors so offline startup is unaffected
+      }
+    })();
+  }, []);
 
   // Poll model download status while downloading or verifying
   useEffect(() => {
@@ -1110,14 +1130,61 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             type="button"
             data-testid="nav-screen4-btn"
             aria-current={activeScreen === "screen4" ? "step" : undefined}
+            aria-label={
+              updateCheckResult?.update_available
+                ? "用語集・診断（新しいバージョンがあります）"
+                : undefined
+            }
             className={`nav-tab-btn ${activeScreen === "screen4" ? "active" : ""}`}
             onClick={() => handleNavigate("screen4")}
           >
             <span className="nav-step-num" aria-hidden="true">4</span>
             <span>用語集・診断</span>
+            {updateCheckResult?.update_available && activeScreen !== "screen4" && (
+              <span className="nav-update-dot" aria-hidden="true" />
+            )}
           </button>
         </nav>
       </header>
+
+      {/* Startup Update Notice Bar (Screen 1 only, outside header) */}
+      {updateCheckResult?.update_available &&
+        (updateCheckResult.latest_version ?? null) !== dismissedUpdateVersion &&
+        activeScreen === "screen1" &&
+        !pendingNavScreen &&
+        !isApplyingUpdate && (
+          <div
+            role="status"
+            data-testid="update-notice-bar"
+            className="update-notice-bar"
+          >
+            <div>
+              {updateCheckResult.latest_version
+                ? `更新版（${updateCheckResult.latest_version}）が利用可能です。画面4「用語集・診断」で確認できます。`
+                : "新しいバージョンがあります。画面4「用語集・診断」で確認できます。"}
+            </div>
+            <div className="update-notice-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                data-testid="update-notice-open-btn"
+                onClick={() => handleNavigate("screen4")}
+              >
+                画面4で確認
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                data-testid="update-notice-close-btn"
+                onClick={() =>
+                  setDismissedUpdateVersion(updateCheckResult.latest_version ?? null)
+                }
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Unsaved Screen Switch Confirmation Modal Banner */}
       {pendingNavScreen && (

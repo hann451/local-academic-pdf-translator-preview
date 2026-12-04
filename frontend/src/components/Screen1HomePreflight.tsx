@@ -146,7 +146,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
     <div className="screen-container" data-testid="screen1-home">
       <div className="grid-2col">
         {/* Left Column: PDF Upload & Preflight Inspection */}
-        <section className="card" aria-labelledby="upload-section-title">
+        <section className="card card-primary-stage" aria-labelledby="upload-section-title">
           <h2 id="upload-section-title" className="card-title">
             1. 論文PDFの登録
           </h2>
@@ -401,8 +401,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           {/* Page Range */}
           <div className="form-group">
             <label className="form-label">対象ページ範囲（1始まり）</label>
-            <div style={{ display: "flex", gap: "var(--space-4)", marginBottom: "var(--space-2)" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-4)", rowGap: "var(--space-2)", marginBottom: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="radio"
                   name="pageRangeMode"
@@ -414,7 +414,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 全ページ ({totalPages}ページ)
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="radio"
                   name="pageRangeMode"
@@ -490,7 +490,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
           <div className="form-group">
             <label className="form-label">出力成果物モード</label>
             <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="output-mono-checkbox"
@@ -504,7 +504,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 日本語単一PDF（数式・図表をそのまま保持）
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="output-dual-checkbox"
@@ -518,7 +518,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 />
                 見開き対訳PDF（左：英語 ／ 右：日本語）
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-2)" }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)" }}>
                 <input
                   type="checkbox"
                   data-testid="roundtrip-only-checkbox"
@@ -957,7 +957,7 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
             </div>
           )}
 
-          <div style={{ display: "flex", gap: "var(--space-3)", marginTop: "var(--space-4)" }}>
+          <div className="start-job-actions">
             <button
               type="button"
               className="btn btn-primary"
@@ -975,6 +975,9 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                 ? `実機翻訳ジョブを開始 (${modelsOverview.active_model.short_name})`
                 : "実機 PLaMo 翻訳ジョブを開始"}
             </button>
+            <p className="text-meta start-job-hint">
+              左の「1. 論文PDFの登録」完了後に開始できます。
+            </p>
           </div>
         </section>
       </div>

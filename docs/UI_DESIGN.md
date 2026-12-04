@@ -97,6 +97,58 @@ Utility classes: `.text-prose`, `.text-ui`, `.text-meta`, `.text-mono`.
   and emoji status labels (🔄, [∑], [🔒手動], ⚠Fallback) unchanged —
   existing vitest suite passes unedited (44/44).
 
+## Round 2 (2026-12-05): independent audit loop + update notification
+
+Process: per the ui-design skill, the maker did not grade itself. An
+independent auditor scored the round-1 UI on 10 items; every item under
+8/10 received a CSS-level fix (full log: `docs/UI_REFRESH2_BRIEF.md`).
+
+Audit scores (before → after re-audit): purpose fit 7→8, information
+priority 6→7, gaze flow 6→7, whitespace 6→7, readability 7→6→fixed
+(see below), material consistency 6→7, medium fit 6→7, originality 5→6,
+explainability 7→8, feasibility 9.
+
+Key changes:
+- `.grid-2col` top-aligns (`align-items: start`) and widens the primary
+  column at ≥1025px (`1.08fr / 0.92fr`); Screen 1's PDF card is the
+  "primary stage" (`.card-primary-stage`, 3px Oxford Navy top rule).
+- Radios/checkboxes use `accent-color: var(--color-primary)`; option
+  labels are `--text-ui` (no more child-larger-than-parent inversion).
+- Nav tabs: enabled-inactive = white paper + solid strong border;
+  disabled = disabled surface + dashed border + muted text.
+- Dropzone is a recessed tray: canvas background, 1.5px dashed strong
+  border, `--radius-md`, min-height 220px, content centered.
+- `--font-sans` starts with `"BIZ UDPGothic"` (built into Windows
+  10/11) for sturdier strokes at 100–125% scaling; no external fonts.
+- ≤480px: header is no longer sticky; buttons/inputs get 44px touch
+  height. `.btn` min-height is 38px (matches this document).
+- Start button area (`.start-job-actions`) is separated by a hairline
+  and carries a static hint that hides itself via
+  `:has(button:not(:disabled))` once the button enables — no JS.
+- Readability regression found by re-audit and fixed: `ch`-based
+  widths + `text-wrap: balance` split Japanese words mid-word.
+  `.dropzone .text-ui` now uses `max-width: 28em` +
+  `word-break: auto-phrase`; `.card-subtitle` uses `42em`.
+  Rule: do not use `ch` units or `balance` for Japanese UI text.
+
+Update notification (new):
+- On startup the app silently checks `GET /api/system/update/check`
+  once (errors swallowed; offline startup unaffected).
+- When an update exists: a slim notice bar under the header
+  (Screen 1 only, `role="status"`, launch tokens
+  `--color-launch-bg/text/border`, dismissible per version, buttons
+  only navigate to Screen 4 — never apply from the bar) plus a static
+  8px launch-colored dot on the Screen-4 nav tab (hidden while that
+  tab is active; the button gains an aria-label). No red/amber, no
+  animation — red is reserved for errors, amber for warnings, claret
+  for formulas.
+
+Deferred by design (auditor suggestions not adopted this round):
+right-column background demotion, sticky primary card on desktop,
+serif editorial headings (`Yu Mincho` stack) for brand/card titles,
+horizontal-scroll nav stepper on mobile. Each changes identity or
+navigation pattern and needs a deliberate decision first.
+
 ## Future work
 
 - Dark mode: tokens are semantic (`--color-surface`, `--color-text-*`),
