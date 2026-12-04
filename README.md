@@ -16,7 +16,9 @@ Windows 環境では自動セットアップによる導入を推奨していま
 
 * **`<> Code` → `Download ZIP`** → すべて展開 → **`初回セットアップ.bat`** → モデル選択（既定は軽量な **0.8B**）・利用条件への同意 → ツール＆モデルの自動構築 → デスクトップからの起動まで、コマンド入力なしで完了します。
 
-<video src="https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4" controls muted loop playsinline width="100%"></video>
+[![動画（MP4）で見る：GitHub ZIP取得から初回セットアップ・起動までの導入デモ](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_poster.jpg)](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4)
+
+<p><sub>▶ 画像をクリックすると滑らかな動画版（MP4・約19秒）が開きます</sub></p>
 
 <details>
 <summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
@@ -67,7 +69,9 @@ Windows 環境では自動セットアップによる導入を推奨していま
 3. **画面3（進行・対訳レビュー）:** 翻訳中の進捗率（％）・経過時間・予測残り時間（ETA）をリアルタイム表示し、完了後は見開き対訳の確認や気になる訳文の手動修正（LLM 呼び出し 0 回での高速再組版）を経て、日本語単一 PDF・見開き対訳 PDF・検証レポート JSON を保存できます。
 4. **画面4（用語集・診断）:** 用語集の管理や推論サーバーの診断に加え、導入済みモデルの切替（0.8B / 2B / 8B）と GitHub 最新版へのソフトウェア更新をワンクリックで行えます。
 
-<video src="https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_app_showcase_demo.mp4" controls muted loop playsinline width="100%"></video>
+[![動画（MP4）で見る：PDF登録・進捗と残り時間・対訳レビュー・モデル切替と更新](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_poster.jpg)](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/12_app_showcase_demo.mp4)
+
+<p><sub>▶ 画像をクリックすると滑らかな動画版（MP4・約20秒）が開きます</sub></p>
 
 <details>
 <summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
@@ -95,7 +99,12 @@ Windows 環境では自動セットアップによる導入を推奨していま
 
 * 画面全体をライト基調へ整理し、13ステージの詳細や診断ログを折りたたみドロワーへ収納しました。画面3には進捗状況カードを新設し、進捗（％）・経過時間・予測残り時間・ページ数をリアルタイムで表示します。実行中のPDF重複再取得や `0/36` の張り付きも解消しました。
 
+<details>
+<summary>旧バージョンの図解デモを見る（参考）</summary>
+
 ![翻訳進行と残り時間表示の刷新UIデモ](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/01_hero_new_ui_progress.gif)
+
+</details>
 
 <details>
 <summary>刷新前後の画面比較（ビフォー／アフター画像）を見る</summary>
@@ -127,7 +136,12 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 選択したモデルと稼働中の `llama-server` が一致しない場合、本アプリは翻訳の開始を拒否します。不一致警告バナーから稼働中ジョブがないことを確認して再起動・切替できます。
 * 画面4「用語集・診断」の **「ソフトウェア更新」** から GitHub 最新版を取得し、進捗ウィンドウを表示しながら自己アップデート・自動再起動できます（`%LOCALAPPDATA%\PaperBridgeLocal` のユーザーデータ・GGUF モデル・`.env`・`uat-artifacts/` は保護されます）。
 
+<details>
+<summary>旧バージョンの図解デモを見る（参考）</summary>
+
 ![モデル選択・推論サーバー自動切替＆ワンクリック自己アップデートGIF](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/10_model_switch_and_update.gif)
+
+</details>
 
 詳細は [モデル選択・導入機能の概要](docs/MODEL_SELECTION.md) を参照してください。
 
