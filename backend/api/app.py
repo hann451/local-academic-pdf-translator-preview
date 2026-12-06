@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.config import AppConfig
+from backend.config import AppConfig, sanitize_no_proxy_env
 from backend.diagnostics import collect_system_diagnostics
 from backend.domain.models import (
     Block,
@@ -427,6 +427,7 @@ def create_app(
     llama_server_manager: LlamaServerProcessManager | None = None,
     system_updater: SystemUpdater | None = None,
 ) -> FastAPI:
+    sanitize_no_proxy_env()
     cfg = config or AppConfig()
     cfg.ensure_directories()
     mgr = job_manager or JobManager(config=cfg)

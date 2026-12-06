@@ -139,16 +139,20 @@ def get_local_version(project_root: Path | None = None) -> tuple[str, str | None
 
 
 def _default_spawn_detached(cmd: list[str], cwd: Path) -> int:
-    creationflags = 0
+    popen_kwargs: dict = {}
     if os.name == "nt":
         # Note: DETACHED_PROCESS cannot be combined with CREATE_NO_WINDOW in CreateProcessW,
         # and Windows PowerShell 5.1 exits silently with code 0 without executing `-File`
         # under DETACHED_PROCESS. Use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW so
         # `powershell.exe` survives backend shutdown while still able to show WinForms UI.
-        creationflags = (
+        popen_kwargs["creationflags"] = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
+    else:
+        # POSIX: detach into a new session so the updater survives the
+        # backend process being stopped for the update.
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -156,7 +160,7 @@ def _default_spawn_detached(cmd: list[str], cwd: Path) -> int:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
-        creationflags=creationflags,
+        **popen_kwargs,
     )
     return int(proc.pid)
 
@@ -422,7 +426,9 @@ class SystemUpdater:
                 )
             self._apply_started = True
 
-        apply_script = self.project_root / "scripts" / "apply_update.ps1"
+        apply_script = self.project_root / "scripts" / (
+            "apply_update.ps1" if os.name == "nt" else "apply_update.sh"
+        )
         if not apply_script.is_file():
             with self._apply_lock:
                 self._apply_started = False
@@ -452,32 +458,54 @@ class SystemUpdater:
                 encoding="utf-8",
             )
 
-            cmd = [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                str(apply_script),
-                "-ProjectRoot",
-                str(self.project_root),
-                "-UserDataDir",
-                str(self.config.runtime_dir),
-                "-BackendPort",
-                str(backend_port),
-                "-LlamaPort",
-                str(llama_port),
-                "-BackendPid",
-                str(current_pid),
-                "-RepoSlug",
-                self.repo_slug,
-                "-Branch",
-                self.branch,
-            ]
-            if sha_to_pass and _is_hex_sha(sha_to_pass):
-                cmd.extend(["-TargetCommitSha", sha_to_pass])
+            if os.name == "nt":
+                cmd = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(apply_script),
+                    "-ProjectRoot",
+                    str(self.project_root),
+                    "-UserDataDir",
+                    str(self.config.runtime_dir),
+                    "-BackendPort",
+                    str(backend_port),
+                    "-LlamaPort",
+                    str(llama_port),
+                    "-BackendPid",
+                    str(current_pid),
+                    "-RepoSlug",
+                    self.repo_slug,
+                    "-Branch",
+                    self.branch,
+                ]
+                if sha_to_pass and _is_hex_sha(sha_to_pass):
+                    cmd.extend(["-TargetCommitSha", sha_to_pass])
+            else:
+                cmd = [
+                    "bash",
+                    str(apply_script),
+                    "--project-root",
+                    str(self.project_root),
+                    "--user-data-dir",
+                    str(self.config.runtime_dir),
+                    "--backend-port",
+                    str(backend_port),
+                    "--llama-port",
+                    str(llama_port),
+                    "--backend-pid",
+                    str(current_pid),
+                    "--repo-slug",
+                    self.repo_slug,
+                    "--branch",
+                    self.branch,
+                ]
+                if sha_to_pass and _is_hex_sha(sha_to_pass):
+                    cmd.extend(["--target-commit-sha", sha_to_pass])
 
             _write_update_progress_file(
                 self.config.runtime_dir,

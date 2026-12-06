@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -155,11 +156,18 @@ def test_check_for_updates_available_up_to_date_offline_and_rate_limit(tmp_path:
         assert res_rl.status == "rate_limited"
 
 
+def _write_apply_script(proj: Path) -> Path:
+    """Create the platform's external updater script stub in a fake project."""
+    name = "apply_update.ps1" if os.name == "nt" else "apply_update.sh"
+    path = proj / "scripts" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# stub\n", encoding="utf-8")
+    return path
+
+
 def test_apply_update_spawns_external_script_stops_llama_and_shuts_down(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
-    (proj / "scripts").mkdir(parents=True)
-    apply_ps1 = proj / "scripts" / "apply_update.ps1"
-    apply_ps1.write_text("# stub\n", encoding="utf-8")
+    apply_ps1 = _write_apply_script(proj)
 
     cfg = AppConfig(
         runtime_dir=tmp_path / "runtime",
@@ -233,8 +241,7 @@ def test_apply_update_spawns_external_script_stops_llama_and_shuts_down(tmp_path
 
 def test_apply_update_spawn_failure_records_failed_progress_and_clears_marker(tmp_path: Path) -> None:
     proj = tmp_path / "proj_fail"
-    (proj / "scripts").mkdir(parents=True)
-    (proj / "scripts" / "apply_update.ps1").write_text("# stub\n", encoding="utf-8")
+    _write_apply_script(proj)
     cfg = AppConfig(runtime_dir=tmp_path / "rt_fail")
     cfg.ensure_directories()
 
@@ -288,19 +295,36 @@ def test_default_spawn_detached_executes_powershell_script_on_windows(tmp_path: 
     assert out_file.read_text(encoding="utf-8") == "SPAWN_OK"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX detached bash spawn check")
+def test_default_spawn_detached_executes_bash_script_on_posix(tmp_path: Path) -> None:
+    out_file = tmp_path / "spawn_verified_posix.txt"
+    pid = _default_spawn_detached(
+        ["bash", "-c", 'echo ok > "$1"', "_", str(out_file)],
+        tmp_path,
+    )
+    assert pid > 0
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not out_file.is_file():
+        time.sleep(0.05)
+
+    assert out_file.is_file(), "bash exited without writing file under _default_spawn_detached"
+    assert out_file.read_text(encoding="utf-8").strip() == "ok"
+
+
 def test_apply_update_missing_script_raises_launch_error(tmp_path: Path) -> None:
     proj = tmp_path / "empty_proj"
     proj.mkdir()
     cfg = AppConfig(runtime_dir=tmp_path / "rt_missing")
     updater = SystemUpdater(config=cfg, project_root=proj)
-    with pytest.raises(UpdateLaunchError, match="apply_update.ps1"):
+    expected = "apply_update.ps1" if os.name == "nt" else "apply_update.sh"
+    with pytest.raises(UpdateLaunchError, match=re.escape(expected)):
         updater.apply_update(has_active_job=False)
 
 
 def test_update_api_endpoints_auth_mock_check_409_conflict_and_apply(tmp_path: Path) -> None:
     proj = tmp_path / "api_proj"
-    (proj / "scripts").mkdir(parents=True)
-    (proj / "scripts" / "apply_update.ps1").write_text("# stub\n", encoding="utf-8")
+    _write_apply_script(proj)
     (proj / ".paperbridge_version.json").write_text(
         json.dumps({"commit_sha": "c7f9296000000000000000000000000000000000", "short_sha": "c7f9296"}),
         encoding="utf-8",

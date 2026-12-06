@@ -6,47 +6,217 @@ Enforces local loopback defaults and security limits.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
+
+_BRACKETED_IPV6_RE = re.compile(r"^\[([^\]]+)\]$")
+_BRACKETED_IPV6_PORT_RE = re.compile(r"^\[([^\]]+)\]:(\d+)$")
+
+
+def _is_ipv6_address(value: str) -> bool:
+    try:
+        ipaddress.IPv6Address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def sanitize_no_proxy_env() -> None:
+    """Sanitize NO_PROXY / no_proxy entries so httpx can parse IPv6 values safely.
+
+    Rules:
+    - ``[ipv6]`` -> ``ipv6``
+    - ``[ipv6]:port`` -> ``all://[ipv6]:port``
+    - IPv6 CIDR entries (containing ``/`` with an IPv6 host, e.g. ``[::1]/128`` or
+      ``::1/128``) are dropped because httpx rejects them.
+    - Any other bracketed form httpx cannot parse (``[ipv6]:<non-numeric port>``,
+      ``[ipv6]:<port>/<cidr>``, unbalanced brackets) is dropped as well.
+    - Empty / malformed empty-bracket entries are dropped.
+    - Plain hostnames, IPv4 addresses/CIDRs, unbracketed IPv6 addresses, and
+      already-prefixed URL patterns pass through unchanged.
+    """
+    for var in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(var)
+        if raw is None:
+            continue
+        cleaned: list[str] = []
+        for raw_entry in raw.split(","):
+            entry = raw_entry.strip()
+            if not entry or entry == "[]":
+                continue
+
+            m_bare = _BRACKETED_IPV6_RE.match(entry)
+            if m_bare:
+                host = m_bare.group(1).strip()
+                if _is_ipv6_address(host):
+                    cleaned.append(host)
+                continue
+
+            m_port = _BRACKETED_IPV6_PORT_RE.match(entry)
+            if m_port:
+                host, port_str = m_port.group(1).strip(), m_port.group(2)
+                if _is_ipv6_address(host):
+                    cleaned.append(f"all://[{host}]:{port_str}")
+                continue
+
+            if entry.startswith("["):
+                # Remaining bracketed forms ([ipv6]:abc, [ipv6]:8000/128,
+                # unbalanced brackets, ...) are not parseable by httpx.
+                continue
+
+            if "/" in entry and "://" not in entry:
+                host_part, _, _prefix = entry.partition("/")
+                bracket = re.match(r"^\[([^\]]+)\]", host_part)
+                host_candidate = bracket.group(1) if bracket else host_part
+                if _is_ipv6_address(host_candidate):
+                    continue
+
+            cleaned.append(entry)
+
+        new_val = ",".join(cleaned)
+        if new_val != raw:
+            os.environ[var] = new_val
 
 
 def _default_runtime_dir() -> Path:
     env_dir = os.environ.get("PAPERBRIDGE_RUNTIME_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
-    if local_app_data:
-        return (Path(local_app_data) / "PaperBridgeLocal").resolve()
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        if local_app_data:
+            return (Path(local_app_data) / "PaperBridgeLocal").resolve()
     return (Path.home() / ".paperbridge_local").resolve()
 
 
-def _find_default_japanese_font(prefer_serif: bool = True) -> Path | None:
-    win_fonts = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
-    candidates = (
-        [
-            "NotoSerifJP-VF.ttf",
-            "NotoSansJP-VF.ttf",
-            "BIZ-UDMinchoM.ttc",
-            "YuGothR.ttc",
-            "msmincho.ttc",
-            "msgothic.ttc",
+def _font_search_dirs() -> list[Path]:
+    if os.name == "nt":
+        return [Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"]
+    if sys.platform == "darwin":
+        return [
+            Path("/System/Library/Fonts"),
+            Path("/System/Library/Fonts/Supplemental"),
+            Path("/Library/Fonts"),
+            Path.home() / "Library" / "Fonts",
         ]
-        if prefer_serif
-        else [
-            "NotoSansJP-VF.ttf",
-            "BIZ-UDGothicR.ttc",
-            "YuGothR.ttc",
-            "meiryo.ttc",
-            "msgothic.ttc",
-        ]
-    )
+    return [
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+        Path.home() / ".fonts",
+        Path.home() / ".local" / "share" / "fonts",
+    ]
+
+
+def _search_font(candidates: list[str]) -> Path | None:
+    dirs = [d for d in _font_search_dirs() if d.is_dir()]
+    if os.name == "nt":
+        for name in candidates:
+            for d in dirs:
+                p = d / name
+                if p.exists():
+                    return p
+        return None
+
+    # POSIX: single os.walk pass per search directory building an NFC-normalized
+    # filename -> path map so candidate priority is strictly respected without
+    # repeated recursive scans or macOS NFD filename mismatches.
+    font_map: dict[str, Path] = {}
+    visited_dirs: set[Path] = set()
+    for d in dirs:
+        for dirpath, dirnames, filenames in os.walk(d):
+            cur = Path(dirpath)
+            try:
+                resolved_cur = cur.resolve()
+            except OSError:
+                resolved_cur = cur
+            if resolved_cur in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(resolved_cur)
+            dirnames.sort()
+            for fname in sorted(filenames):
+                nfc_name = unicodedata.normalize("NFC", fname)
+                if nfc_name not in font_map:
+                    candidate_path = cur / fname
+                    if candidate_path.is_file():
+                        font_map[nfc_name] = candidate_path
+
     for name in candidates:
-        p = win_fonts / name
-        if p.exists():
-            return p
+        nfc_target = unicodedata.normalize("NFC", name)
+        if nfc_target in font_map:
+            return font_map[nfc_target]
     return None
+
+
+def _find_default_japanese_font(prefer_serif: bool = True) -> Path | None:
+    if os.name == "nt":
+        candidates = (
+            [
+                "NotoSerifJP-VF.ttf",
+                "NotoSansJP-VF.ttf",
+                "BIZ-UDMinchoM.ttc",
+                "YuGothR.ttc",
+                "msmincho.ttc",
+                "msgothic.ttc",
+            ]
+            if prefer_serif
+            else [
+                "NotoSansJP-VF.ttf",
+                "BIZ-UDGothicR.ttc",
+                "YuGothR.ttc",
+                "meiryo.ttc",
+                "msgothic.ttc",
+            ]
+        )
+    elif sys.platform == "darwin":
+        candidates = (
+            [
+                "ヒラギノ明朝 ProN.ttc",
+                "Hiragino Mincho ProN.ttc",
+                "NotoSerifCJK-Regular.ttc",
+                "NotoSerifJP-Regular.otf",
+            ]
+            if prefer_serif
+            else [
+                "ヒラギノ角ゴシック W3.ttc",
+                "Hiragino Sans W3.ttc",
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansJP-Regular.otf",
+            ]
+        )
+    else:
+        candidates = (
+            [
+                "NotoSerifCJK-Regular.ttc",
+                "NotoSerifCJKjp-Regular.otf",
+                "NotoSerifCJK-VF.otf.ttc",
+                "NotoSerifJP-Regular.otf",
+                "NotoSerifJP-VF.ttf",
+                "ipaexm.ttf",
+                "ipam.ttf",
+                "TakaoMincho.ttf",
+                "NotoSerifCJK-Bold.ttc",
+            ]
+            if prefer_serif
+            else [
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansCJKjp-Regular.otf",
+                "NotoSansCJK-VF.otf.ttc",
+                "NotoSansJP-Regular.otf",
+                "NotoSansJP-VF.ttf",
+                "ipaexg.ttf",
+                "ipag.ttf",
+                "TakaoGothic.ttf",
+                "NotoSansCJK-Bold.ttc",
+            ]
+        )
+    return _search_font(candidates)
 
 
 def _find_default_math_font() -> Path | None:
@@ -55,12 +225,29 @@ def _find_default_math_font() -> Path | None:
         p = Path(env_font).expanduser().resolve()
         if p.exists():
             return p
-    win_fonts = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
-    for name in ("cambria.ttc", "seguisym.ttf"):
-        p = win_fonts / name
-        if p.exists():
-            return p
-    return None
+    if os.name == "nt":
+        candidates = ["cambria.ttc", "seguisym.ttf"]
+    elif sys.platform == "darwin":
+        candidates = [
+            "STIXTwoMath-Regular.otf",
+            "STIXTwoMath.otf",
+            "STIXGeneral.otf",
+            "NotoSansMath-Regular.otf",
+            "Apple Symbols.ttf",
+            "DejaVuSerif.ttf",
+        ]
+    else:
+        candidates = [
+            "NotoSansMath-Regular.otf",
+            "NotoSansMath-Regular.ttf",
+            "STIXTwoMath-Regular.otf",
+            "STIXTwoMath.otf",
+            "STIXGeneral.otf",
+            "DejaVuSerif.ttf",
+            "DejaVuSans.ttf",
+            "LiberationSerif-Regular.ttf",
+        ]
+    return _search_font(candidates)
 
 
 @dataclass

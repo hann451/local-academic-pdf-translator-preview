@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
+import signal
 import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -117,10 +121,13 @@ def _parse_flag_value(tokens: list[str], flag_names: tuple[str, ...]) -> str | N
 def _tokenize_command_line(command_line: str | None) -> list[str]:
     if not isinstance(command_line, str) or not command_line.strip():
         return []
+    use_posix = os.name != "nt"
     try:
-        raw_tokens = shlex.split(command_line, posix=False)
+        raw_tokens = shlex.split(command_line, posix=use_posix)
     except ValueError:
         raw_tokens = command_line.split()
+    if use_posix:
+        return [t for t in raw_tokens if t]
     return [t.strip().strip('"').strip("'") for t in raw_tokens if t.strip()]
 
 
@@ -144,17 +151,42 @@ def _extract_alias_from_command_line(command_line: str | None) -> str | None:
     return raw_alias or None
 
 
+def _classify_posix_llama_exe(path: Path) -> Literal["vulkan", "both", "cpu"]:
+    parent_name = path.parent.name.lower()
+    if "vulkan" in parent_name:
+        return "vulkan"
+    if "macos" in parent_name:
+        return "both"
+    return "cpu"
+
+
+def _llama_binary_label() -> str:
+    return "llama-server.exe" if os.name == "nt" else "llama-server"
+
+
 def _command_line_is_cpu(command_line: str | None, exe_path: str | None) -> bool:
-    if exe_path and "cpu" in Path(exe_path).parent.name.lower():
-        return True
+    if exe_path:
+        p = Path(exe_path)
+        parent_name = p.parent.name.lower()
+        if "cpu" in parent_name:
+            return True
+        if os.name != "nt" and "vulkan" not in parent_name and "macos" not in parent_name:
+            if "ubuntu" in parent_name or p.parent.parent.name.lower() == "llama.cpp":
+                return True
     tokens = _tokenize_command_line(command_line)
     ngl = _parse_flag_value(tokens, ("-ngl", "--n-gpu-layers", "--gpu-layers"))
     return ngl == "0"
 
 
+_LLAMA_SERVER_BINARY_NAMES = {"llama-server", "llama-server.exe"}
+
+
 def _is_llama_server_process(info: ProcessInfo) -> bool:
-    name_ok = info.name.strip().lower() == "llama-server.exe"
-    exe_ok = bool(info.executable_path) and Path(info.executable_path).name.lower() == "llama-server.exe"
+    name_ok = info.name.strip().lower() in _LLAMA_SERVER_BINARY_NAMES
+    exe_ok = (
+        bool(info.executable_path)
+        and Path(info.executable_path).name.lower() in _LLAMA_SERVER_BINARY_NAMES
+    )
     return name_ok or exe_ok
 
 
@@ -258,6 +290,8 @@ class LlamaServerProcessManager:
         allowed_addrs = _allowed_listen_addresses_for_host(host)
         if not allowed_addrs:
             return []
+        if os.name != "nt":
+            return self._find_listening_pids_on_port_posix(allowed_addrs, port)
         proc = subprocess.run(
             ["netstat", "-ano"],
             capture_output=True,
@@ -288,9 +322,299 @@ class LlamaServerProcessManager:
                     pids.add(pid_val)
         return sorted(pids)
 
+    def _find_listening_pids_on_port_posix(
+        self, allowed_addrs: set[str], port: int
+    ) -> list[int]:
+        # Linux: resolve LISTEN socket inodes from /proc/net/tcp{,6}, then map
+        # inode -> pid through /proc/<pid>/fd. macOS: fall back to lsof.
+        proc_net = Path("/proc/net/tcp")
+        if proc_net.is_file():
+            return self._listening_pids_from_proc_net(allowed_addrs, port)
+        return self._listening_pids_from_lsof(allowed_addrs, port)
+
+    @staticmethod
+    def _proc_net_hex_addrs(allowed_addrs: set[str]) -> set[str]:
+        # /proc/net/tcp stores IPv4 as one host-endian 32-bit hex word;
+        # /proc/net/tcp6 stores four host-endian 32-bit hex words.
+        hex_addrs: set[str] = set()
+
+        def _ipv4_hex(ip: str) -> str:
+            packed = socket.inet_pton(socket.AF_INET, ip)
+            return f"{struct.unpack('=I', packed)[0]:08X}"
+
+        def _ipv6_hex(ip: str) -> str:
+            packed = socket.inet_pton(socket.AF_INET6, ip)
+            return "".join(f"{w:08X}" for w in struct.unpack("=4I", packed))
+
+        for addr in allowed_addrs:
+            if ":" in addr:
+                try:
+                    hex_addrs.add(_ipv6_hex(addr))
+                except OSError:
+                    continue
+            else:
+                try:
+                    hex_addrs.add(_ipv4_hex(addr))
+                except OSError:
+                    continue
+                if addr == "127.0.0.1":
+                    # Catch IPv4-mapped IPv6 and dual-stack [::] listeners on Linux.
+                    hex_addrs.add(_ipv6_hex("::ffff:127.0.0.1"))
+                    hex_addrs.add(_ipv6_hex("::"))
+        return hex_addrs
+
+    def _listening_pids_from_proc_net(
+        self, allowed_addrs: set[str], port: int
+    ) -> list[int]:
+        hex_addrs = self._proc_net_hex_addrs(allowed_addrs)
+        if not hex_addrs:
+            return []
+        inodes: set[str] = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                lines = Path(table).read_text(encoding="ascii", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines[1:]:
+                parts = line.split()
+                if len(parts) < 10:
+                    continue
+                local = parts[1]
+                state = parts[3]
+                if state != "0A":  # LISTEN
+                    continue
+                addr_hex, sep, port_hex = local.rpartition(":")
+                if not sep or not addr_hex or not port_hex:
+                    continue
+                try:
+                    listen_port = int(port_hex, 16)
+                except ValueError:
+                    continue
+                if listen_port != port:
+                    continue
+                if addr_hex.upper() not in hex_addrs:
+                    continue
+                inode = parts[9]
+                if not inode or inode == "0":
+                    continue
+                inodes.add(inode)
+        if not inodes:
+            return []
+        pids: set[int] = set()
+        proc_root = Path("/proc")
+        try:
+            pid_dirs = [d for d in proc_root.iterdir() if d.name.isdigit()]
+        except OSError:
+            return []
+        for pid_dir in pid_dirs:
+            fd_dir = pid_dir / "fd"
+            try:
+                fds = list(fd_dir.iterdir())
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    pids.add(int(pid_dir.name))
+                    break
+        return sorted(pids)
+
+    def _listening_pids_from_lsof(
+        self, allowed_addrs: set[str], port: int
+    ) -> list[int]:
+        lsof_bin = shutil.which("lsof") or (
+            "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else "lsof"
+        )
+        try:
+            proc = subprocess.run(
+                [lsof_bin, "-nP", "-F", "ptn", f"-iTCP:{port}", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+        pids: set[int] = set()
+        current_pid: int | None = None
+        current_type = ""
+        for line in (proc.stdout or "").splitlines():
+            if not line:
+                continue
+            tag, val = line[0], line[1:]
+            if tag == "p":
+                current_pid = int(val) if val.isdigit() and int(val) > 0 else None
+                current_type = ""
+            elif tag == "t":
+                current_type = val.strip().upper()
+            elif tag == "n" and current_pid is not None:
+                parsed_ep = _split_netstat_endpoint(val)
+                if parsed_ep is None:
+                    continue
+                addr, ep_port = parsed_ep
+                if addr == "*":
+                    if current_type == "IPV6":
+                        addr = "::"
+                    elif current_type == "IPV4":
+                        addr = "0.0.0.0"
+                    else:
+                        if ep_port == port and (
+                            "0.0.0.0" in allowed_addrs or "::" in allowed_addrs
+                        ):
+                            pids.add(current_pid)
+                        continue
+                if ep_port == port and addr in allowed_addrs:
+                    pids.add(current_pid)
+        return sorted(pids)
+
+    def _is_pid_running_posix(self, pid: int) -> bool:
+        if isinstance(pid, bool):
+            return False
+        try:
+            target = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if target <= 0:
+            return False
+        try:
+            os.kill(target, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        except OSError:
+            return False
+
+        # Treat zombie ('Z') processes as not running.
+        if Path("/proc").is_dir():
+            try:
+                stat_text = Path(f"/proc/{target}/stat").read_text(
+                    encoding="ascii", errors="replace"
+                )
+                rparen = stat_text.rfind(")")
+                if rparen != -1:
+                    rest = stat_text[rparen + 1 :].lstrip()
+                    if rest.startswith("Z"):
+                        return False
+            except OSError:
+                pass
+        elif sys.platform == "darwin":
+            try:
+                res = subprocess.run(
+                    ["ps", "-p", str(target), "-o", "state="],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                state = (res.stdout or "").strip()
+                if res.returncode == 0 and state.startswith("Z"):
+                    return False
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return True
+
+    def _inspect_process_posix(self, pid: int) -> ProcessInfo | None:
+        if isinstance(pid, bool):
+            return None
+        try:
+            target = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if target <= 0 or not self._is_pid_running_posix(target):
+            return None
+        cmd_line: str | None = None
+        exe_path: str | None = None
+        if Path("/proc").is_dir():
+            proc_dir = Path(f"/proc/{target}")
+            if proc_dir.is_dir():
+                try:
+                    raw = (proc_dir / "cmdline").read_bytes()
+                    tokens = [t.decode("utf-8", "replace") for t in raw.split(b"\0") if t]
+                    if tokens:
+                        cmd_line = shlex.join(tokens)
+                        exe_path = tokens[0]
+                except OSError:
+                    pass
+                try:
+                    resolved = os.readlink(proc_dir / "exe")
+                    if resolved:
+                        exe_path = resolved.removesuffix(" (deleted)")
+                except OSError:
+                    pass
+        else:
+            # macOS has no /proc; use ps -ww with comm= for executable path and
+            # args= for full untruncated command line.
+            try:
+                res_comm = subprocess.run(
+                    ["ps", "-ww", "-p", str(target), "-o", "comm="],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                comm_out = (res_comm.stdout or "").strip()
+                if res_comm.returncode == 0 and comm_out:
+                    exe_path = comm_out
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                res_args = subprocess.run(
+                    ["ps", "-ww", "-p", str(target), "-o", "args="],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                args_out = (res_args.stdout or "").strip()
+                if res_args.returncode == 0 and args_out:
+                    cmd_line = args_out
+                    if exe_path is None:
+                        try:
+                            argv = shlex.split(args_out)
+                        except ValueError:
+                            argv = args_out.split()
+                        if argv:
+                            exe_path = argv[0]
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if cmd_line is None and exe_path is None:
+            return ProcessInfo(pid=target, name="unknown")
+        name = Path(exe_path).name if exe_path else "unknown"
+        return ProcessInfo(
+            pid=target,
+            name=name or "unknown",
+            executable_path=exe_path,
+            command_line=cmd_line,
+        )
+
+    def _terminate_pid_posix(self, pid: int, *, force_kill_only: bool = False) -> None:
+        if isinstance(pid, bool):
+            raise LlamaServerSafetyError(f"安全性保護: 不正な PID ({pid!r}) は終了できません。")
+        target = int(pid)
+        if target <= 0 or target == os.getpid():
+            raise LlamaServerSafetyError(
+                f"安全性保護: PID={target}（<= 0 または自プロセス）は終了できません。"
+            )
+        # llama-server is a single process; signal the PID only, never the
+        # process group (an unmanaged server may share the user's shell group).
+        sigs = (signal.SIGKILL,) if force_kill_only else (signal.SIGTERM, signal.SIGKILL)
+        for sig in sigs:
+            try:
+                os.kill(target, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+            if self._wait_pid_exit(target, 3.0):
+                return
+
     def _inspect_process(self, pid: int) -> ProcessInfo | None:
         if os.name != "nt":
-            return None
+            return self._inspect_process_posix(pid)
         if not self._is_pid_running_in_tasklist(pid):
             return None
         name = "llama-server.exe" if _verify_llama_server_pid(pid) else ""
@@ -349,6 +673,8 @@ class LlamaServerProcessManager:
         managed = self._managed_procs.get(pid)
         if managed is not None:
             return managed.poll() is None
+        if os.name != "nt":
+            return self._is_pid_running_posix(pid)
         return self._is_pid_running_in_tasklist(pid)
 
     def _wait_pid_exit(self, pid: int, timeout_sec: float) -> bool:
@@ -364,7 +690,7 @@ class LlamaServerProcessManager:
         if not _is_llama_server_process(info):
             raise LlamaServerSafetyError(
                 f"安全性保護 ({phase}): ポート {port} で稼働中のプロセス（{info.name}, PID={info.pid}）は "
-                "llama-server.exe ではないため自動終了できません。"
+                f"{_llama_binary_label()} ではないため自動終了できません。"
             )
         cmd_port = _extract_port_from_command_line(info.command_line)
         if cmd_port is not None and cmd_port != port:
@@ -381,12 +707,14 @@ class LlamaServerProcessManager:
 
         # Never use GenerateConsoleCtrlEvent: it broadcasts CTRL_BREAK to all processes
         # sharing the console session on Windows and can terminate uvicorn or siblings.
+        already_sent_sigterm = False
         managed = self._managed_procs.get(info.pid)
         if managed is not None and managed.poll() is None:
             recheck = self._inspect_process(info.pid)
             if recheck is not None:
                 self._assert_safe_llama_target(recheck, port, phase="再照合")
                 managed.terminate()
+                already_sent_sigterm = True
                 if self._wait_pid_exit(info.pid, 3.0):
                     return
 
@@ -395,6 +723,15 @@ class LlamaServerProcessManager:
             self._managed_procs.pop(info.pid, None)
             return
         self._assert_safe_llama_target(recheck, port, phase="再照合")
+
+        if os.name != "nt":
+            self._terminate_pid_posix(info.pid, force_kill_only=already_sent_sigterm)
+            if not self._is_pid_alive(info.pid):
+                self._managed_procs.pop(info.pid, None)
+                return
+            raise LlamaServerLaunchError(
+                f"既存の llama-server (PID={info.pid}) が制限時間内に終了しませんでした。"
+            )
 
         subprocess.run(
             ["taskkill.exe", "/PID", str(info.pid), "/T", "/F"],
@@ -417,6 +754,8 @@ class LlamaServerProcessManager:
         try:
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            elif os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((bind_host, port))
             return True
         except OSError:
@@ -439,6 +778,85 @@ class LlamaServerProcessManager:
             "（Address already in use を防止するため起動を中止しました）。"
         )
 
+    def _resolve_server_executables_posix(
+        self,
+        *,
+        preferred_exe: Path | None,
+        state_exe: Path | None,
+    ) -> tuple[Path | None, Path | None]:
+        # POSIX builds ship as `llama-server` (no .exe) inside per-platform
+        # directories under tools/llama.cpp (e.g. b12167-ubuntu-vulkan-x64,
+        # b12167-ubuntu-x64, b12167-macos-arm64). Classify by directory name:
+        # "vulkan" -> GPU build, "macos" -> Metal build (usable in both
+        # roles), anything else -> CPU build. A system llama-server on PATH
+        # is the final fallback.
+        vulkan_candidates: list[Path | None] = [self.config.llama_server_exe]
+        cpu_candidates: list[Path | None] = [self.config.llama_cpu_server_exe]
+
+        def _append_classified(path: Path) -> None:
+            role = _classify_posix_llama_exe(path)
+            if role == "vulkan":
+                vulkan_candidates.append(path)
+            elif role == "both":
+                vulkan_candidates.append(path)
+                cpu_candidates.append(path)
+            else:
+                cpu_candidates.append(path)
+
+        for cand in (preferred_exe, state_exe):
+            if cand is not None:
+                _append_classified(cand)
+
+        parent_root = self.project_root.parent
+        base_dirs = [
+            self.project_root / "tools" / "llama.cpp",
+            self.config.runtime_dir / "tools" / "llama.cpp",
+            parent_root / "translate" / "tools" / "llama.cpp",
+            parent_root / "PaperBridgeLocal" / "tools" / "llama.cpp",
+        ]
+        for base in base_dirs:
+            if not base.is_dir():
+                continue
+            try:
+                # Newest build directory first: candidates are consumed
+                # first-match, so ascending order would pin the oldest
+                # llama.cpp build forever after an upgrade.
+                subdirs = sorted(
+                    (d for d in base.iterdir() if d.is_dir()), reverse=True
+                )
+            except OSError:
+                continue
+            for sub in subdirs:
+                exe = sub / "llama-server"
+                if not (exe.is_file() and os.access(exe, os.X_OK)):
+                    continue
+                _append_classified(exe)
+
+        which = shutil.which("llama-server")
+        if which:
+            which_path = Path(which)
+            if sys.platform == "darwin":
+                vulkan_candidates.append(which_path)
+            cpu_candidates.append(which_path)
+
+        vulkan_exe = next(
+            (
+                p.resolve()
+                for p in vulkan_candidates
+                if p is not None and p.is_file() and os.access(p, os.X_OK)
+            ),
+            None,
+        )
+        cpu_exe = next(
+            (
+                p.resolve()
+                for p in cpu_candidates
+                if p is not None and p.is_file() and os.access(p, os.X_OK)
+            ),
+            None,
+        )
+        return vulkan_exe, cpu_exe
+
     def _resolve_server_executables(
         self,
         *,
@@ -447,6 +865,11 @@ class LlamaServerProcessManager:
         state = self._read_state_file() or {}
         state_exe_raw = state.get("executable_path")
         state_exe = Path(state_exe_raw) if isinstance(state_exe_raw, str) and state_exe_raw.strip() else None
+
+        if os.name != "nt":
+            return self._resolve_server_executables_posix(
+                preferred_exe=preferred_exe, state_exe=state_exe
+            )
 
         parent_root = self.project_root.parent
         sibling_roots: list[Path] = [
@@ -510,6 +933,13 @@ class LlamaServerProcessManager:
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             )
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = creationflags
+        else:
+            # Detach into its own session so backend shutdown / Ctrl+C in the
+            # launcher terminal never takes llama-server down with the group.
+            popen_kwargs["start_new_session"] = True
         with out_log.open("wb") as out_f, err_log.open("wb") as err_f:
             proc = subprocess.Popen(
                 [str(exe_path), *args],
@@ -517,7 +947,7 @@ class LlamaServerProcessManager:
                 stdin=subprocess.DEVNULL,
                 stdout=out_f,
                 stderr=err_f,
-                creationflags=creationflags,
+                **popen_kwargs,
             )
         self._managed_procs[int(proc.pid)] = proc
         return proc
@@ -855,8 +1285,15 @@ class LlamaServerProcessManager:
 
             # Include tracked state PID on the same port only if it is genuinely our llama-server
             state = self._read_state_file()
-            if state and state.get("port") == port and isinstance(state.get("pid"), int):
-                state_pid = int(state["pid"])
+            raw_state_pid = state.get("pid") if state else None
+            if (
+                state
+                and state.get("port") == port
+                and isinstance(raw_state_pid, int)
+                and not isinstance(raw_state_pid, bool)
+                and raw_state_pid > 0
+            ):
+                state_pid = raw_state_pid
                 if state_pid not in {p.pid for p in proc_infos}:
                     s_info = self._inspect_process(state_pid)
                     if s_info is not None and _is_llama_server_process(s_info):
@@ -871,7 +1308,7 @@ class LlamaServerProcessManager:
             vulkan_exe, cpu_exe = self._resolve_server_executables(preferred_exe=preferred_exe)
             if vulkan_exe is None and cpu_exe is None:
                 raise LlamaServerLaunchError(
-                    "llama-server.exe が見つかりませんでした。tools/llama.cpp 配下を確認するか、"
+                    f"{_llama_binary_label()} が見つかりませんでした。tools/llama.cpp 配下を確認するか、"
                     "PAPERBRIDGE_LLAMA_SERVER_EXE 環境変数で実行ファイルパスを指定してください。"
                 )
 
@@ -976,7 +1413,8 @@ class LlamaServerProcessManager:
                     "updated_at": _utc_now_iso(),
                 }
             )
-            mode_label = "Vulkan GPU (-ngl 99)" if launched_mode == "vulkan" else "CPU (-ngl 0)"
+            gpu_label = "Metal GPU" if sys.platform == "darwin" else "Vulkan GPU"
+            mode_label = f"{gpu_label} (-ngl 99)" if launched_mode == "vulkan" else "CPU (-ngl 0)"
             return LlamaServerRestartResult(
                 status="restarted",
                 pid=launched_pid,
@@ -1021,8 +1459,15 @@ class LlamaServerProcessManager:
             proc_infos.append(info)
 
         state = self._read_state_file()
-        if state and state.get("port") == port and isinstance(state.get("pid"), int):
-            state_pid = int(state["pid"])
+        raw_state_pid = state.get("pid") if state else None
+        if (
+            state
+            and state.get("port") == port
+            and isinstance(raw_state_pid, int)
+            and not isinstance(raw_state_pid, bool)
+            and raw_state_pid > 0
+        ):
+            state_pid = raw_state_pid
             if state_pid not in {p.pid for p in proc_infos}:
                 s_info = self._inspect_process(state_pid)
                 if s_info is not None and _is_llama_server_process(s_info):

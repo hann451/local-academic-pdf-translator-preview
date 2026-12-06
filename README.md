@@ -43,7 +43,7 @@ Windows 環境では自動セットアップによる導入を推奨していま
 
 ### 必要な環境・通信
 
-* 対象は **Windows x64** です（すべての Windows・CPU・GPU 構成での動作を保証するものではありません）。
+* 対象は **Windows x64**、**Linux（x64 / arm64）**、**macOS（Apple Silicon / Intel）** です（すべての CPU・GPU 構成での動作を保証するものではありません）。Linux / macOS の導入手順は下記の「Linux / macOS での導入」を参照してください。
 * 初回セットアップにはインターネット接続が必要です。
 * 既定の 0.8B モデル（約 0.57 GB）を新規取得する場合、通信量の目安は合計約 0.8〜0.9 GB です（0.8B 約0.57GB / 2B 約1.81GB / 8B 約5.28GB といったモデルや、既存GGUFの参照登録などにより変動します）。
 * 空き容量は **5GB 以上** を目安にしてください（利用するPDFや成果物に応じて追加容量が必要です）。
@@ -57,6 +57,19 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 起動できない場合は **`起動診断用コンソール.bat`** を使用してください。ログを提出する際はユーザー名・ファイルパス等を確認してマスキングし、認証トークンや個人PDFを公開Issueへ投稿しないでください。
 
 詳細は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
+
+### Linux / macOS での導入
+
+Linux（x64 / arm64）と macOS（Apple Silicon / Intel）にも対応しています。導入はターミナルから行います。
+
+1. ZIP を展開（または `git clone`）して、フォルダーに移動します。
+2. **`./初回セットアップ.sh`** を実行します（macOS では `初回セットアップ.command` のダブルクリックでも実行できます。モデル選択は `--model 0.8b|2b|8b`、既定は 0.8B。ライセンス同意は対話プロンプト、または `--accept-license` で行います）。uv・Python 3.13・Node.js・llama.cpp（プラットフォーム別ビルド）と翻訳モデルがプロジェクト内に自動で構築されます。
+3. 起動は **`./起動する.sh`** です（macOS では `起動する.command` のダブルクリックでも可。CPU のみで動かす場合は **`./CPUモードで起動.sh`**）。ブラウザーで `http://127.0.0.1:8080` が開きます。終了はターミナルで `Ctrl+C` です。
+4. Linux では `./デスクトップにショートカットを作成.sh` でデスクトップショートカットも作れます。
+
+データ保存先は `~/.paperbridge_local` です（`PAPERBRIDGE_RUNTIME_DIR` で変更可）。日本語フォントは OS のフォントから自動検出します（Linux では `fonts-noto-cjk` が入っている環境を推奨）。画面4からの自己アップデートも POSIX 版（`scripts/apply_update.sh`）で動作します。
+
+詳細は [Linux / macOS セットアップガイド](docs/SETUP_POSIX.md) を参照してください。なお macOS は Linux と同じ POSIX 実装で動作しますが、実機での検証は未実施です。
 
 ---
 
@@ -161,13 +174,13 @@ Windows 環境では自動セットアップによる導入を推奨していま
   * 文字レイヤーのないスキャン PDF の OCR、暗号化・破損 PDF の翻訳は未対応です。
   * 段・ページ境界の文脈補助はプロンプトへ近傍文脈を付与するのみであり、複数ブロックを結合する**連結翻訳（訳文の結合・再配分）は未実装**です。
   * インライン数式・数学記号の扱い: 数学用イタリック・ギリシャ文字・補助平面文字（`U+1D400`〜`U+1D7FF` 等）を `{v1}` 等で保護し、Windows の `Cambria` / `Segoe UI Symbol` 等のフォールバックと `ToUnicode` 補正で混在組版できます。一方、縦積み分数、分割重複ブロック（`TRANSLATED_BLOCK_OVERLAP_FALLBACK`）、狭小・高密度段落（`TYPESETTING_OVERFLOW_FALLBACK`）、曖昧な同一変数競合（`AMBIGUOUS_INLINE_MATH_FALLBACK`）、独立数式や式番号周辺（`PROTECTED_SKIP`）、複雑な多段数式等は原文保持（フォールバック＋警告）または翻訳対象外となり、すべての数式やレイアウトの保持は保証されません。
-* 検証状況: 開発環境および手動環境（Windows 11 x64、Python 3.13、AMD Radeon RX 7600、llama.cpp Vulkan版等）での検証実績に基づいていますが、未検証環境での動作は保証しません。詳細は [公開向け検証状況](docs/VERIFICATION.md) と [公開向け制約](docs/PUBLIC_LIMITATIONS.md) を参照してください。
+* 検証状況: 開発環境および手動環境（Windows 11 x64、Python 3.13、AMD Radeon RX 7600、llama.cpp Vulkan版等）での検証実績に基づいています。Linux 版は Linux x64 環境で導入・起動・実翻訳まで検証済みです。macOS 版は同じ POSIX 実装ですが実機検証は未実施です。未検証環境での動作は保証しません。詳細は [公開向け検証状況](docs/VERIFICATION.md) と [公開向け制約](docs/PUBLIC_LIMITATIONS.md) を参照してください。
 
 ---
 
 ## 開発者・手動セットアップ手順
 
-Windows で Git クローンから手動でセットアップする手順です。詳細な前提条件・推論サーバー単体起動コマンド・フォント設定は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
+Windows で Git クローンから手動でセットアップする手順です。詳細な前提条件・推論サーバー単体起動コマンド・フォント設定は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。Linux / macOS では `scripts/setup_wizard.sh` が同等の構築を行います（[Linux / macOS セットアップガイド](docs/SETUP_POSIX.md)）。
 
 ### 1. 前提ツールの確認
 

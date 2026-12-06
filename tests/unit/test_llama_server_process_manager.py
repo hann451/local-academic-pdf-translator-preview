@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,9 @@ def _setup_two_models(tmp_path: Path) -> tuple[AppConfig, ModelRegistryManager, 
     cpu_exe = tools_cpu / "llama-server.exe"
     vk_exe.write_bytes(b"VKEXE")
     cpu_exe.write_bytes(b"CPUEXE")
+    if os.name != "nt":
+        vk_exe.chmod(0o755)
+        cpu_exe.chmod(0o755)
 
     cfg = AppConfig(
         runtime_dir=rt,
@@ -356,6 +361,7 @@ def test_stop_llama_process_terminates_single_pid_without_console_ctrl_break(
     assert taskkill_calls == []
 
     # 2. External llama-server PID stops via taskkill.exe /PID <pid> /T /F
+    #    (Windows) or via SIGTERM to the single PID (POSIX).
     ext_alive = {"alive": True}
     pm._is_pid_running_in_tasklist = lambda pid: ext_alive["alive"]  # type: ignore[method-assign]
 
@@ -365,20 +371,44 @@ def test_stop_llama_process_terminates_single_pid_without_console_ctrl_break(
         return sp.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr("backend.models.server_process.subprocess.run", fake_taskkill)
-    pm._stop_llama_process(
-        ProcessInfo(
-            pid=51002,
-            name="llama-server.exe",
-            executable_path=str(cfg.llama_server_exe),
-            command_line=f'"{cfg.llama_server_exe}" --model "{f2}" --port 8000',
-        ),
-        8000,
-    )
-    assert taskkill_calls == [["taskkill.exe", "/PID", "51002", "/T", "/F"]]
+    if os.name == "nt":
+        pm._stop_llama_process(
+            ProcessInfo(
+                pid=51002,
+                name="llama-server.exe",
+                executable_path=str(cfg.llama_server_exe),
+                command_line=f'"{cfg.llama_server_exe}" --model "{f2}" --port 8000',
+            ),
+            8000,
+        )
+        assert taskkill_calls == [["taskkill.exe", "/PID", "51002", "/T", "/F"]]
+    else:
+        kill_calls: list[tuple[int, int]] = []
 
-    # 3. Refuses non-llama-server.exe and wrong-port PIDs
+        def fake_kill(pid: int, sig: int) -> None:
+            kill_calls.append((pid, sig))
+            if sig == 0 and not ext_alive["alive"]:
+                raise ProcessLookupError
+            if sig == signal.SIGTERM:
+                ext_alive["alive"] = False
+
+        monkeypatch.setattr("backend.models.server_process.os.kill", fake_kill)
+        pm._stop_llama_process(
+            ProcessInfo(
+                pid=51002,
+                name="llama-server",
+                executable_path=str(cfg.llama_server_exe),
+                command_line=f'"{cfg.llama_server_exe}" --model "{f2}" --port 8000',
+            ),
+            8000,
+        )
+        assert (51002, signal.SIGTERM) in kill_calls
+        assert taskkill_calls == []
+
+    # 3. Refuses non-llama-server and wrong-port PIDs
     ext_alive["alive"] = True
-    with pytest.raises(LlamaServerSafetyError, match="llama-server.exe ではないため"):
+    expected_bin = "llama-server.exe" if os.name == "nt" else "llama-server"
+    with pytest.raises(LlamaServerSafetyError, match=f"{expected_bin} ではないため"):
         pm._stop_llama_process(ProcessInfo(pid=51003, name="notepad.exe"), 8000)
 
     with pytest.raises(LlamaServerSafetyError, match="対象ポート（8000）と一致しない"):
