@@ -1143,6 +1143,22 @@ input[type="checkbox"] {
 }
 
 /* PDF Canvas Paper, Selectables, Formula Boxes, Dropzone & Typography Utilities */
+.zoom-step-btn {
+  min-width: 38px;
+  padding: var(--space-2);
+}
+
+.pdf-viewer-pan-ready,
+.pdf-viewer-pan-ready [data-testid="pdf-svg-overlay"] {
+  cursor: grab !important;
+}
+
+.pdf-viewer-panning,
+.pdf-viewer-panning [data-testid="pdf-svg-overlay"] {
+  cursor: grabbing !important;
+  user-select: none;
+}
+
 .pdf-canvas-wrapper {
   background-color: var(--color-surface);
   border: 1px solid var(--color-border-subtle);

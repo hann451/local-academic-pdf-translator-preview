@@ -13,7 +13,7 @@
  *   tiny accidental clicks, and out-of-bounds clamping.
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   Block,
   BlockKind,
@@ -194,6 +194,90 @@ const PROTECTION_MODE_LABELS: Record<
 
 const ZOOM_SCALES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5];
 const ROTATION_OPTIONS: Array<0 | 90 | 180 | 270> = [0, 90, 180, 270];
+const WHEEL_ZOOM_THRESHOLD_PX = 45;
+const WHEEL_ZOOM_IDLE_RESET_MS = 180;
+
+interface PendingZoomAnchor {
+  mode: "center" | "cursor";
+  u: number;
+  v: number;
+  anchorViewportX: number;
+  anchorViewportY: number;
+  pageIndex: number;
+  totalRotationDeg: number;
+}
+
+interface ActivePanDrag {
+  startClientX: number;
+  startClientY: number;
+  startScrollLeft: number;
+  startScrollTop: number;
+  expectedButtons: number;
+  moved: boolean;
+}
+
+interface MeasuredPageContent {
+  scrollRect: DOMRect;
+  contentLeft: number;
+  contentTop: number;
+  contentWidth: number;
+  contentHeight: number;
+}
+
+function measurePageContentRect(scrollEl: HTMLDivElement): MeasuredPageContent | null {
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const svgEl = scrollEl.querySelector<SVGSVGElement>('[data-testid="pdf-svg-overlay"]');
+  if (svgEl) {
+    const svgRect = svgEl.getBoundingClientRect();
+    if (svgRect.width > 0 && svgRect.height > 0) {
+      return {
+        scrollRect,
+        contentLeft: svgRect.left,
+        contentTop: svgRect.top,
+        contentWidth: svgRect.width,
+        contentHeight: svgRect.height,
+      };
+    }
+  }
+
+  const pageEl = scrollEl.querySelector<HTMLElement>('[data-testid="pdf-page-container"]');
+  if (!pageEl) return null;
+
+  const pageRect = pageEl.getBoundingClientRect();
+  const contentWidth = pageEl.clientWidth > 0 ? pageEl.clientWidth : pageRect.width;
+  const contentHeight = pageEl.clientHeight > 0 ? pageEl.clientHeight : pageRect.height;
+  if (contentWidth <= 0 || contentHeight <= 0) {
+    return null;
+  }
+
+  return {
+    scrollRect,
+    contentLeft: pageRect.left + pageEl.clientLeft,
+    contentTop: pageRect.top + pageEl.clientTop,
+    contentWidth,
+    contentHeight,
+  };
+}
+
+function parseCssPx(value: string | null | undefined): number {
+  const parsed = Number.parseFloat(value || "0");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function findClosestZoomIndex(value: number): number {
+  const exactIdx = ZOOM_SCALES.indexOf(value);
+  if (exactIdx !== -1) return exactIdx;
+  let bestIdx = 0;
+  let bestDist = Math.abs(ZOOM_SCALES[0] - value);
+  for (let i = 1; i < ZOOM_SCALES.length; i += 1) {
+    const dist = Math.abs(ZOOM_SCALES[i] - value);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
 
 const SPLIT_STATUS_LABELS: Record<
   BlockSplitSpec["applied_status"],
@@ -258,6 +342,24 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
   const [localUnsavedSyncPrompt, setLocalUnsavedSyncPrompt] = useState<boolean>(false);
   const [dragStart, setDragStart] = useState<[number, number] | null>(null);
   const [dragCurrent, setDragCurrent] = useState<[number, number] | null>(null);
+  const [isPanMode, setIsPanMode] = useState<boolean>(false);
+  const [isSpacePanning, setIsSpacePanning] = useState<boolean>(false);
+  const [isDraggingPan, setIsDraggingPan] = useState<boolean>(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pageWrapperRef = useRef<HTMLDivElement | null>(null);
+  const pendingZoomAnchorRef = useRef<PendingZoomAnchor | null>(null);
+  const scaleRef = useRef<number>(scale);
+  const renderedScaleRef = useRef<number>(scale);
+  const isViewerHoveredRef = useRef<boolean>(false);
+  const isSpacePanningRef = useRef<boolean>(false);
+  const isRegionDraggingRef = useRef<boolean>(false);
+  const panDragRef = useRef<ActivePanDrag | null>(null);
+  const panDragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressNextClickRef = useRef<boolean>(false);
+  const suppressClickTimeoutRef = useRef<number | null>(null);
+  const wheelDeltaAccumRef = useRef<number>(0);
+  const wheelLastEventTsRef = useRef<number>(0);
 
   const hasUnsavedEdits = Boolean(
     splitPreview !== null ||
@@ -338,11 +440,486 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
   const pageRegions = protectionRegions.filter((r) => r.page_index === currentPageIndex0);
   const pageSplits = blockSplits.filter((s) => s.page_index === currentPageIndex0);
 
+  const cancelRegionDrag = useCallback(() => {
+    isRegionDraggingRef.current = false;
+    setDragStart(null);
+    setDragCurrent(null);
+  }, []);
+
   const handlePageChange = (nextPage: number) => {
+    pendingZoomAnchorRef.current = null;
+    cancelRegionDrag();
     setDisplayPage(nextPage);
     setSplitPreview(null);
     setSplitActionError(null);
     setDragNotice(null);
+  };
+
+  const currentZoomIndex = findClosestZoomIndex(scale);
+
+  const captureZoomAnchor = useCallback(
+    (anchor: "center" | { clientX: number; clientY: number }): PendingZoomAnchor | null => {
+      const scrollEl = scrollContainerRef.current;
+      if (!scrollEl) return null;
+      const measured = measurePageContentRect(scrollEl);
+      if (!measured) return null;
+
+      const { scrollRect, contentLeft, contentTop, contentWidth, contentHeight } = measured;
+      const scrollContentLeft = scrollRect.left + scrollEl.clientLeft;
+      const scrollContentTop = scrollRect.top + scrollEl.clientTop;
+      const viewportWidth = scrollEl.clientWidth || scrollRect.width;
+      const viewportHeight = scrollEl.clientHeight || scrollRect.height;
+
+      const anchorViewportX =
+        anchor === "center" ? viewportWidth / 2 : anchor.clientX - scrollContentLeft;
+      const anchorViewportY =
+        anchor === "center" ? viewportHeight / 2 : anchor.clientY - scrollContentTop;
+
+      const anchorClientX = scrollContentLeft + anchorViewportX;
+      const anchorClientY = scrollContentTop + anchorViewportY;
+
+      return {
+        mode: anchor === "center" ? "center" : "cursor",
+        u: (anchorClientX - contentLeft) / contentWidth,
+        v: (anchorClientY - contentTop) / contentHeight,
+        anchorViewportX,
+        anchorViewportY,
+        pageIndex: currentPageIndex0,
+        totalRotationDeg: dims.totalRotationDeg,
+      };
+    },
+    [currentPageIndex0, dims.totalRotationDeg]
+  );
+
+  const scrollPageToCenter = useCallback((scrollEl: HTMLDivElement) => {
+    const measured = measurePageContentRect(scrollEl);
+    if (!measured) return;
+
+    const { scrollRect, contentLeft, contentTop, contentWidth, contentHeight } = measured;
+    const scrollContentLeft = scrollRect.left + scrollEl.clientLeft;
+    const scrollContentTop = scrollRect.top + scrollEl.clientTop;
+    const pageOriginInScrollX = contentLeft - scrollContentLeft + scrollEl.scrollLeft;
+    const pageOriginInScrollY = contentTop - scrollContentTop + scrollEl.scrollTop;
+
+    const targetViewportX = (scrollEl.clientWidth || scrollRect.width) / 2;
+    const targetViewportY = (scrollEl.clientHeight || scrollRect.height) / 2;
+
+    const nextScrollLeft = pageOriginInScrollX + 0.5 * contentWidth - targetViewportX;
+    const nextScrollTop = pageOriginInScrollY + 0.5 * contentHeight - targetViewportY;
+
+    scrollEl.scrollLeft = Math.max(0, nextScrollLeft);
+    scrollEl.scrollTop = Math.max(0, nextScrollTop);
+  }, []);
+
+  const requestAnchoredZoom = useCallback(
+    (nextScale: number, anchor: "center" | { clientX: number; clientY: number }) => {
+      if (!Number.isFinite(nextScale) || nextScale === scaleRef.current) {
+        return;
+      }
+      if (nextScale === renderedScaleRef.current) {
+        pendingZoomAnchorRef.current = null;
+      } else {
+        pendingZoomAnchorRef.current = captureZoomAnchor(anchor);
+      }
+      scaleRef.current = nextScale;
+      setScale(nextScale);
+    },
+    [captureZoomAnchor]
+  );
+
+  const handleZoomStep = useCallback(
+    (delta: -1 | 1) => {
+      const curIdx = findClosestZoomIndex(scaleRef.current);
+      const nextIdx = Math.max(0, Math.min(ZOOM_SCALES.length - 1, curIdx + delta));
+      const nextScale = ZOOM_SCALES[nextIdx];
+      requestAnchoredZoom(nextScale, "center");
+    },
+    [requestAnchoredZoom]
+  );
+
+  const handleFitView = useCallback(() => {
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl) return;
+
+    const scrollStyle = window.getComputedStyle(scrollEl);
+    const scrollPadX =
+      parseCssPx(scrollStyle.paddingLeft) + parseCssPx(scrollStyle.paddingRight);
+    const scrollPadY =
+      parseCssPx(scrollStyle.paddingTop) + parseCssPx(scrollStyle.paddingBottom);
+
+    const wrapperEl = pageWrapperRef.current;
+    const wrapperStyle = wrapperEl ? window.getComputedStyle(wrapperEl) : null;
+    const wrapperPadX = wrapperStyle
+      ? parseCssPx(wrapperStyle.paddingLeft) + parseCssPx(wrapperStyle.paddingRight)
+      : 0;
+    const wrapperPadY = wrapperStyle
+      ? parseCssPx(wrapperStyle.paddingTop) + parseCssPx(wrapperStyle.paddingBottom)
+      : 0;
+
+    const availWidth = Math.max(0, scrollEl.clientWidth - scrollPadX - wrapperPadX);
+    const availHeight = Math.max(0, scrollEl.clientHeight - scrollPadY - wrapperPadY);
+
+    let bestScale = ZOOM_SCALES[0];
+    for (let i = ZOOM_SCALES.length - 1; i >= 0; i -= 1) {
+      const candidate = ZOOM_SCALES[i];
+      const candidateDims = getRotatedViewportDimensions(
+        pageMeta.width_pt,
+        pageMeta.height_pt,
+        candidate,
+        pageMeta.rotation_deg,
+        userRotation,
+        1
+      );
+      if (
+        candidateDims.cssWidthPx <= availWidth &&
+        candidateDims.cssHeightPx <= availHeight
+      ) {
+        bestScale = candidate;
+        break;
+      }
+    }
+
+    if (bestScale === scaleRef.current && bestScale === renderedScaleRef.current) {
+      pendingZoomAnchorRef.current = null;
+      scrollPageToCenter(scrollEl);
+      return;
+    }
+
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const viewportWidth = scrollEl.clientWidth || scrollRect.width;
+    const viewportHeight = scrollEl.clientHeight || scrollRect.height;
+
+    if (bestScale === renderedScaleRef.current) {
+      pendingZoomAnchorRef.current = null;
+      scaleRef.current = bestScale;
+      setScale(bestScale);
+      scrollPageToCenter(scrollEl);
+      return;
+    }
+
+    pendingZoomAnchorRef.current = {
+      mode: "center",
+      u: 0.5,
+      v: 0.5,
+      anchorViewportX: viewportWidth / 2,
+      anchorViewportY: viewportHeight / 2,
+      pageIndex: currentPageIndex0,
+      totalRotationDeg: dims.totalRotationDeg,
+    };
+    scaleRef.current = bestScale;
+    setScale(bestScale);
+  }, [
+    currentPageIndex0,
+    dims.totalRotationDeg,
+    pageMeta.height_pt,
+    pageMeta.rotation_deg,
+    pageMeta.width_pt,
+    scrollPageToCenter,
+    userRotation,
+  ]);
+
+  const requestAnchoredZoomRef = useRef(requestAnchoredZoom);
+  useLayoutEffect(() => {
+    requestAnchoredZoomRef.current = requestAnchoredZoom;
+  }, [requestAnchoredZoom]);
+
+  useLayoutEffect(() => {
+    renderedScaleRef.current = scale;
+    scaleRef.current = scale;
+
+    const pending = pendingZoomAnchorRef.current;
+    if (!pending) return;
+    pendingZoomAnchorRef.current = null;
+
+    if (
+      pending.pageIndex !== currentPageIndex0 ||
+      pending.totalRotationDeg !== dims.totalRotationDeg
+    ) {
+      return;
+    }
+
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl) return;
+    const measured = measurePageContentRect(scrollEl);
+    if (!measured) return;
+
+    const { scrollRect, contentLeft, contentTop, contentWidth, contentHeight } = measured;
+    const scrollContentLeft = scrollRect.left + scrollEl.clientLeft;
+    const scrollContentTop = scrollRect.top + scrollEl.clientTop;
+    const pageOriginInScrollX = contentLeft - scrollContentLeft + scrollEl.scrollLeft;
+    const pageOriginInScrollY = contentTop - scrollContentTop + scrollEl.scrollTop;
+
+    const targetViewportX =
+      pending.mode === "center"
+        ? (scrollEl.clientWidth || scrollRect.width) / 2
+        : pending.anchorViewportX;
+    const targetViewportY =
+      pending.mode === "center"
+        ? (scrollEl.clientHeight || scrollRect.height) / 2
+        : pending.anchorViewportY;
+
+    const nextScrollLeft = pageOriginInScrollX + pending.u * contentWidth - targetViewportX;
+    const nextScrollTop = pageOriginInScrollY + pending.v * contentHeight - targetViewportY;
+
+    scrollEl.scrollLeft = Math.max(0, nextScrollLeft);
+    scrollEl.scrollTop = Math.max(0, nextScrollTop);
+  }, [scale, currentPageIndex0, dims.totalRotationDeg]);
+
+  // Ctrl/Cmd + mouse wheel zoom anchored to cursor (non-passive so browser zoom is prevented)
+  useEffect(() => {
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl) return;
+
+    const handleWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      if (isRegionDraggingRef.current || panDragRef.current !== null) {
+        wheelDeltaAccumRef.current = 0;
+        return;
+      }
+      if (ev.deltaY === 0) return;
+
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - wheelLastEventTsRef.current > WHEEL_ZOOM_IDLE_RESET_MS) {
+        wheelDeltaAccumRef.current = 0;
+      }
+      wheelLastEventTsRef.current = now;
+
+      let deltaPx: number;
+      if (ev.deltaMode === 1) {
+        deltaPx =
+          Math.sign(ev.deltaY) *
+          Math.max(WHEEL_ZOOM_THRESHOLD_PX, Math.abs(ev.deltaY) * 16);
+      } else if (ev.deltaMode === 2) {
+        deltaPx = Math.sign(ev.deltaY) * WHEEL_ZOOM_THRESHOLD_PX;
+      } else {
+        deltaPx = ev.deltaY;
+      }
+
+      if (
+        wheelDeltaAccumRef.current !== 0 &&
+        Math.sign(wheelDeltaAccumRef.current) !== Math.sign(deltaPx)
+      ) {
+        wheelDeltaAccumRef.current = 0;
+      }
+
+      wheelDeltaAccumRef.current += deltaPx;
+      if (Math.abs(wheelDeltaAccumRef.current) < WHEEL_ZOOM_THRESHOLD_PX) {
+        return;
+      }
+
+      const step = wheelDeltaAccumRef.current < 0 ? 1 : -1;
+      wheelDeltaAccumRef.current = 0;
+
+      const curIdx = findClosestZoomIndex(scaleRef.current);
+      const nextIdx = Math.max(0, Math.min(ZOOM_SCALES.length - 1, curIdx + step));
+      const nextScale = ZOOM_SCALES[nextIdx];
+      requestAnchoredZoomRef.current(nextScale, {
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+    };
+
+    scrollEl.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      scrollEl.removeEventListener("wheel", handleWheel);
+      wheelDeltaAccumRef.current = 0;
+    };
+  }, []);
+
+  // Temporary Space+drag pan while the viewer is focused or hovered
+  useEffect(() => {
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing) return;
+      if (ev.code !== "Space" && ev.key !== " ") return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+      const scrollEl = scrollContainerRef.current;
+      if (!scrollEl) return;
+
+      const activeEl = window.document.activeElement as HTMLElement | null;
+      const viewerHasFocus = Boolean(activeEl && scrollEl.contains(activeEl));
+      if (!viewerHasFocus && !isViewerHoveredRef.current) return;
+
+      const tag = activeEl?.tagName?.toUpperCase();
+      const hasInteractiveRole = Boolean(
+        activeEl?.matches?.(
+          '[role="button"], [role="checkbox"], [role="switch"], [role="menuitem"], [role="tab"]'
+        )
+      );
+      const isInteractiveOutsideViewer =
+        !viewerHasFocus &&
+        (tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          tag === "SUMMARY" ||
+          hasInteractiveRole ||
+          Boolean(activeEl?.isContentEditable));
+      if (isInteractiveOutsideViewer) return;
+
+      if (isRegionDraggingRef.current) {
+        ev.preventDefault();
+        return;
+      }
+
+      ev.preventDefault();
+      if (!ev.repeat && !isSpacePanningRef.current) {
+        isSpacePanningRef.current = true;
+        setIsSpacePanning(true);
+      }
+    };
+
+    const releaseSpacePan = (ev?: KeyboardEvent) => {
+      if (ev && ev.code !== "Space" && ev.key !== " ") return;
+      if (isSpacePanningRef.current) {
+        isSpacePanningRef.current = false;
+        setIsSpacePanning(false);
+      }
+    };
+
+    const handleBlur = () => {
+      releaseSpacePan();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", releaseSpacePan);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", releaseSpacePan);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, []);
+
+  const clearSuppressClickTimeout = useCallback(() => {
+    if (suppressClickTimeoutRef.current !== null) {
+      window.clearTimeout(suppressClickTimeoutRef.current);
+      suppressClickTimeoutRef.current = null;
+    }
+  }, []);
+
+  // Ensure any synchronously attached pan listeners and timers are cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      panDragCleanupRef.current?.();
+      panDragCleanupRef.current = null;
+      panDragRef.current = null;
+      clearSuppressClickTimeout();
+    };
+  }, [clearSuppressClickTimeout]);
+
+  const handleViewerMouseDown = (ev: React.MouseEvent<HTMLDivElement>) => {
+    if (isRegionDraggingRef.current) {
+      return;
+    }
+
+    const isMiddleButton = ev.button === 1;
+    const isPrimaryPan = ev.button === 0 && (isPanMode || isSpacePanningRef.current);
+    if (!isMiddleButton && !isPrimaryPan) {
+      return;
+    }
+
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl) return;
+
+    // Allow clicking/dragging native scrollbars when clicking directly on the scroll container's scrollbar area
+    if (
+      ev.target === scrollEl &&
+      scrollEl.clientWidth > 0 &&
+      scrollEl.clientHeight > 0
+    ) {
+      const rect = scrollEl.getBoundingClientRect();
+      const relX = ev.clientX - (rect.left + scrollEl.clientLeft);
+      const relY = ev.clientY - (rect.top + scrollEl.clientTop);
+      if (relX > scrollEl.clientWidth || relY > scrollEl.clientHeight || relX < 0 || relY < 0) {
+        return;
+      }
+    }
+
+    scrollEl.focus({ preventScroll: true });
+    ev.preventDefault();
+
+    panDragCleanupRef.current?.();
+    panDragCleanupRef.current = null;
+    clearSuppressClickTimeout();
+    suppressNextClickRef.current = false;
+
+    const expectedButtons =
+      ev.buttons !== 0
+        ? isMiddleButton
+          ? (ev.buttons & 4) || ev.buttons
+          : (ev.buttons & 1) || ev.buttons
+        : 0;
+
+    panDragRef.current = {
+      startClientX: ev.clientX,
+      startClientY: ev.clientY,
+      startScrollLeft: scrollEl.scrollLeft,
+      startScrollTop: scrollEl.scrollTop,
+      expectedButtons,
+      moved: false,
+    };
+
+    function detachListeners() {
+      window.removeEventListener("mousemove", handleWindowMouseMove);
+      window.removeEventListener("mouseup", endPanDrag);
+      window.removeEventListener("blur", endPanDrag);
+      if (panDragCleanupRef.current === detachListeners) {
+        panDragCleanupRef.current = null;
+      }
+    }
+
+    function endPanDrag() {
+      detachListeners();
+      const drag = panDragRef.current;
+      if (drag?.moved) {
+        suppressNextClickRef.current = true;
+        clearSuppressClickTimeout();
+        suppressClickTimeoutRef.current = window.setTimeout(() => {
+          suppressClickTimeoutRef.current = null;
+          suppressNextClickRef.current = false;
+        }, 0);
+      }
+      panDragRef.current = null;
+      setIsDraggingPan(false);
+    }
+
+    function handleWindowMouseMove(moveEv: MouseEvent) {
+      const drag = panDragRef.current;
+      const currentScrollEl = scrollContainerRef.current;
+      if (!drag || !currentScrollEl) {
+        endPanDrag();
+        return;
+      }
+      if (drag.expectedButtons !== 0 && (moveEv.buttons & drag.expectedButtons) === 0) {
+        endPanDrag();
+        return;
+      }
+      const dx = moveEv.clientX - drag.startClientX;
+      const dy = moveEv.clientY - drag.startClientY;
+      if (!drag.moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+        drag.moved = true;
+      }
+      currentScrollEl.scrollLeft = drag.startScrollLeft - dx;
+      currentScrollEl.scrollTop = drag.startScrollTop - dy;
+    }
+
+    panDragCleanupRef.current = detachListeners;
+    window.addEventListener("mousemove", handleWindowMouseMove);
+    window.addEventListener("mouseup", endPanDrag);
+    window.addEventListener("blur", endPanDrag);
+    setIsDraggingPan(true);
+  };
+
+  const handleViewerClickCapture = (ev: React.MouseEvent<HTMLDivElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      clearSuppressClickTimeout();
+      ev.stopPropagation();
+      ev.preventDefault();
+    }
   };
 
   const requestSplitPreview = async (
@@ -414,20 +991,44 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
     }
   };
 
-  const handleMouseDown = (xPx: number, yPx: number) => {
+  const handleMouseDown = (
+    xPx: number,
+    yPx: number,
+    ev?: React.MouseEvent<SVGSVGElement>
+  ) => {
+    if (
+      isPanMode ||
+      isSpacePanningRef.current ||
+      panDragRef.current !== null ||
+      (ev && ev.button !== 0)
+    ) {
+      return;
+    }
+    isRegionDraggingRef.current = true;
     setDragStart([xPx, yPx]);
     setDragCurrent([xPx, yPx]);
     setDragNotice(null);
   };
 
-  const handleMouseMove = (xPx: number, yPx: number) => {
-    if (!dragStart) return;
+  const handleMouseMove = (
+    xPx: number,
+    yPx: number,
+    _ev?: React.MouseEvent<SVGSVGElement>
+  ) => {
+    if (!dragStart || !isRegionDraggingRef.current || panDragRef.current !== null) return;
     setDragCurrent([xPx, yPx]);
   };
 
-  const handleMouseUp = async (xPx: number, yPx: number) => {
-    if (!dragStart) return;
+  const handleMouseUp = async (
+    xPx: number,
+    yPx: number,
+    ev?: React.MouseEvent<SVGSVGElement> | MouseEvent
+  ) => {
+    if (panDragRef.current !== null) return;
+    if (ev && ev.button !== 0) return;
+    if (!dragStart || !isRegionDraggingRef.current) return;
     const [sx, sy] = dragStart;
+    isRegionDraggingRef.current = false;
     setDragStart(null);
     setDragCurrent(null);
 
@@ -485,6 +1086,45 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
     setNewRegionNote("");
   };
 
+  const handleMouseUpRef = useRef(handleMouseUp);
+  useLayoutEffect(() => {
+    handleMouseUpRef.current = handleMouseUp;
+  });
+
+  // Finalize or cancel any region drag released outside <svg> (e.g. in the 56px margin or on window blur)
+  const isRegionDragging = dragStart !== null;
+  useEffect(() => {
+    if (!isRegionDragging) return;
+
+    const handleWindowMouseUp = (ev: MouseEvent) => {
+      if (!isRegionDraggingRef.current || panDragRef.current !== null) return;
+      if (ev.button !== 0) return;
+
+      const scrollEl = scrollContainerRef.current;
+      const svgEl = scrollEl?.querySelector<SVGSVGElement>('[data-testid="pdf-svg-overlay"]');
+      if (svgEl) {
+        const rect = svgEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          void handleMouseUpRef.current(ev.clientX - rect.left, ev.clientY - rect.top, ev);
+          return;
+        }
+      }
+      cancelRegionDrag();
+    };
+
+    const handleWindowBlur = () => {
+      if (!isRegionDraggingRef.current) return;
+      cancelRegionDrag();
+    };
+
+    window.addEventListener("mouseup", handleWindowMouseUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("mouseup", handleWindowMouseUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [isRegionDragging, cancelRegionDrag]);
+
   const activeDragRect: BBox4 | null =
     dragStart && dragCurrent
       ? [
@@ -533,16 +1173,44 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             </button>
           </div>
 
-          {/* Zoom & Rotation */}
-          <div style={{ display: "flex", alignItems: "center", gap: "var(--space-3)" }}>
-            <label style={{ fontSize: "var(--text-meta)", fontWeight: 600 }}>
-              倍率:
+          {/* Zoom, Pan Mode & Rotation */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "var(--space-3)",
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: "var(--space-1)" }}>
+              <label
+                htmlFor="screen2-zoom-select"
+                style={{
+                  fontSize: "var(--text-meta)",
+                  fontWeight: 600,
+                  marginRight: "var(--space-1)",
+                }}
+              >
+                倍率:
+              </label>
+              <button
+                type="button"
+                className="btn btn-secondary zoom-step-btn"
+                data-testid="zoom-out-btn"
+                aria-label="縮小"
+                title="縮小"
+                disabled={currentZoomIndex <= 0}
+                onClick={() => handleZoomStep(-1)}
+              >
+                －
+              </button>
               <select
+                id="screen2-zoom-select"
                 data-testid="zoom-select"
                 className="form-input"
-                style={{ width: "auto", marginLeft: "var(--space-2)", display: "inline-block" }}
+                style={{ width: "auto", display: "inline-block" }}
                 value={scale}
-                onChange={(ev) => setScale(Number(ev.target.value))}
+                onChange={(ev) => requestAnchoredZoom(Number(ev.target.value), "center")}
               >
                 {ZOOM_SCALES.map((s) => (
                   <option key={s} value={s}>
@@ -550,7 +1218,45 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                   </option>
                 ))}
               </select>
-            </label>
+              <button
+                type="button"
+                className="btn btn-secondary zoom-step-btn"
+                data-testid="zoom-in-btn"
+                aria-label="拡大"
+                title="拡大"
+                disabled={currentZoomIndex >= ZOOM_SCALES.length - 1}
+                onClick={() => handleZoomStep(1)}
+              >
+                ＋
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                data-testid="zoom-fit-btn"
+                aria-label="全体表示"
+                title="ページ全体が収まる倍率に合わせて中央表示"
+                onClick={handleFitView}
+              >
+                全体表示
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={`btn ${isPanMode ? "btn-primary" : "btn-secondary"}`}
+              data-testid="pan-mode-toggle"
+              aria-pressed={isPanMode}
+              title="ドラッグで表示位置を移動（Space+ドラッグまたは中ボタンドラッグでも移動可）"
+              onClick={() => {
+                const next = !isPanMode;
+                setIsPanMode(next);
+                if (next) {
+                  cancelRegionDrag();
+                }
+              }}
+            >
+              移動モード
+            </button>
 
             <label style={{ fontSize: "var(--text-meta)", fontWeight: 600 }}>
               表示回転:
@@ -559,9 +1265,11 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 className="form-input"
                 style={{ width: "auto", marginLeft: "var(--space-2)", display: "inline-block" }}
                 value={userRotation}
-                onChange={(ev) =>
-                  setUserRotation(Number(ev.target.value) as 0 | 90 | 180 | 270)
-                }
+                onChange={(ev) => {
+                  pendingZoomAnchorRef.current = null;
+                  cancelRegionDrag();
+                  setUserRotation(Number(ev.target.value) as 0 | 90 | 180 | 270);
+                }}
               >
                 {ROTATION_OPTIONS.map((r) => (
                   <option key={r} value={r}>
@@ -874,7 +1582,24 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
       {/* Main Split View: Left = PDF + SVG Overlay, Right = Region Tools & List */}
       <div className="grid-viewer-sidebar">
         <div
+          ref={scrollContainerRef}
           data-testid="pdf-viewer-scroll-container"
+          tabIndex={0}
+          className={
+            isDraggingPan
+              ? "pdf-viewer-panning"
+              : isPanMode || isSpacePanning
+              ? "pdf-viewer-pan-ready"
+              : undefined
+          }
+          onMouseEnter={() => {
+            isViewerHoveredRef.current = true;
+          }}
+          onMouseLeave={() => {
+            isViewerHoveredRef.current = false;
+          }}
+          onMouseDown={handleViewerMouseDown}
+          onClickCapture={handleViewerClickCapture}
           style={{
             overflow: "auto",
             minWidth: 0,
@@ -882,10 +1607,19 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             border: "1px solid var(--color-border-subtle)",
             padding: "var(--space-4)",
             borderRadius: "var(--radius-lg)",
-            minHeight: "520px",
+            minHeight: "min(520px, 78vh)",
+            maxHeight: "min(78vh, 1100px)",
           }}
         >
-          <div style={{ width: "fit-content", margin: "0 auto" }}>
+          <div
+            ref={pageWrapperRef}
+            style={{
+              width: "fit-content",
+              margin: "0 auto",
+              padding: "56px",
+              boxSizing: "content-box",
+            }}
+          >
           <PdfPageCanvas
             pdfBytes={pdfBytes}
             displayPageNumber={safeDisplayPage}
@@ -896,7 +1630,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
             userViewRotationDeg={userRotation}
             onViewportMouseDown={handleMouseDown}
             onViewportMouseMove={handleMouseMove}
-            onViewportMouseUp={(x, y) => void handleMouseUp(x, y)}
+            onViewportMouseUp={(x, y, ev) => void handleMouseUp(x, y, ev)}
           >
             {/* 1. Render detected blocks */}
             {pageBlocks.map((blk) => {
