@@ -306,10 +306,11 @@ def test_unit_a_pre_redaction_fallback_on_unresolved_placeholder(tmp_path: Path)
 
 
 def test_unit_a_fallback_when_math_font_unavailable(tmp_path: Path) -> None:
-    """Unit A: When no math font is available (font_math_path=None) and the primary Japanese
-    font lacks glyphs for Mathematical Alphanumeric Symbols (U+1D467 '𝑧'), typeset_and_export
-    MUST NOT substitute ASCII+Times-Italic or emit \\x00; it must preserve the original PDF
-    content and emit UNRENDERABLE_GLYPH_FALLBACK.
+    """Unit A: When no math or symbol fallback fonts are available (`font_math_path=None`,
+    `font_symbol_path=None`) and the primary Japanese font lacks glyphs for Mathematical
+    Alphanumeric Symbols (U+1D467 '𝑧'), typeset_and_export MUST NOT substitute
+    ASCII+Times-Italic or emit \\x00; it must preserve the original PDF content and emit
+    UNRENDERABLE_GLYPH_FALLBACK.
     """
     pdf_path = tmp_path / "no_math_font.pdf"
     doc_model = _make_densepose_p3_block16_pdf(pdf_path)
@@ -328,6 +329,7 @@ def test_unit_a_fallback_when_math_font_unavailable(tmp_path: Path) -> None:
 
     cfg = AppConfig(runtime_dir=tmp_path / "rt")
     cfg.font_math_path = None  # Explicitly disable math fallback font
+    cfg.font_symbol_path = None  # Explicitly disable symbol fallback font
     adapter = NativePreservingAdapter(config=cfg)
     mono_out = tmp_path / "out_no_math_font.pdf"
     _, issues = adapter.typeset_and_export(
@@ -1371,9 +1373,9 @@ def test_item6_case5_and_6_manual_edit_reordering_and_no_false_span_application(
 
 
 def test_item6_case7_missing_math_font_triggers_safe_fallback(tmp_path: Path) -> None:
-    """Item 6 (Case 7): When `font_math_path` is unavailable (`None`), a block containing
-    SMP mathematical symbols (`𝑃` U+1D443) that `NotoSerifJP` lacks must safely fall back
-    to `FALLBACK_ORIGINAL` with `UNRENDERABLE_GLYPH_FALLBACK` before redaction.
+    """Item 6 (Case 7): When `font_math_path` and `font_symbol_path` are unavailable (`None`),
+    a block containing SMP mathematical symbols (`𝑃` U+1D443) that `NotoSerifJP` lacks must
+    safely fall back to `FALLBACK_ORIGINAL` with `UNRENDERABLE_GLYPH_FALLBACK` before redaction.
     """
     pdf_path = tmp_path / "no_math_font.pdf"
     doc = pymupdf.open()
@@ -1406,7 +1408,7 @@ def test_item6_case7_missing_math_font_triggers_safe_fallback(tmp_path: Path) ->
         font_size_pt=10.0,
     )
 
-    cfg = AppConfig(runtime_dir=tmp_path / "rt", font_math_path=None)
+    cfg = AppConfig(runtime_dir=tmp_path / "rt", font_math_path=None, font_symbol_path=None)
     adapter = NativePreservingAdapter(config=cfg)
     mono_out = tmp_path / "nomath_mono.pdf"
     updated_blocks, issues = adapter.typeset_and_export(

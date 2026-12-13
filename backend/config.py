@@ -288,6 +288,24 @@ def _find_default_math_font() -> Path | None:
     return _search_font(candidates)
 
 
+def _find_default_symbol_font() -> Path | None:
+    env_font = os.environ.get("PAPERBRIDGE_SYMBOL_FONT_PATH", "").strip()
+    if env_font:
+        p = Path(env_font).expanduser().resolve()
+        if p.is_file():
+            return p
+    candidates = [
+        "DejaVuSerif.ttf",
+        "DejaVuSans.ttf",
+        "LiberationSerif-Regular.ttf",
+        "LiberationSans-Regular.ttf",
+        "NotoSansSymbols2-Regular.ttf",
+        "seguisym.ttf",
+        "Apple Symbols.ttf",
+    ]
+    return _search_font(candidates)
+
+
 @dataclass
 class AppConfig:
 
@@ -367,6 +385,7 @@ class AppConfig:
         default_factory=lambda: _find_default_japanese_font(prefer_serif=False)
     )
     font_math_path: Path | None = field(default_factory=_find_default_math_font)
+    font_symbol_path: Path | None = field(default_factory=_find_default_symbol_font)
 
     # Security & download gates (Section 16 & 17)
     allow_auto_asset_download: bool = field(

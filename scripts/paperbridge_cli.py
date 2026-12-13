@@ -266,6 +266,7 @@ def cmd_font_check(_args: argparse.Namespace) -> int:
                 "serif": str(cfg.font_serif_path) if cfg.font_serif_path else None,
                 "sans": str(cfg.font_sans_path) if cfg.font_sans_path else None,
                 "math": str(cfg.font_math_path) if cfg.font_math_path else None,
+                "symbol": str(cfg.font_symbol_path) if cfg.font_symbol_path else None,
                 "runtime_dir": str(cfg.runtime_dir),
             },
             ensure_ascii=False,

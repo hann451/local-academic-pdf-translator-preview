@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import shutil
 import statistics
+import unicodedata
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -341,32 +342,61 @@ def _is_math_preferred_codepoint(cp: int) -> bool:
     )
 
 
+def _is_disallowed_font_codepoint(cp: int) -> bool:
+    """Return True for control, variation-selector, replacement/specials, and PUA
+    codepoints that must never be selected for rendering via any font tier.
+    """
+    return (
+        cp < 0x20
+        or cp == 0x7F
+        or (0x0080 <= cp <= 0x009F)  # C1 controls
+        or (0x180B <= cp <= 0x180D)  # Mongolian Free Variation Selectors 1..3
+        or cp == 0x180F  # Mongolian Free Variation Selector 4
+        or (0xFE00 <= cp <= 0xFE0F)  # Variation Selectors 1..16
+        or (0xE0100 <= cp <= 0xE01EF)  # Variation Selectors Supplement (17..256)
+        or (0xFFF9 <= cp <= 0xFFFD)  # Specials (interlinear annotations, U+FFFC, U+FFFD)
+        or (0xE000 <= cp <= 0xF8FF)  # BMP Private Use Area
+        or (0xF0000 <= cp <= 0x10FFFF)  # Supplementary PUA-A / PUA-B
+    )
+
+
 def _select_char_font(
     ch: str,
     ja_font_tag: str,
     ja_font: pymupdf.Font,
     math_font_tag: str | None = None,
     math_font: pymupdf.Font | None = None,
+    symbol_font_tag: str | None = None,
+    symbol_font: pymupdf.Font | None = None,
 ) -> tuple[str, pymupdf.Font] | None:
     """Select the exact `(font_tag, pymupdf.Font)` for a single character `ch`, used
     identically across glyph verification, width measurement, and PDF rendering.
-    Returns `None` if neither `ja_font` nor `math_font` has a glyph for `ch`.
+    Returns `None` if none of `ja_font`, `math_font`, or `symbol_font` has a glyph for `ch`.
     """
     cp = ord(ch)
-    if ch in (" ", "\t", "\n", "\r", "\xa0") or (cp >= 0x20 and ch.isspace()):
+    if ch in (" ", "\t", "\n", "\r", "\xa0") or (
+        cp >= 0x20 and not (0x0080 <= cp <= 0x009F) and ch.isspace()
+    ):
         return (ja_font_tag, ja_font)
-    if cp < 0x20 or cp == 0x7F:
+    if _is_disallowed_font_codepoint(cp):
         return None
     if _is_math_preferred_codepoint(cp):
         if math_font is not None and math_font_tag and math_font.has_glyph(cp) != 0:
             return (math_font_tag, math_font)
         if ja_font.has_glyph(cp) != 0:
             return (ja_font_tag, ja_font)
+    else:
+        if ja_font.has_glyph(cp) != 0:
+            return (ja_font_tag, ja_font)
+        if math_font is not None and math_font_tag and math_font.has_glyph(cp) != 0:
+            return (math_font_tag, math_font)
+    # Never route format control characters (Cf, e.g. U+200B..U+200F, U+202A..U+202E,
+    # U+2060..U+2064) to the 3rd-tier symbol fallback font (fonts such as DejaVuSerif map
+    # dummy/control glyphs for them), while preserving existing ja/math font behavior.
+    if unicodedata.category(ch) == "Cf":
         return None
-    if ja_font.has_glyph(cp) != 0:
-        return (ja_font_tag, ja_font)
-    if math_font is not None and math_font_tag and math_font.has_glyph(cp) != 0:
-        return (math_font_tag, math_font)
+    if symbol_font is not None and symbol_font_tag and symbol_font.has_glyph(cp) != 0:
+        return (symbol_font_tag, symbol_font)
     return None
 
 
@@ -376,11 +406,21 @@ def _segment_line_into_font_runs(
     ja_font: pymupdf.Font,
     math_font_tag: str | None = None,
     math_font: pymupdf.Font | None = None,
+    symbol_font_tag: str | None = None,
+    symbol_font: pymupdf.Font | None = None,
 ) -> list[tuple[str, pymupdf.Font, str]]:
     """Split a single normalized line string into contiguous `(font_tag, font_obj, run_text)` runs."""
     runs: list[tuple[str, pymupdf.Font, str]] = []
     for ch in line_str:
-        sel = _select_char_font(ch, ja_font_tag, ja_font, math_font_tag, math_font)
+        sel = _select_char_font(
+            ch,
+            ja_font_tag,
+            ja_font,
+            math_font_tag,
+            math_font,
+            symbol_font_tag,
+            symbol_font,
+        )
         tag, fobj = sel if sel is not None else (ja_font_tag, ja_font)
         if runs and runs[-1][0] == tag:
             runs[-1] = (tag, fobj, runs[-1][2] + ch)
@@ -1292,6 +1332,8 @@ def _build_styled_line_plan(
     math_font: pymupdf.Font | None = None,
     inline_math_spans: list[InlineMathSpan] | None = None,
     *,
+    symbol_font_tag: str | None = None,
+    symbol_font: pymupdf.Font | None = None,
     _char_cache: dict[tuple[str, float], tuple[str, pymupdf.Font | None, float]] | None = None,
 ) -> tuple[
     list[tuple[str, pymupdf.Font | None, str, float, float, float]],
@@ -1384,7 +1426,15 @@ def _build_styled_line_plan(
             if cached is not None:
                 return cached
         if ja_font is not None:
-            sel = _select_char_font(ch, ja_font_tag, ja_font, math_font_tag, math_font)
+            sel = _select_char_font(
+                ch,
+                ja_font_tag,
+                ja_font,
+                math_font_tag,
+                math_font,
+                symbol_font_tag,
+                symbol_font,
+            )
             tag, fobj = sel if sel is not None else (ja_font_tag, ja_font)
             res: tuple[str, pymupdf.Font | None, float] = (
                 tag,
@@ -1938,11 +1988,11 @@ def _collect_document_tounicode_xrefs(doc: pymupdf.Document) -> set[int]:
 
 def _fix_embedded_tounicode_smp(
     doc: pymupdf.Document,
-    target_font_tags: tuple[str, ...] = ("F_JA", "F_MATH"),
+    target_font_tags: tuple[str, ...] = ("F_JA", "F_MATH", "F_SYM"),
     protected_tounicode_xrefs: set[int] | None = None,
 ) -> int:
     """Fix MuPDF's 5-digit hex `<1xxxx>` entries for SMP codepoints (`U+10000`..`U+10FFFF`)
-    in embedded `/ToUnicode` CMap streams of newly inserted translation/math fonts (`F_JA`, `F_MATH`)
+    in embedded `/ToUnicode` CMap streams of newly inserted translation/math/symbol fonts (`F_JA`, `F_MATH`, `F_SYM`)
     into valid PDF 8-digit UTF-16BE surrogate pairs (`<D8xxDCxx>`), without touching any original
     PDF font CMap streams. Returns the number of `/ToUnicode` streams updated.
     """
@@ -2008,6 +2058,8 @@ def _find_unrenderable_chars(
     ja_font: pymupdf.Font,
     math_font_tag: str | None = None,
     math_font: pymupdf.Font | None = None,
+    symbol_font_tag: str | None = None,
+    symbol_font: pymupdf.Font | None = None,
 ) -> list[str]:
     """Return a list of unique characters (formatted as 'ch(U+XXXX)') in `normalize_for_pdf_rendering(text)`
     that have no glyph (`has_glyph == 0`) in the active fonts.
@@ -2017,11 +2069,26 @@ def _find_unrenderable_chars(
     seen: set[int] = set()
     for ch in norm_text:
         cp = ord(ch)
-        if ch in (" ", "\t", "\n", "\r", "\xa0") or (cp >= 0x20 and ch.isspace()) or cp in seen:
+        if (
+            ch in (" ", "\t", "\n", "\r", "\xa0")
+            or (cp >= 0x20 and not (0x0080 <= cp <= 0x009F) and ch.isspace())
+            or cp in seen
+        ):
             continue
-        if _select_char_font(ch, ja_font_tag, ja_font, math_font_tag, math_font) is None:
+        if (
+            _select_char_font(
+                ch,
+                ja_font_tag,
+                ja_font,
+                math_font_tag,
+                math_font,
+                symbol_font_tag,
+                symbol_font,
+            )
+            is None
+        ):
             seen.add(cp)
-            if cp < 0x20 or cp == 0x7F:
+            if cp < 0x20 or cp == 0x7F or (0x0080 <= cp <= 0x009F):
                 missing.append(f"CTRL(U+{cp:04X})")
             else:
                 missing.append(f"{ch}(U+{cp:04X})")
@@ -4930,6 +4997,31 @@ class NativePreservingAdapter(PdfEngineAdapter):
             math_font_tag = None
             math_font_obj = None
 
+        def _is_same_font_file(p1: Path | str | None, p2: Path | str | None) -> bool:
+            if not p1 or not p2:
+                return False
+            path1, path2 = Path(p1), Path(p2)
+            try:
+                if path1.resolve() == path2.resolve():
+                    return True
+                return path1.is_file() and path2.is_file() and path1.samefile(path2)
+            except OSError:
+                return False
+
+        symbol_font_path = getattr(self.config, "font_symbol_path", None)
+        symbol_font_tag: str | None = None
+        symbol_font_obj: pymupdf.Font | None = None
+        if (
+            symbol_font_path
+            and Path(symbol_font_path).is_file()
+            and not _is_same_font_file(symbol_font_path, font_path)
+            and not _is_same_font_file(symbol_font_path, math_font_path)
+        ):
+            symbol_font_tag = "F_SYM"
+            symbol_font_obj = pymupdf.Font(fontfile=str(symbol_font_path))
+        else:
+            symbol_font_path = None
+
         blocks_by_page: dict[int, list[Block]] = {}
         for b in blocks:
             blocks_by_page.setdefault(b.page_index, []).append(b)
@@ -5093,6 +5185,8 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         ja_font_obj,
                         math_font_tag,
                         math_font_obj,
+                        symbol_font_tag,
+                        symbol_font_obj,
                     )
                     if missing_glyphs:
                         _record_fallback(
@@ -5241,6 +5335,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         inline_math_spans=active_math_spans,
                         first_baseline_em=first_baseline_em,
                         vertical_slack_em=vertical_slack_em,
+                        symbol_font=symbol_font_obj,
                     )
                     if not fits:
                         # Section 12: Never shrink below min_font_size_pt, never delete text,
@@ -5395,18 +5490,21 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                         overlay=True,
                                     )
 
-                    if font_path and font_path.exists():
-                        mpage.insert_font(fontname=ja_font_tag, fontfile=str(font_path))
-                    else:
-                        mpage.insert_font(fontname=ja_font_tag, fontbuffer=None)
-                    if math_font_tag and math_font_path and Path(math_font_path).exists():
-                        mpage.insert_font(fontname=math_font_tag, fontfile=str(math_font_path))
-
+                    page_line_plans: list[
+                        tuple[
+                            Block,
+                            float,
+                            list[
+                                tuple[
+                                    list[tuple[str, pymupdf.Font | None, str, float, float, float]],
+                                    list[tuple[float, float, float, float]],
+                                ]
+                            ],
+                        ]
+                    ] = []
+                    uses_symbol_font = False
                     for blk, fitted_size, wrapped_lines, active_math_spans in approved_typeset_items:
-                        line_height = fitted_size * 1.32
-                        first_baseline_em = 1.20 if blk.split_role == "bottom" else 0.95
-                        cursor_y = blk.bbox[1] + fitted_size * first_baseline_em
-                        base_x = float(blk.bbox[0])
+                        blk_plans = []
                         for line_str in wrapped_lines:
                             styled_runs, overbars, _, _, _ = _build_styled_line_plan(
                                 line_str=line_str,
@@ -5416,7 +5514,36 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 math_font_tag=math_font_tag,
                                 math_font=math_font_obj,
                                 inline_math_spans=active_math_spans,
+                                symbol_font_tag=symbol_font_tag,
+                                symbol_font=symbol_font_obj,
                             )
+                            if symbol_font_tag and any(
+                                r_tag == symbol_font_tag for r_tag, *_ in styled_runs
+                            ):
+                                uses_symbol_font = True
+                            blk_plans.append((styled_runs, overbars))
+                        page_line_plans.append((blk, fitted_size, blk_plans))
+
+                    if font_path and font_path.exists():
+                        mpage.insert_font(fontname=ja_font_tag, fontfile=str(font_path))
+                    else:
+                        mpage.insert_font(fontname=ja_font_tag, fontbuffer=None)
+                    if math_font_tag and math_font_path and Path(math_font_path).exists():
+                        mpage.insert_font(fontname=math_font_tag, fontfile=str(math_font_path))
+                    if (
+                        uses_symbol_font
+                        and symbol_font_tag
+                        and symbol_font_path
+                        and Path(symbol_font_path).is_file()
+                    ):
+                        mpage.insert_font(fontname=symbol_font_tag, fontfile=str(symbol_font_path))
+
+                    for blk, fitted_size, blk_plans in page_line_plans:
+                        line_height = fitted_size * 1.32
+                        first_baseline_em = 1.20 if blk.split_role == "bottom" else 0.95
+                        cursor_y = blk.bbox[1] + fitted_size * first_baseline_em
+                        base_x = float(blk.bbox[0])
+                        for styled_runs, overbars in blk_plans:
                             for r_tag, _r_font, r_text, x_off, y_off, r_fs in styled_runs:
                                 mpage.insert_text(
                                     pymupdf.Point(base_x + x_off, cursor_y + y_off),
@@ -5441,7 +5568,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
 
             _fix_embedded_tounicode_smp(
                 out_doc,
-                target_font_tags=("F_JA", "F_MATH"),
+                target_font_tags=("F_JA", "F_MATH", "F_SYM"),
                 protected_tounicode_xrefs=orig_tounicode_xrefs,
             )
             _preserve_page_transparency_groups(
@@ -5905,6 +6032,7 @@ def _measure_rendered_line_width(
     math_font: pymupdf.Font | None = None,
     inline_math_spans: list[InlineMathSpan] | None = None,
     *,
+    symbol_font: pymupdf.Font | None = None,
     _char_cache: dict[tuple[str, float], tuple[str, pymupdf.Font | None, float]] | None = None,
 ) -> float:
     """Measure the exact rendered horizontal extent of a line matching `_build_styled_line_plan`."""
@@ -5919,6 +6047,8 @@ def _measure_rendered_line_width(
             math_font_tag="F_MATH" if math_font is not None else None,
             math_font=math_font,
             inline_math_spans=inline_math_spans,
+            symbol_font_tag="F_SYM" if symbol_font is not None else None,
+            symbol_font=symbol_font,
             _char_cache=_char_cache,
         )
         return plan_w
@@ -5938,6 +6068,7 @@ def wrap_japanese_kinsoku(
     math_font: pymupdf.Font | None = None,
     inline_math_spans: list[InlineMathSpan] | None = None,
     *,
+    symbol_font: pymupdf.Font | None = None,
     _char_cache: dict[tuple[str, float], tuple[str, pymupdf.Font | None, float]] | None = None,
 ) -> list[str]:
     """Wrap mixed Japanese/English/math text into lines respecting `max_width_pt`
@@ -5957,10 +6088,12 @@ def wrap_japanese_kinsoku(
             ja_font=ja_font,
             math_font=math_font,
             inline_math_spans=inline_math_spans,
+            symbol_font=symbol_font,
             _char_cache=char_cache,
         )
 
     math_tag = "F_MATH" if math_font is not None else None
+    symbol_tag = "F_SYM" if symbol_font is not None else None
 
     def _measure_token_approx(tok: str) -> float:
         total = 0.0
@@ -5969,7 +6102,15 @@ def wrap_japanese_kinsoku(
             cached = char_cache.get(key)
             if cached is None:
                 if ja_font is not None:
-                    sel = _select_char_font(ch, "F_JA", ja_font, math_tag, math_font)
+                    sel = _select_char_font(
+                        ch,
+                        "F_JA",
+                        ja_font,
+                        math_tag,
+                        math_font,
+                        symbol_tag,
+                        symbol_font,
+                    )
                     tag, fobj = sel if sel is not None else ("F_JA", ja_font)
                     w = float(fobj.text_length(ch, fontsize=font_size_pt))
                     cached = (tag, fobj, w)
@@ -6008,8 +6149,8 @@ def wrap_japanese_kinsoku(
         span_ctx_alts = [re.escape(c) for c in ws_ctx_set]
     base_token_pattern = (
         r"https?://[^\s\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff\uff00-\uffef]+"
-        r"|[A-Za-z0-9\U0001d400-\U0001d7ff\u0370-\u03ff\u02c6=+\-−∗]*√\([^()\n]+\)[.,;:]?"
-        r"|[A-Za-z0-9\U0001d400-\U0001d7ff\u0370-\u03ff\u2070-\u209f\u2190-\u21ff\u2200-\u22ff\u00b7\u00d7\u00f7\u27e8\u27e9\u02c6_^\(\)\[\]{}=<>≤≥≈≠±+\-−∗√∑∏∫*/.,:;′″']+"
+        r"|[A-Za-z0-9\U0001d400-\U0001d7ff\u0370-\u03ff\u02c6\u02dc=+\-−∗]*√\([^()\n]+\)[.,;:]?"
+        r"|[A-Za-z0-9\U0001d400-\U0001d7ff\u0370-\u03ff\u2070-\u209f\u2190-\u21ff\u2200-\u22ff\u00b7\u00d7\u00f7\u27e8\u27e9\u02c6\u02dc_^\(\)\[\]{}=<>≤≥≈≠±+\-−∗√∑∏∫*/.,:;′″']+"
         r"|\s+|."
     )
     token_pattern = "|".join(span_ctx_alts + [base_token_pattern]) if span_ctx_alts else base_token_pattern
@@ -6115,6 +6256,8 @@ def fit_japanese_text_in_bbox(
     inline_math_spans: list[InlineMathSpan] | None = None,
     first_baseline_em: float = 0.95,
     vertical_slack_em: float = 0.45,
+    *,
+    symbol_font: pymupdf.Font | None = None,
 ) -> tuple[float, list[str], bool]:
     """Find the largest font size in `[min_font_size, initial_font_size]` (step 0.5pt)
     such that the wrapped text (including any superscript/hat/radical top ascent,
@@ -6149,6 +6292,7 @@ def fit_japanese_text_in_bbox(
             ja_font=ja_font,
             math_font=math_font,
             inline_math_spans=inline_math_spans,
+            symbol_font=symbol_font,
             _char_cache=char_cache,
         )
         if abs(sz - min_font_size) <= 1e-6:
@@ -6164,6 +6308,8 @@ def fit_japanese_text_in_bbox(
                 math_font_tag="F_MATH" if math_font is not None else None,
                 math_font=math_font,
                 inline_math_spans=inline_math_spans,
+                symbol_font_tag="F_SYM" if symbol_font is not None else None,
+                symbol_font=symbol_font,
                 _char_cache=char_cache,
             )
             if last_bot_em > 0.25:
@@ -6177,6 +6323,7 @@ def fit_japanese_text_in_bbox(
                 ja_font=ja_font,
                 math_font=math_font,
                 inline_math_spans=inline_math_spans,
+                symbol_font=symbol_font,
                 _char_cache=char_cache,
             )
             <= box_w + 1e-3
@@ -6196,6 +6343,7 @@ def fit_japanese_text_in_bbox(
             ja_font=ja_font,
             math_font=math_font,
             inline_math_spans=inline_math_spans,
+            symbol_font=symbol_font,
             _char_cache=char_cache,
         )
     )
