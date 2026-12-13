@@ -49,4 +49,17 @@ jobs:
         run: uv run python scripts/generate_test_pdfs.py
 
       - name: Run Unit, Integration, and Visual Preservation Tests
-        run: uv run pytest
+        shell: bash
+        run: |
+          set +e
+          uv run pytest -q 2>&1 | tee pytest.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' pytest.log | head -50 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -5 pytest.log | while IFS= read -r line; do
+              echo "::error::pytest tail: $line"
+            done
+          fi
+          exit "$code"
