@@ -163,6 +163,335 @@ describe("Glossary TSV / JSON Parser & 1,200 Entries Scaling (Section 8 & 11)", 
     const rep = parseGlossaryInput(lines, "tsv");
     expect(rep.validCount).toBe(1200);
     expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.headerSkipped).toBe(false);
+  });
+
+  it("parses CSV 2-column and 3-column rows and sets detectedFormat to csv", () => {
+    const csv = [
+      "attention mechanism,注意機構",
+      "gradient clipping,勾配クリッピング,学習安定化",
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv);
+    expect(rep.detectedFormat).toBe("csv");
+    expect(rep.headerSkipped).toBe(false);
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "attention mechanism", target: "注意機構", notes: null },
+      { source: "gradient clipping", target: "勾配クリッピング", notes: "学習安定化" },
+    ]);
+  });
+
+  it("handles RFC 4180 quoted fields (commas, escaped double quotes, embedded newlines)", () => {
+    const csv = [
+      '"hello, world",こんにちは,"挨拶, 基本"',
+      '"say ""hi""",「やあ」と言う,引用符エスケープ',
+      '"line1\nline2",複数行原語,"注1\n注2"',
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.detectedFormat).toBe("csv");
+    expect(rep.validCount).toBe(3);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "hello, world", target: "こんにちは", notes: "挨拶, 基本" },
+      { source: 'say "hi"', target: "「やあ」と言う", notes: "引用符エスケープ" },
+      { source: "line1\nline2", target: "複数行原語", notes: "注1\n注2" },
+    ]);
+  });
+
+  it("parses CRLF-delimited CSV and strips leading UTF-8 BOM without polluting column 1", () => {
+    const csvWithBomAndCrlf =
+      '\uFEFF"channel state information",チャネル状態情報,通信\r\n"beamforming, hybrid",ハイブリッドビームフォーミング\r\n';
+
+    const rep = parseGlossaryInput(csvWithBomAndCrlf);
+    expect(rep.detectedFormat).toBe("csv");
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "channel state information", target: "チャネル状態情報", notes: "通信" },
+      { source: "beamforming, hybrid", target: "ハイブリッドビームフォーミング", notes: null },
+    ]);
+  });
+
+  it("skips known English/Japanese headers and keeps normal data like source,情報源", () => {
+    const enHeaderCsv = "source,target,notes\nneural network,ニューラルネットワーク,深層学習";
+    const enRep = parseGlossaryInput(enHeaderCsv);
+    expect(enRep.headerSkipped).toBe(true);
+    expect(enRep.validCount).toBe(1);
+    expect(enRep.entries[0].source).toBe("neural network");
+
+    const jaHeaderCsv = "原語,訳語,備考\nbackpropagation,誤差逆伝播法,勾配計算";
+    const jaRep = parseGlossaryInput(jaHeaderCsv);
+    expect(jaRep.headerSkipped).toBe(true);
+    expect(jaRep.validCount).toBe(1);
+    expect(jaRep.entries[0].source).toBe("backpropagation");
+
+    const normalDataCsv = "source,情報源\ntarget,標的";
+    const dataRep = parseGlossaryInput(normalDataCsv);
+    expect(dataRep.headerSkipped).toBe(false);
+    expect(dataRep.validCount).toBe(2);
+    expect(dataRep.entries[0]).toEqual({ source: "source", target: "情報源", notes: null });
+  });
+
+  it("joins unquoted 4th+ columns into notes in CSV and preserves quoted commas in source", () => {
+    const csv = [
+      "apple,りんご,赤い,甘い",
+      '"A, B, and C",A・B・C,列挙',
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "apple", target: "りんご", notes: "赤い, 甘い" },
+      { source: "A, B, and C", target: "A・B・C", notes: "列挙" },
+    ]);
+  });
+
+  it("detects duplicates and row-level errors in CSV consistently with TSV", () => {
+    const csv = [
+      "source,target,notes",
+      "transformer,変換器,構造",
+      "single_column_only",
+      "dropout,,訳語空",
+      "transformer,重複変換器,重複",
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.headerSkipped).toBe(true);
+    expect(rep.validCount).toBe(1);
+    expect(rep.duplicateCount).toBe(1);
+    expect(rep.rowErrors).toHaveLength(3);
+    expect(rep.rowErrors[0].rowNumber).toBe(3);
+    expect(rep.rowErrors[0].reason).toContain("列数が不足しています");
+    expect(rep.rowErrors[1].rowNumber).toBe(4);
+    expect(rep.rowErrors[2].rowNumber).toBe(5);
+    expect(rep.rowErrors[2].reason).toContain("2行目");
+  });
+
+  it("skips blank lines and trailing newlines in CSV without creating empty entries", () => {
+    const csv = "encoder,符号化器\n\n   \ndecoder,復号器\n\n";
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "encoder", target: "符号化器", notes: null },
+      { source: "decoder", target: "復号器", notes: null },
+    ]);
+  });
+
+  it("auto-detects TSV, CSV, and JSON properly and respects explicit format='csv'", () => {
+    const tsvWithCommaNotes = "attention\t注意機構\tquery, key, value";
+    const tsvRep = parseGlossaryInput(tsvWithCommaNotes, "auto");
+    expect(tsvRep.detectedFormat).toBe("tsv");
+    expect(tsvRep.entries[0]).toEqual({
+      source: "attention",
+      target: "注意機構",
+      notes: "query, key, value",
+    });
+
+    const csvRep = parseGlossaryInput("attention,注意機構", "auto");
+    expect(csvRep.detectedFormat).toBe("csv");
+
+    const jsonWithTabsAndCommas = '[{"source":"a\tb","target":"c, d"}]';
+    const jsonRep = parseGlossaryInput(jsonWithTabsAndCommas, "auto");
+    expect(jsonRep.detectedFormat).toBe("json");
+    expect(jsonRep.headerSkipped).toBe(false);
+
+    const tabContainingCsv = "col1\tpart,訳語,備考";
+    const explicitCsvRep = parseGlossaryInput(tabContainingCsv, "csv");
+    expect(explicitCsvRep.detectedFormat).toBe("csv");
+    expect(explicitCsvRep.entries[0]).toEqual({
+      source: "col1\tpart",
+      target: "訳語",
+      notes: "備考",
+    });
+  });
+
+  it("joins 4th+ columns into notes with tabs in TSV", () => {
+    const tsv = "apple\tりんご\t赤い\t甘い";
+    const rep = parseGlossaryInput(tsv, "tsv");
+    expect(rep.detectedFormat).toBe("tsv");
+    expect(rep.validCount).toBe(1);
+    expect(rep.entries[0]).toEqual({
+      source: "apple",
+      target: "りんご",
+      notes: "赤い\t甘い",
+    });
+  });
+
+  it("handles over 1,000 CSV entries cleanly", () => {
+    const lines = [
+      "source,target,notes",
+      ...Array.from(
+        { length: 1200 },
+        (_, i) => `"domain, term ${i}",専門訳語_${i},note_${i}`
+      ),
+    ].join("\r\n");
+
+    const rep = parseGlossaryInput(lines, "auto");
+    expect(rep.detectedFormat).toBe("csv");
+    expect(rep.headerSkipped).toBe(true);
+    expect(rep.validCount).toBe(1200);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries[0]).toEqual({
+      source: "domain, term 0",
+      target: "専門訳語_0",
+      notes: "note_0",
+    });
+  });
+
+  it("reports a row error on the record start line and discards the record when a CSV quote is unclosed", () => {
+    const csv = [
+      "valid_term,有効な訳語",
+      '"unclosed,残りすべて',
+      "following,吸い込まれる行",
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(1);
+    expect(rep.entries).toEqual([
+      { source: "valid_term", target: "有効な訳語", notes: null },
+    ]);
+    expect(rep.rowErrors).toHaveLength(1);
+    expect(rep.rowErrors[0].rowNumber).toBe(2);
+    expect(rep.rowErrors[0].reason).toContain("引用符が閉じていません");
+
+    const firstLineUnclosed = parseGlossaryInput('"only_opening,foo', "csv");
+    expect(firstLineUnclosed.validCount).toBe(0);
+    expect(firstLineUnclosed.rowErrors).toHaveLength(1);
+    expect(firstLineUnclosed.rowErrors[0].rowNumber).toBe(1);
+    expect(firstLineUnclosed.rowErrors[0].reason).toContain("引用符が閉じていません");
+  });
+
+  it("rejects non-whitespace characters after a closing quote as a row error", () => {
+    const csv = [
+      '"quoted" term,訳1',
+      '"quoted"term,訳2',
+      '"quoted" ,訳3',
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(1);
+    expect(rep.entries).toEqual([
+      { source: "quoted", target: "訳3", notes: null },
+    ]);
+    expect(rep.rowErrors).toHaveLength(2);
+    expect(rep.rowErrors[0].rowNumber).toBe(1);
+    expect(rep.rowErrors[0].reason).toContain("閉じ引用符の後");
+    expect(rep.rowErrors[1].rowNumber).toBe(2);
+    expect(rep.rowErrors[1].reason).toContain("閉じ引用符の後");
+  });
+
+  it("skips leading whitespace before an opening quote after a comma", () => {
+    const csv = [
+      'neural net, "ニューラル, ネット"',
+      '  "channel, state" , "チャネル, 状態" , メモ',
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "neural net", target: "ニューラル, ネット", notes: null },
+      { source: "channel, state", target: "チャネル, 状態", notes: "メモ" },
+    ]);
+  });
+
+  it("normalizes CR-only newlines inside quoted CSV fields to LF", () => {
+    const csv = '"line1\rline2",複数行原語\r"line3\r\nline4",混在改行';
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(2);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "line1\nline2", target: "複数行原語", notes: null },
+      { source: "line3\nline4", target: "混在改行", notes: null },
+    ]);
+  });
+
+  it('handles "" empty quoted fields properly for source/target errors and empty notes', () => {
+    const csv = [
+      '"",訳語のみ',
+      '原語のみ,"",備考',
+      'valid,有効,""',
+    ].join("\n");
+
+    const rep = parseGlossaryInput(csv, "csv");
+    expect(rep.validCount).toBe(1);
+    expect(rep.entries).toEqual([
+      { source: "valid", target: "有効", notes: null },
+    ]);
+    expect(rep.rowErrors).toHaveLength(2);
+    expect(rep.rowErrors[0].rowNumber).toBe(1);
+    expect(rep.rowErrors[1].rowNumber).toBe(2);
+  });
+
+  it("skips headers that have trailing empty columns in both CSV and TSV", () => {
+    const csvTwoCols = "source,target,\nattention,注意機構";
+    const repCsv2 = parseGlossaryInput(csvTwoCols, "csv");
+    expect(repCsv2.headerSkipped).toBe(true);
+    expect(repCsv2.validCount).toBe(1);
+    expect(repCsv2.entries[0].source).toBe("attention");
+
+    const csvThreeCols = "source,target,notes,,\nattention,注意機構,メモ";
+    const repCsv3 = parseGlossaryInput(csvThreeCols, "csv");
+    expect(repCsv3.headerSkipped).toBe(true);
+    expect(repCsv3.validCount).toBe(1);
+
+    const tsvTrailingTab = "source\ttarget\t\nattention\t注意機構";
+    const repTsv = parseGlossaryInput(tsvTrailingTab, "tsv");
+    expect(repTsv.headerSkipped).toBe(true);
+    expect(repTsv.validCount).toBe(1);
+    expect(repTsv.entries[0].source).toBe("attention");
+
+    const tsvJaTrailingTab = "原語\t訳語\t備考\t\nattention\t注意機構\tメモ";
+    const repTsvJa = parseGlossaryInput(tsvJaTrailingTab, "tsv");
+    expect(repTsvJa.headerSkipped).toBe(true);
+    expect(repTsvJa.validCount).toBe(1);
+  });
+
+  it("detects and skips header on the first non-empty record after leading blank lines", () => {
+    const csvWithLeadingBlanks = "\n   \n,,\nsource,target,notes\nattention,注意機構,基本";
+    const rep = parseGlossaryInput(csvWithLeadingBlanks, "csv");
+    expect(rep.headerSkipped).toBe(true);
+    expect(rep.validCount).toBe(1);
+    expect(rep.rowErrors).toHaveLength(0);
+    expect(rep.entries).toEqual([
+      { source: "attention", target: "注意機構", notes: "基本" },
+    ]);
+
+    const nonHeaderFirst = "\nfoo,bar\nsource,target";
+    const repNonHeader = parseGlossaryInput(nonHeaderFirst, "csv");
+    expect(repNonHeader.headerSkipped).toBe(false);
+    expect(repNonHeader.validCount).toBe(2);
+  });
+
+  it("skips all-empty-column rows in both CSV and TSV without reporting errors", () => {
+    const csv = "a,b\n,,\n  ,  \nc,d";
+    const repCsv = parseGlossaryInput(csv, "csv");
+    expect(repCsv.validCount).toBe(2);
+    expect(repCsv.rowErrors).toHaveLength(0);
+    expect(repCsv.entries).toEqual([
+      { source: "a", target: "b", notes: null },
+      { source: "c", target: "d", notes: null },
+    ]);
+
+    const tsv = "a\tb\n\t\t\n  \t  \nc\td";
+    const repTsv = parseGlossaryInput(tsv, "tsv");
+    expect(repTsv.validCount).toBe(2);
+    expect(repTsv.rowErrors).toHaveLength(0);
+    expect(repTsv.entries).toEqual([
+      { source: "a", target: "b", notes: null },
+      { source: "c", target: "d", notes: null },
+    ]);
+
+    const noteOnlyCsv = ",,note_only";
+    const repNoteOnly = parseGlossaryInput(noteOnlyCsv, "csv");
+    expect(repNoteOnly.validCount).toBe(0);
+    expect(repNoteOnly.rowErrors).toHaveLength(1);
   });
 });
 

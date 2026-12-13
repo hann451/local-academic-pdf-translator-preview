@@ -1,5 +1,5 @@
 /**
- * Screen 4: Glossary Management (CRUD + TSV/JSON Import Preview) & Dynamic System Diagnostics (Section 8 & 9).
+ * Screen 4: Glossary Management (CRUD + TSV/CSV/JSON Import Preview) & Dynamic System Diagnostics (Section 8 & 9).
  */
 
 import React, { useMemo, useState } from "react";
@@ -127,7 +127,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   const [newNotes, setNewNotes] = useState<string>("");
 
   const [importRawText, setImportRawText] = useState<string>("");
-  const [importFormat, setImportFormat] = useState<"auto" | "tsv" | "json">("auto");
+  const [importFormat, setImportFormat] = useState<"auto" | "tsv" | "csv" | "json">("auto");
   const [importPreview, setImportPreview] = useState<GlossaryParseReport | null>(null);
 
   const [glossaryMessage, setGlossaryMessage] = useState<string | null>(null);
@@ -772,41 +772,48 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
             </div>
           )}
 
-          {/* TSV / JSON Bulk Import with Preview & Per-Row Error Display */}
+          {/* TSV / CSV / JSON Bulk Import with Preview & Per-Row Error Display */}
           <details
             className="details-drawer"
             style={{ marginBottom: "var(--space-4)" }}
           >
-            <summary>TSV / JSON から一括インポート</summary>
+            <summary>TSV / CSV / JSON から一括インポート</summary>
             <div
               style={{
                 display: "flex",
-                justifyContent: "flex-end",
+                justifyContent: "space-between",
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: "var(--space-2)",
                 marginBottom: "var(--space-2)",
               }}
             >
+              <span className="text-meta">
+                形式: TSV（原語&lt;TAB&gt;訳語）、CSV（例: <code>"channel state information",チャネル状態情報</code>）、JSON
+              </span>
               <select
                 data-testid="import-format-select"
                 className="form-input"
                 style={{ width: "auto" }}
                 value={importFormat}
                 onChange={(ev) =>
-                  setImportFormat(ev.target.value as "auto" | "tsv" | "json")
+                  setImportFormat(ev.target.value as "auto" | "tsv" | "csv" | "json")
                 }
               >
-                <option value="auto">自動判定 (TSV/JSON)</option>
+                <option value="auto">自動判定 (TSV/CSV/JSON)</option>
                 <option value="tsv">TSV (原語&lt;TAB&gt;訳語)</option>
+                <option value="csv">CSV (原語,訳語)</option>
                 <option value="json">JSON ([&#123;source, target&#125;])</option>
               </select>
             </div>
             <textarea
               data-testid="glossary-import-textarea"
               className="form-input"
-              rows={4}
-              placeholder={"例 (TSV):\nstochastic gradient descent\t確率的勾配降下法\t最適化\nempirical risk\t経験リスク"}
+              rows={5}
+              placeholder={
+                '例 (TSV):\nstochastic gradient descent\t確率的勾配降下法\t最適化\n' +
+                '例 (CSV):\n"channel state information",チャネル状態情報,通信\nempirical risk,経験リスク'
+              }
               value={importRawText}
               onChange={(ev) => setImportRawText(ev.target.value)}
             />
@@ -838,7 +845,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 style={{ marginTop: "var(--space-3)", color: "var(--color-text-secondary)" }}
               >
                 <div>
-                  検出形式: <code>{importPreview.detectedFormat.toUpperCase()}</code> | 有効:{" "}
+                  検出形式: <code data-testid="import-detected-format">{importPreview.detectedFormat.toUpperCase()}</code> | 有効:{" "}
                   <strong data-testid="import-valid-count">
                     {importPreview.validCount}件
                   </strong>{" "}
@@ -846,6 +853,18 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   <strong data-testid="import-error-count">
                     {importPreview.rowErrors.length}件
                   </strong>
+                  {importPreview.headerSkipped && (
+                    <>
+                      {" "}
+                      |{" "}
+                      <span
+                        data-testid="import-header-skipped"
+                        style={{ color: "var(--color-field-hint)" }}
+                      >
+                        ヘッダ行をスキップしました
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 {importPreview.rowErrors.length > 0 && (
