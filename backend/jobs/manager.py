@@ -17,6 +17,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import Thread
 from time import monotonic
 
 from typing import Any
@@ -102,9 +103,88 @@ _TRANSIENT_BLOCK_WARNING_CODES: frozenset[str] = TYPESETTING_ISSUE_CODES | froze
 )
 
 
+_COMPLETED_JOB_STATES: frozenset[JobState] = frozenset(
+    {JobState.COMPLETED, JobState.COMPLETED_WITH_WARNINGS}
+)
+
+
+def _is_block_translation_done(
+    item: Block,
+    *,
+    resume: bool,
+    is_mock: bool,
+    target_block_ids: set[str] | None,
+) -> bool:
+    """Return True when a block already has a reusable/final state for this run."""
+    if item.status == BlockStatus.PROTECTED_SKIP:
+        return True
+    if item.status == BlockStatus.MANUALLY_EDITED and (
+        target_block_ids is None or item.id not in target_block_ids
+    ):
+        return True
+    item_is_mock_origin = bool(item.translation_is_mock) or str(
+        item.translation_text or ""
+    ).lstrip().startswith("[MOCK")
+    if item.status == BlockStatus.FALLBACK_ORIGINAL and (
+        (target_block_ids is not None and item.id not in target_block_ids)
+        or (
+            resume
+            and not item.needs_retranslation
+            and not (not is_mock and item_is_mock_origin)
+        )
+    ):
+        return True
+    if (
+        item.status == BlockStatus.TRANSLATED
+        and item.translation_text
+        and not item.needs_retranslation
+        and not (not is_mock and item_is_mock_origin)
+        and (target_block_ids is None or item.id not in target_block_ids)
+    ):
+        return True
+    return False
+
+
+def _inherit_prov_str(
+    prev_prov: dict[str, Any],
+    key: str,
+    *,
+    invalid_values: tuple[str, ...] = (),
+) -> str | None:
+    """Return a non-empty string provenance field unless it equals an excluded sentinel."""
+    val = prev_prov.get(key)
+    if isinstance(val, str) and val and val not in invalid_values:
+        return val
+    return None
+
+
 def _clear_transient_block_warnings(warnings: list[str]) -> list[str]:
     """Remove transient translation/typesetting warnings before re-evaluation."""
     return [w for w in warnings if w not in _TRANSIENT_BLOCK_WARNING_CODES]
+
+
+def _apply_reused_block_postprocessing(blk: Block) -> bool:
+    """Apply uniform provenance and transient warning cleanup to a reused block.
+
+    Returns True when a translated block was reused.
+    """
+    if blk.status == BlockStatus.PROTECTED_SKIP:
+        blk.translation_provenance = "protected_skip"
+        blk.needs_retranslation = False
+        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+        return False
+    if blk.status == BlockStatus.MANUALLY_EDITED:
+        blk.translation_provenance = "manual_edit"
+        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+        return False
+    if blk.status == BlockStatus.FALLBACK_ORIGINAL:
+        blk.translation_provenance = "fallback_original"
+        return False
+    if blk.status == BlockStatus.TRANSLATED:
+        blk.translation_provenance = "reused_block"
+        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+        return True
+    return False
 
 
 def _resolve_block_llm_input(
@@ -403,6 +483,73 @@ class JobManager:
         with self._active_lock:
             return document_id in self._active_doc_ops
 
+    def _reserve_document_operation(
+        self,
+        document_id: str,
+        op_name: str,
+        job_id: str | None = None,
+        *,
+        allow_self_active_noop: bool = False,
+    ) -> bool:
+        """Atomically check conflicts and reserve `(document_id, op_name, job_id)`.
+
+        Returns True if acquired, False if `allow_self_active_noop` is True and this
+        `job_id` itself is already running (same job in `_active_doc_ops` or `_active_jobs`).
+        Policy: when `ex_job == job_id`, an active `retypeset_job` for the same job is
+        intentionally treated as self-active no-op (HTTP 200 on resume) rather than 409.
+        """
+        with self._active_lock:
+            existing = self._active_doc_ops.get(document_id)
+            if existing is not None:
+                ex_op, ex_job = existing
+                if allow_self_active_noop and job_id is not None and ex_job == job_id:
+                    return False
+                detail = f" (job={ex_job})" if ex_job else ""
+                raise RuntimeError(
+                    f"JobConflict: Document '{document_id}' is busy running '{ex_op}'{detail}. Cannot start '{op_name}'."
+                )
+            if job_id is not None and job_id in self._active_jobs:
+                if allow_self_active_noop:
+                    return False
+                raise RuntimeError(f"JobConflict: Job '{job_id}' is already running.")
+            self._active_doc_ops[document_id] = (op_name, job_id)
+            if job_id is not None:
+                self._active_jobs.add(job_id)
+            return True
+
+    def _release_document_operation(
+        self,
+        document_id: str,
+        op_name: str,
+        job_id: str | None = None,
+    ) -> None:
+        with self._active_lock:
+            if self._active_doc_ops.get(document_id) == (op_name, job_id):
+                self._active_doc_ops.pop(document_id, None)
+            if job_id is not None:
+                self._active_jobs.discard(job_id)
+
+    def _check_resume_preconditions(self, document_id: str, job_id: str) -> str:
+        """Return 'idle' or 'self_active'; raise JobConflict if another op holds document_id.
+
+        Policy: an active operation registered under the same `job_id` (including
+        `retypeset_job`, not only `translation_job`) returns 'self_active' so resume
+        stays an idempotent no-op (HTTP 200) rather than failing with 409 Conflict.
+        """
+        with self._active_lock:
+            existing = self._active_doc_ops.get(document_id)
+            if existing is not None:
+                ex_op, ex_job = existing
+                if ex_job == job_id:
+                    return "self_active"
+                detail = f" (job={ex_job})" if ex_job else ""
+                raise RuntimeError(
+                    f"JobConflict: Document '{document_id}' is busy running '{ex_op}'{detail}. Cannot start 'translation_job'."
+                )
+            if job_id in self._active_jobs:
+                return "self_active"
+            return "idle"
+
     @contextlib.contextmanager
     def acquire_document_operation(
         self,
@@ -411,26 +558,13 @@ class JobManager:
         job_id: str | None = None,
     ) -> Iterator[None]:
         """Single-process mutual exclusion lock across document parsing, splits, edits, and jobs."""
-        with self._active_lock:
-            existing = self._active_doc_ops.get(document_id)
-            if existing is not None:
-                ex_op, ex_job = existing
-                detail = f" (job={ex_job})" if ex_job else ""
-                raise RuntimeError(
-                    f"JobConflict: Document '{document_id}' is busy running '{ex_op}'{detail}. Cannot start '{op_name}'."
-                )
-            if job_id is not None and job_id in self._active_jobs:
-                raise RuntimeError(f"JobConflict: Job '{job_id}' is already running.")
-            self._active_doc_ops[document_id] = (op_name, job_id)
-            if job_id is not None:
-                self._active_jobs.add(job_id)
+        self._reserve_document_operation(
+            document_id, op_name, job_id=job_id, allow_self_active_noop=False
+        )
         try:
             yield
         finally:
-            with self._active_lock:
-                self._active_doc_ops.pop(document_id, None)
-                if job_id is not None:
-                    self._active_jobs.discard(job_id)
+            self._release_document_operation(document_id, op_name, job_id=job_id)
 
     def register_document(
         self,
@@ -1401,12 +1535,102 @@ class JobManager:
         job = self.db.get_job(job_id)
         if not job:
             raise KeyError(f"Job not found: {job_id}")
-        with self.acquire_document_operation(job.document_id, "translation_job", job_id=job_id):
-            return self._run_job_unlocked(
+        is_plain_resume = resume and target_block_ids is None
+        if is_plain_resume and job.state in _COMPLETED_JOB_STATES:
+            return job
+        acquired = self._reserve_document_operation(
+            job.document_id,
+            "translation_job",
+            job_id=job_id,
+            allow_self_active_noop=is_plain_resume,
+        )
+        if not acquired:
+            return self.db.get_job(job_id) or job
+        try:
+            return self._run_reserved_job(
                 job_id=job_id,
                 resume=resume,
                 target_block_ids=target_block_ids,
             )
+        finally:
+            self._release_document_operation(
+                job.document_id, "translation_job", job_id=job_id
+            )
+
+    def resume_job(
+        self,
+        job_id: str,
+        *,
+        background: bool = False,
+        validate_preflight: bool = False,
+    ) -> Job:
+        """Idempotently resume a job, returning current job as no-op if completed or already active.
+
+        If the same `job_id` is actively running (either `translation_job` or `retypeset_job`),
+        this intentionally returns the current job as a no-op (HTTP 200).
+        """
+        job = self.db.get_job(job_id)
+        if not job:
+            raise KeyError(f"Job not found: {job_id}")
+        if job.state in _COMPLETED_JOB_STATES:
+            return job
+        if self._check_resume_preconditions(job.document_id, job_id) == "self_active":
+            return self.db.get_job(job_id) or job
+        if validate_preflight:
+            self.validate_real_model_preflight(job.config)
+
+        if not background:
+            return self.run_job(job_id, resume=True)
+
+        latest = self.db.get_job(job_id)
+        if not latest:
+            raise KeyError(f"Job not found: {job_id}")
+        if latest.state in _COMPLETED_JOB_STATES:
+            return latest
+
+        acquired = self._reserve_document_operation(
+            latest.document_id,
+            "translation_job",
+            job_id=job_id,
+            allow_self_active_noop=True,
+        )
+        if not acquired:
+            return self.db.get_job(job_id) or latest
+
+        def _worker() -> None:
+            try:
+                self._run_reserved_job(job_id=job_id, resume=True)
+            finally:
+                self._release_document_operation(
+                    latest.document_id, "translation_job", job_id=job_id
+                )
+
+        try:
+            Thread(target=_worker, daemon=True).start()
+        except BaseException:
+            self._release_document_operation(
+                latest.document_id, "translation_job", job_id=job_id
+            )
+            raise
+        return self.db.get_job(job_id) or latest
+
+    def _run_reserved_job(
+        self,
+        job_id: str,
+        resume: bool = False,
+        target_block_ids: set[str] | None = None,
+    ) -> Job:
+        if resume and target_block_ids is None:
+            fresh_job = self.db.get_job(job_id)
+            if not fresh_job:
+                raise KeyError(f"Job not found: {job_id}")
+            if fresh_job.state in _COMPLETED_JOB_STATES:
+                return fresh_job
+        return self._run_job_unlocked(
+            job_id=job_id,
+            resume=resume,
+            target_block_ids=target_block_ids,
+        )
 
     def _run_job_unlocked(
         self,
@@ -1444,7 +1668,10 @@ class JobManager:
             tracker = _JobProgressTracker(self.db, job, is_retypeset=False)
 
             # Stage 1 - 3: Preflight verification
-            if job.state in (JobState.CREATED, JobState.INTERRUPTED, JobState.CANCELED, JobState.FAILED) and not resume:
+            if job.state == JobState.CREATED or (
+                job.state in (JobState.INTERRUPTED, JobState.CANCELED, JobState.FAILED)
+                and (not resume or job.config.only_roundtrip_preservation)
+            ):
                 job.transition_to(JobState.PREFLIGHT, "Stage 1-3: ファイル・ページ・抽出可否検証")
                 tracker.update(
                     "preflight",
@@ -1486,9 +1713,17 @@ class JobManager:
             manual_regions = self.db.list_protection_regions(doc.id)
             split_specs = self.db.list_block_splits(doc.id)
 
-            if not existing_blocks or not resume:
-                if job.can_transition_to(JobState.PARSING):
+            # Frozen PREFLIGHT/PARSING jobs may have incomplete or stale block rows;
+            # always re-parse them and preserve prior translations via _merge_existing_block_state.
+            should_reparse = (
+                not existing_blocks
+                or not resume
+                or job.state in (JobState.PREFLIGHT, JobState.PARSING)
+            )
+            if should_reparse:
+                if job.state != JobState.PARSING and job.can_transition_to(JobState.PARSING):
                     job.transition_to(JobState.PARSING, "Stage 4-7: 構造・数式解析および保護領域決定")
+                if job.state == JobState.PARSING:
                     tracker.update(
                         "parsing",
                         current=0,
@@ -1593,8 +1828,124 @@ class JobManager:
             match_res_for_verify = None
             compute_backend = "not_applicable"
 
+            is_mock_mode = (
+                self.default_translation_adapter.is_mock
+                if self.default_translation_adapter is not None
+                else job.config.use_mock_translator
+            )
+            skip_translation_stage = (
+                not job.config.only_roundtrip_preservation
+                and resume
+                and target_block_ids is None
+                and job.state in (JobState.VALIDATING, JobState.TYPESETTING)
+                and all(
+                    _is_block_translation_done(
+                        b,
+                        resume=resume,
+                        is_mock=is_mock_mode,
+                        target_block_ids=target_block_ids,
+                    )
+                    for b in blocks
+                )
+            )
+            reused_from_previous_provenance = False
+            if not job.config.only_roundtrip_preservation and skip_translation_stage:
+                prev_prov = job.execution_provenance or {}
+                reused_model_blocks = [
+                    b
+                    for b in blocks
+                    if b.status in (BlockStatus.TRANSLATED, BlockStatus.FALLBACK_ORIGINAL)
+                ]
+                if reused_model_blocks:
+                    reused_is_mock = all(
+                        bool(b.translation_is_mock) for b in reused_model_blocks
+                    )
+                else:
+                    prev_is_mock = prev_prov.get("is_mock")
+                    reused_is_mock = (
+                        prev_is_mock
+                        if isinstance(prev_is_mock, bool)
+                        else is_mock_mode
+                    )
+                job.is_mock_run = reused_is_mock
+                adapter_name = _inherit_prov_str(
+                    prev_prov,
+                    "adapter_name",
+                    invalid_values=("roundtrip_noop",)
+                    if reused_is_mock
+                    else ("roundtrip_noop", "mock"),
+                ) or ("mock" if reused_is_mock else "reused_prior_translation")
+
+                invalid_engine_values = (
+                    ("none (roundtrip preservation)",)
+                    if reused_is_mock
+                    else (
+                        "none (roundtrip preservation)",
+                        "MockPlamoAdapter (in-process)",
+                        "MockPlamoAdapter (reused; translation skipped on resume)",
+                    )
+                )
+                prev_engine = _inherit_prov_str(
+                    prev_prov,
+                    "engine_process",
+                    invalid_values=invalid_engine_values,
+                )
+                if prev_engine is not None:
+                    reused_from_previous_provenance = True
+                    engine_process = (
+                        prev_engine
+                        if "reused" in prev_engine
+                        else f"{prev_engine} [reused; translation skipped on resume]"
+                    )
+                else:
+                    engine_process = (
+                        "MockPlamoAdapter (reused; translation skipped on resume)"
+                        if reused_is_mock
+                        else "reused_prior_translation (translation skipped on resume)"
+                    )
+
+                endpoint_url = _inherit_prov_str(
+                    prev_prov,
+                    "endpoint_url",
+                    invalid_values=("none",)
+                    if reused_is_mock
+                    else ("none", "in-process://mock"),
+                ) or ("in-process://mock" if reused_is_mock else "reused_prior_translation")
+                compute_backend = _inherit_prov_str(
+                    prev_prov,
+                    "compute_backend",
+                    invalid_values=("not_applicable",)
+                    if reused_is_mock
+                    else ("not_applicable", "mock (no GPU/CPU LLM)"),
+                ) or ("mock (no GPU/CPU LLM)" if reused_is_mock else "reused_prior_translation")
+
+                prev_display = _inherit_prov_str(prev_prov, "model_display_name")
+                if prev_display is not None:
+                    model_display_used = prev_display
+                elif job.config.model_id:
+                    _cat_lookup = self.model_registry.get_catalog().get_model(job.config.model_id)
+                    if _cat_lookup is not None:
+                        model_display_used = _cat_lookup.display_name
+
+                prev_model_file = _inherit_prov_str(prev_prov, "model_file")
+                if (
+                    not reused_is_mock
+                    and prev_model_file
+                    and prev_model_file.endswith(" (mock)")
+                ):
+                    prev_model_file = None
+                model_file_used = prev_model_file or (
+                    f"{job.config.model_name} (mock)" if reused_is_mock else job.config.model_name
+                )
+                if prev_prov.get("model_sha256"):
+                    model_sha256_used = prev_prov.get("model_sha256")
+                for blk in blocks:
+                    if _apply_reused_block_postprocessing(blk):
+                        reused_existing_blocks += 1
+                self.db.save_blocks(doc.id, blocks)
+
             # Stage 8 & 9: Translation & Validation (skipped in roundtrip-only mode)
-            if not job.config.only_roundtrip_preservation:
+            if not job.config.only_roundtrip_preservation and not skip_translation_stage:
                 if job.config.model_id:
                     _cat_lookup = self.model_registry.get_catalog().get_model(job.config.model_id)
                     if _cat_lookup is not None:
@@ -1659,7 +2010,12 @@ class JobManager:
                                 model_display_used = active_reg.display_name
                                 model_sha256_used = active_reg.measured_sha256 or model_sha256_used
 
-                job.transition_to(JobState.TRANSLATING, "Stage 8: PLaMo PFML3 段落翻訳中")
+                if job.state != JobState.TRANSLATING:
+                    job.transition_to(JobState.TRANSLATING, "Stage 8: PLaMo PFML3 段落翻訳中")
+                else:
+                    job.current_stage = "Stage 8: PLaMo PFML3 段落翻訳中"
+                    job.stage_code = JobState.TRANSLATING.value
+                    job.updated_at = utc_now_iso()
                 self.db.save_job(job)
 
                 glossary_entries: list[GlossaryEntry] = []
@@ -1687,33 +2043,12 @@ class JobManager:
                     )
 
                 def _block_is_done(item: Block) -> bool:
-                    if item.status == BlockStatus.PROTECTED_SKIP:
-                        return True
-                    if item.status == BlockStatus.MANUALLY_EDITED and (
-                        target_block_ids is None or item.id not in target_block_ids
-                    ):
-                        return True
-                    item_is_mock_origin = bool(item.translation_is_mock) or str(
-                        item.translation_text or ""
-                    ).lstrip().startswith("[MOCK")
-                    if item.status == BlockStatus.FALLBACK_ORIGINAL and (
-                        (target_block_ids is not None and item.id not in target_block_ids)
-                        or (
-                            resume
-                            and not item.needs_retranslation
-                            and not (not translator.is_mock and item_is_mock_origin)
-                        )
-                    ):
-                        return True
-                    if (
-                        item.status == BlockStatus.TRANSLATED
-                        and item.translation_text
-                        and not item.needs_retranslation
-                        and not (not translator.is_mock and item_is_mock_origin)
-                        and (target_block_ids is None or item.id not in target_block_ids)
-                    ):
-                        return True
-                    return False
+                    return _is_block_translation_done(
+                        item,
+                        resume=resume,
+                        is_mock=translator.is_mock,
+                        target_block_ids=target_block_ids,
+                    )
 
                 page_total_counts: dict[int, int] = {}
                 page_done_ids: dict[int, set[str]] = {}
@@ -1755,15 +2090,12 @@ class JobManager:
 
                     # Skip blocks that are protected or already translated (unless targeted for partial re-translation)
                     if blk.status == BlockStatus.PROTECTED_SKIP:
-                        blk.translation_provenance = "protected_skip"
-                        blk.needs_retranslation = False
-                        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+                        _apply_reused_block_postprocessing(blk)
                         continue
                     if blk.status == BlockStatus.MANUALLY_EDITED and (
                         target_block_ids is None or blk.id not in target_block_ids
                     ):
-                        blk.translation_provenance = "manual_edit"
-                        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+                        _apply_reused_block_postprocessing(blk)
                         continue
                     blk_is_mock_origin = bool(blk.translation_is_mock) or str(
                         blk.translation_text or ""
@@ -1779,7 +2111,7 @@ class JobManager:
                             )
                         )
                     ):
-                        blk.translation_provenance = "fallback_original"
+                        _apply_reused_block_postprocessing(blk)
                         continue
                     if (
                         blk.status == BlockStatus.TRANSLATED
@@ -1788,8 +2120,7 @@ class JobManager:
                         and not (not translator.is_mock and blk_is_mock_origin)
                         and (target_block_ids is None or blk.id not in target_block_ids)
                     ):
-                        blk.translation_provenance = "reused_block"
-                        blk.warnings = _clear_transient_block_warnings(blk.warnings)
+                        _apply_reused_block_postprocessing(blk)
                         reused_existing_blocks += 1
                         hist_src, _ = _resolve_block_llm_input(blk, job.config)
                         history_window.append(
@@ -1860,7 +2191,12 @@ class JobManager:
                         )
                         history_window = history_window[-2:]
 
-                job.transition_to(JobState.VALIDATING, "Stage 9: 訳文および保護記号の整合性検証")
+                if job.state != JobState.VALIDATING:
+                    job.transition_to(JobState.VALIDATING, "Stage 9: 訳文および保護記号の整合性検証")
+
+            if not job.config.only_roundtrip_preservation and (
+                not skip_translation_stage or job.state == JobState.VALIDATING
+            ):
                 tracker.update(
                     "validating",
                     current=1,
@@ -1874,7 +2210,14 @@ class JobManager:
                 return job
 
             # Stage 10 - 13: Typesetting, Preservation Verification, Final Export, Report
-            job.transition_to(JobState.TYPESETTING, "Stage 10-12: 日本語再配置・数式保持検証・PDF出力")
+            if job.state == JobState.TRANSLATING:
+                job.transition_to(JobState.VALIDATING, "Stage 9: 訳文および保護記号の整合性検証")
+            if job.state != JobState.TYPESETTING:
+                job.transition_to(JobState.TYPESETTING, "Stage 10-12: 日本語再配置・数式保持検証・PDF出力")
+            else:
+                job.current_stage = "Stage 10-12: 日本語再配置・数式保持検証・PDF出力"
+                job.stage_code = JobState.TYPESETTING.value
+                job.updated_at = utc_now_iso()
             tracker.update(
                 "typesetting",
                 current=0,
@@ -2125,6 +2468,10 @@ class JobManager:
                 "manual_translation_blocks": manual_translation_blocks,
                 "protected_skip_blocks": protected_skip_blocks,
                 "fallback_original_blocks": fallback_original_blocks,
+                "translation_stage_skipped": bool(
+                    skip_translation_stage and not job.config.only_roundtrip_preservation
+                ),
+                "reused_from_previous_provenance": reused_from_previous_provenance,
             }
             if active_reg_for_verify is not None and not job.is_mock_run:
                 try:
