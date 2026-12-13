@@ -109,6 +109,7 @@ VALID_JOB_TRANSITIONS: dict[JobState, set[JobState]] = {
         JobState.INTERRUPTED,
     },
     JobState.TYPESETTING: {
+        JobState.TRANSLATING,
         JobState.COMPLETED,
         JobState.COMPLETED_WITH_WARNINGS,
         JobState.FAILED,

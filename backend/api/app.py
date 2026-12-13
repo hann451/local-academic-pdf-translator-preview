@@ -1500,35 +1500,22 @@ def create_app(
         _sec: None = Depends(verify_security_headers),
     ) -> Job:
         _validate_safe_id(job_id, "job_id")
-        job = mgr.db.get_job(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        if mgr.is_job_active(job_id) or mgr.has_active_document_operation(job.document_id):
-            raise HTTPException(
-                status_code=409,
-                detail=f"Document '{job.document_id}' / Job '{job_id}' is already running.",
-            )
         try:
-            mgr.validate_real_model_preflight(job.config)
+            return await anyio.to_thread.run_sync(
+                lambda: mgr.resume_job(
+                    job_id,
+                    background=background,
+                    validate_preflight=True,
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
         except ModelValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
-            if "ModelMismatchConflict" in str(exc):
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            raise
-
-        if background:
-            threading.Thread(
-                target=lambda: mgr.run_job(job_id, resume=True),
-                daemon=True,
-            ).start()
-            return mgr.db.get_job(job_id) or job
-
-        try:
-            return await anyio.to_thread.run_sync(lambda: mgr.run_job(job_id, resume=True))
-        except RuntimeError as exc:
-            if "JobConflict" in str(exc):
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            msg = str(exc)
+            if "JobConflict" in msg or "ModelMismatchConflict" in msg:
+                raise HTTPException(status_code=409, detail=msg) from exc
             raise
 
     @app.post("/api/jobs/{job_id}/retranslate-blocks", response_model=Job)
