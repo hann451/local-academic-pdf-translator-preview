@@ -61,12 +61,9 @@ def _make_densepose_p3_block16_pdf(pdf_path: Path) -> Document:
 
     # Block 2 (Target block-16 reproduction): [318, 357, 560, 433]
     # Use cambria.ttc if available to write real U+1D400..U+1D7FF math spans in original PDF
-    cambria_path = Path(r"C:\Windows\Fonts\cambria.ttc")
-    if cambria_path.exists():
-        page.insert_font(fontname="F_ORIG_MATH", fontfile=str(cambria_path))
-        mfont = "F_ORIG_MATH"
-    else:
-        mfont = "tiit"
+    stix_path = Path(__file__).parent.parent / "fixtures" / "fonts" / "STIXTwoMath-Regular.otf"
+    page.insert_font(fontname="F_ORIG_MATH", fontfile=str(stix_path))
+    mfont = "F_ORIG_MATH"
 
     page.insert_text(
         pymupdf.Point(318, 366),
