@@ -16,6 +16,12 @@ import {
 } from "../types/api";
 import { buildSuggestedArtifactFilename } from "../utils/artifactFilename";
 import { backendToViewportBbox } from "../utils/coordinates";
+import {
+  computeDisplayPercent,
+  formatClockHm,
+  formatEstimatedCompletionTime,
+  formatJobStateBadgeText,
+} from "../utils/jobStatusText";
 import { validateManualEditClientSide } from "../utils/manualEditValidator";
 import { displayPageToIndex0 } from "../utils/pageRange";
 import { PdfPageCanvas } from "./PdfPageCanvas";
@@ -32,6 +38,9 @@ export interface Screen3Props {
   isResuming: boolean;
   isRetypesetting: boolean;
   isRetranslatingBlock: boolean;
+  jobActionError?: string | null;
+  isPollDisconnected?: boolean;
+  lastPollUpdatedAtMs?: number | null;
   retypesetMessage: string | null;
   retypesetError: string | null;
   onCancelJob: () => Promise<void>;
@@ -98,38 +107,6 @@ function formatDurationJa(seconds: number | null | undefined): string {
     return `${m}分 ${String(s).padStart(2, "0")}秒`;
   }
   return `${s}秒`;
-}
-
-function computeDisplayPercent(job: Job): number {
-  if (job.state === "completed" || job.state === "completed_with_warnings") {
-    return 100;
-  }
-  if (
-    typeof job.progress_percent === "number" &&
-    Number.isFinite(job.progress_percent) &&
-    job.progress_percent > 0
-  ) {
-    return Math.max(0, Math.min(100, Math.round(job.progress_percent)));
-  }
-  if (job.total_blocks > 0 && job.processed_blocks > 0 && job.state === "translating") {
-    return Math.min(75, Math.max(8, Math.round(8 + (67 * job.processed_blocks) / job.total_blocks)));
-  }
-  switch (job.state) {
-    case "preflight":
-      return 2;
-    case "parsing":
-      return 5;
-    case "awaiting_review":
-      return 8;
-    case "translating":
-      return 8;
-    case "validating":
-      return 76;
-    case "typesetting":
-      return 82;
-    default:
-      return 0;
-  }
 }
 
 function getMilestoneStepStatus(
@@ -339,6 +316,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   isResuming,
   isRetypesetting,
   isRetranslatingBlock,
+  jobActionError = null,
+  isPollDisconnected = false,
+  lastPollUpdatedAtMs = null,
   retypesetMessage,
   retypesetError,
   onCancelJob,
@@ -535,6 +515,15 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
       ? "停止済み"
       : "中断中";
   const activityLine = derivePlainActivityLine(job);
+  const estimatedCompletionText =
+    isJobRunning && !isPollDisconnected
+      ? formatEstimatedCompletionTime(smoothedEtaSeconds, nowMs)
+      : null;
+  const parsedJobUpdatedAt = Date.parse(job.updated_at);
+  const lastUpdatedHm = formatClockHm(
+    lastPollUpdatedAtMs ??
+      (Number.isFinite(parsedJobUpdatedAt) ? parsedJobUpdatedAt : null)
+  );
 
   const pageMeta = document.pages.find((p) => p.page_index === currentPageIndex0) || {
     width_pt: 595,
@@ -597,14 +586,18 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               className={`badge ${
                 job.state === "completed"
                   ? "badge-success"
-                  : job.state === "completed_with_warnings"
+                  : job.state === "completed_with_warnings" ||
+                    job.state === "interrupted" ||
+                    job.state === "awaiting_review"
                   ? "badge-warning"
                   : job.state === "failed"
                   ? "badge-error"
+                  : job.state === "canceled"
+                  ? "badge-neutral"
                   : "badge-info"
               }`}
             >
-              状態: {job.state} ({job.current_stage})
+              {formatJobStateBadgeText(job)}
             </span>
 
             <span
@@ -653,17 +646,30 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           <div className="hero-kpi-pair">
             <div className="hero-eta-block" data-testid="job-eta">
               <span className="hero-kpi-label">
-                {isCompleted ? "ステータス" : "残り時間の目安"}
+                {isCompleted
+                  ? "ステータス"
+                  : isPollDisconnected
+                  ? "残り時間の目安（最終値）"
+                  : "残り時間の目安"}
               </span>
               <strong className={`hero-eta-value${isCompleted ? " is-done" : ""}`}>
                 {etaText}
               </strong>
             </div>
 
+            {estimatedCompletionText && (
+              <div className="hero-completion-block" data-testid="job-completion-time">
+                <span className="hero-kpi-label">完了予定時刻</span>
+                <div className="hero-completion-value">{estimatedCompletionText}</div>
+              </div>
+            )}
+
             <span className="hero-kpi-divider" aria-hidden="true" />
 
             <div className="hero-percent-block">
-              <span className="hero-kpi-label">進捗</span>
+              <span className="hero-kpi-label">
+                {isPollDisconnected ? "進捗（最終値）" : "進捗"}
+              </span>
               <div className="hero-percent" data-testid="job-progress-percent">
                 {displayPercent}%
               </div>
@@ -707,7 +713,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           aria-valuemax={100}
         >
           <div
-            className={`progress-bar-fill${isCompleted ? " is-done" : ""}`}
+            className={`progress-bar-fill${
+              isCompleted ? " is-done" : isPollDisconnected ? " is-stale" : ""
+            }`}
             style={{ width: `${displayPercent}%` }}
           />
         </div>
@@ -762,6 +770,28 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             </div>
           );
         })()}
+
+        {jobActionError && (
+          <div
+            role="alert"
+            data-testid="job-action-error-banner"
+            className="alert alert-error hero-alert"
+          >
+            <strong>操作エラー:</strong> {jobActionError}
+          </div>
+        )}
+
+        {isPollDisconnected && (
+          <div
+            role="alert"
+            data-testid="poll-disconnected-banner"
+            className="alert alert-warning hero-alert"
+          >
+            サーバーと通信できません
+            {lastUpdatedHm ? `（最終更新 ${lastUpdatedHm}）` : ""}
+            。『起動する』から再起動すると、続きから再開できます。
+          </div>
+        )}
 
         {(job.error_message || job.state === "interrupted" || job.state === "failed") && (() => {
           const isConnectionError = isInferenceConnectionError(job);
@@ -822,6 +852,15 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               {job.stage_detail || job.current_stage}
             </div>
             <div className="text-mono text-meta">ジョブID: {job.id}</div>
+          </div>
+          <div
+            data-testid="job-internal-state"
+            className="text-mono text-meta"
+            style={{ marginBottom: "var(--space-2)" }}
+          >
+            内部状態: state={job.state}
+            {job.stage_code ? ` / stage_code=${job.stage_code}` : ""}
+            {job.current_stage ? ` / current_stage=${job.current_stage}` : ""}
           </div>
           <div className="stat-strip" style={{ marginBottom: "var(--space-3)" }}>
             <span className="stat-chip" data-testid="job-progress-counts">

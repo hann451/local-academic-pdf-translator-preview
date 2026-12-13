@@ -81,6 +81,12 @@ import type {
   ValidationIssue,
 } from "./types/api";
 import type { BBox4 } from "./utils/coordinates";
+import {
+  DEFAULT_DOCUMENT_TITLE,
+  formatDocumentTitle,
+  formatJobActionError,
+  getExpectedJobModelLabel,
+} from "./utils/jobStatusText";
 
 export type ScreenId = "screen1" | "screen2" | "screen3" | "screen4";
 
@@ -165,6 +171,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [isResumingJob, setIsResumingJob] = useState<boolean>(false);
   const [isRetypesetting, setIsRetypesetting] = useState<boolean>(false);
   const [isRetranslatingBlock, setIsRetranslatingBlock] = useState<boolean>(false);
+  const [jobActionError, setJobActionError] = useState<string | null>(null);
+  const [isPollDisconnected, setIsPollDisconnected] = useState<boolean>(false);
+  const [lastPollUpdatedAtMs, setLastPollUpdatedAtMs] = useState<number | null>(null);
+  const pollFailureCountRef = useRef<number>(0);
   const [retypesetMessage, setRetypesetMessage] = useState<string | null>(null);
   const [retypesetError, setRetypesetError] = useState<string | null>(null);
 
@@ -363,7 +373,11 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
 
   // Poll while currentJob is in an active running state (lightweight job status every 800ms)
   useEffect(() => {
-    if (!currentJob || !currentDocument) return;
+    if (!currentJob || !currentDocument) {
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      return;
+    }
     const activeStates = new Set([
       "created",
       "preflight",
@@ -372,35 +386,84 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       "validating",
       "typesetting",
     ]);
-    if (!activeStates.has(currentJob.state)) return;
+    if (!activeStates.has(currentJob.state)) {
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      return;
+    }
 
     let tickCount = 0;
+    let cancelled = false;
+    let activeController: AbortController | null = null;
     const prevState = currentJob.state;
     const timer = window.setInterval(async () => {
       if (pollInFlightRef.current) return;
       pollInFlightRef.current = true;
       tickCount += 1;
+      const controller = new AbortController();
+      activeController = controller;
+      const timeoutId = window.setTimeout(() => {
+        controller.abort(
+          new DOMException("Polling request timed out", "TimeoutError")
+        );
+      }, 5000);
       try {
-        const updatedJob = await fetchJob(currentJob.id);
+        const updatedJob = await fetchJob(currentJob.id, {
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        pollFailureCountRef.current = 0;
+        setIsPollDisconnected(false);
+        setLastPollUpdatedAtMs(Date.now());
         setCurrentJob(updatedJob);
         const stateChanged = updatedJob.state !== prevState;
         const leftRunning = !activeStates.has(updatedJob.state);
         if (stateChanged || leftRunning || tickCount % 6 === 0) {
           const refreshed = await refreshJobDetails(currentJob.id, currentDocument.id);
+          if (cancelled) return;
           maybeRefreshModelsAfterRealJob(refreshed);
         }
       } catch {
-        // ignore transient poll error
+        if (cancelled) return;
+        pollFailureCountRef.current += 1;
+        if (pollFailureCountRef.current > 5) {
+          setIsPollDisconnected(true);
+        }
       } finally {
-        pollInFlightRef.current = false;
+        window.clearTimeout(timeoutId);
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled) {
+          pollInFlightRef.current = false;
+        }
       }
     }, 800);
 
     return () => {
+      cancelled = true;
       window.clearInterval(timer);
+      activeController?.abort();
       pollInFlightRef.current = false;
     };
   }, [currentJob?.id, currentJob?.state, currentDocument?.id, refreshJobDetails, maybeRefreshModelsAfterRealJob]);
+
+  // Keep browser tab title synced with job progress even when viewing other screens
+  useEffect(() => {
+    document.title = formatDocumentTitle(currentJob);
+  }, [
+    currentJob?.id,
+    currentJob?.state,
+    currentJob?.progress_percent,
+    currentJob?.processed_blocks,
+    currentJob?.total_blocks,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      document.title = DEFAULT_DOCUMENT_TITLE;
+    };
+  }, []);
 
   const syncScreen2Data = useCallback(
     async (docId: string, options?: { forceDiscardUnsaved?: boolean }) => {
@@ -470,6 +533,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       const doc = await uploadPdfDocument(file);
       setCurrentDocument(doc);
       setCurrentJob(null);
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      setLastPollUpdatedAtMs(null);
+      setJobActionError(null);
       loadedMonoPdfKeyRef.current = null;
       setTranslatedPdfBytes(null);
       setIssues([]);
@@ -518,6 +585,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     if (!currentDocument) return;
     setIsStartingJob(true);
     setJobStartError(null);
+    setJobActionError(null);
     setRetypesetMessage(null);
     setRetypesetError(null);
     try {
@@ -539,6 +607,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         runJobsInBackground
       );
       loadedMonoPdfKeyRef.current = null;
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(job);
       const refreshedJob = await refreshJobDetails(job.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
@@ -737,10 +808,16 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const handleCancelJob = async () => {
     if (!currentJob || !currentDocument) return;
     setIsCancelingJob(true);
+    setJobActionError(null);
     try {
       const updated = await cancelTranslationJob(currentJob.id);
       setCurrentJob(updated);
+      setLastPollUpdatedAtMs(Date.now());
       await refreshJobDetails(currentJob.id, currentDocument.id);
+    } catch (err) {
+      setJobActionError(
+        formatJobActionError("cancel", err, getExpectedJobModelLabel(currentJob))
+      );
     } finally {
       setIsCancelingJob(false);
     }
@@ -749,14 +826,22 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const handleResumeJob = async () => {
     if (!currentJob || !currentDocument) return;
     setIsResumingJob(true);
+    setJobActionError(null);
     try {
       const resumed = await resumeTranslationJob(
         currentJob.id,
         runJobsInBackground
       );
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(resumed);
       const refreshedJob = await refreshJobDetails(currentJob.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
+    } catch (err) {
+      setJobActionError(
+        formatJobActionError("resume", err, getExpectedJobModelLabel(currentJob))
+      );
     } finally {
       setIsResumingJob(false);
     }
@@ -787,12 +872,20 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const handleRetranslateBlock = async (blockId: string) => {
     if (!currentJob || !currentDocument) return;
     setIsRetranslatingBlock(true);
+    setJobActionError(null);
     try {
       const job = await retranslateSpecificBlocks(currentJob.id, [blockId]);
       loadedMonoPdfKeyRef.current = null;
+      pollFailureCountRef.current = 0;
+      setIsPollDisconnected(false);
+      setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(job);
       const refreshedJob = await refreshJobDetails(job.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
+    } catch (err) {
+      setJobActionError(
+        formatJobActionError("retranslate", err, getExpectedJobModelLabel(currentJob))
+      );
     } finally {
       setIsRetranslatingBlock(false);
     }
@@ -1313,6 +1406,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             isResuming={isResumingJob}
             isRetypesetting={isRetypesetting}
             isRetranslatingBlock={isRetranslatingBlock}
+            jobActionError={jobActionError}
+            isPollDisconnected={isPollDisconnected}
+            lastPollUpdatedAtMs={lastPollUpdatedAtMs}
             retypesetMessage={retypesetMessage}
             retypesetError={retypesetError}
             onCancelJob={handleCancelJob}

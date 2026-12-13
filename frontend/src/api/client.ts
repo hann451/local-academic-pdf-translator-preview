@@ -89,7 +89,10 @@ async function parseErrorDetail(resp: Response): Promise<string> {
   return resp.statusText || `HTTP ${resp.status}`;
 }
 
-export async function ensureSessionToken(reissue: boolean = false): Promise<string> {
+export async function ensureSessionToken(
+  reissue: boolean = false,
+  signal?: AbortSignal
+): Promise<string> {
   if (inMemorySessionToken && !reissue) {
     return inMemorySessionToken;
   }
@@ -97,6 +100,7 @@ export async function ensureSessionToken(reissue: boolean = false): Promise<stri
   const resp = await fetch(url, {
     method: "GET",
     headers: { Accept: "application/json" },
+    signal,
   });
   if (!resp.ok) {
     throw new ApiHttpError(resp.status, await parseErrorDetail(resp));
@@ -143,7 +147,7 @@ async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const token = await ensureSessionToken();
+  const token = await ensureSessionToken(false, options.signal ?? undefined);
   const headers = new Headers(options.headers || {});
   headers.set("X-PaperBridge-Token", token);
   if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -459,8 +463,14 @@ export async function startTranslationJob(
   );
 }
 
-export async function fetchJob(jobId: string): Promise<Job> {
-  return apiRequest<Job>(`/api/jobs/${encodeURIComponent(jobId)}`);
+export async function fetchJob(
+  jobId: string,
+  options?: { signal?: AbortSignal }
+): Promise<Job> {
+  return apiRequest<Job>(
+    `/api/jobs/${encodeURIComponent(jobId)}`,
+    options?.signal ? { signal: options.signal } : undefined
+  );
 }
 
 export async function cancelTranslationJob(jobId: string): Promise<Job> {
