@@ -7,6 +7,8 @@ Enforces local loopback defaults and security limits.
 from __future__ import annotations
 
 import ipaddress
+import logging
+import math
 import os
 import re
 import sys
@@ -17,6 +19,42 @@ from urllib.parse import urlparse
 
 _BRACKETED_IPV6_RE = re.compile(r"^\[([^\]]+)\]$")
 _BRACKETED_IPV6_PORT_RE = re.compile(r"^\[([^\]]+)\]:(\d+)$")
+_logger = logging.getLogger(__name__)
+DEFAULT_INFERENCE_TIMEOUT_SEC: float = 1800.0
+
+
+def load_inference_timeout_sec(raw: str | None = None) -> float:
+    """Parse inference timeout seconds from raw string or PAPERBRIDGE_INFERENCE_TIMEOUT_SEC."""
+    value_str = os.environ.get("PAPERBRIDGE_INFERENCE_TIMEOUT_SEC") if raw is None else raw
+    if value_str is None:
+        return DEFAULT_INFERENCE_TIMEOUT_SEC
+    if not isinstance(value_str, str):
+        _logger.warning(
+            "Invalid PAPERBRIDGE_INFERENCE_TIMEOUT_SEC=%r; falling back to %.1f",
+            value_str,
+            DEFAULT_INFERENCE_TIMEOUT_SEC,
+        )
+        return DEFAULT_INFERENCE_TIMEOUT_SEC
+    stripped = value_str.strip()
+    if not stripped:
+        return DEFAULT_INFERENCE_TIMEOUT_SEC
+    try:
+        parsed = float(stripped)
+    except ValueError:
+        _logger.warning(
+            "Invalid PAPERBRIDGE_INFERENCE_TIMEOUT_SEC=%r; falling back to %.1f",
+            value_str,
+            DEFAULT_INFERENCE_TIMEOUT_SEC,
+        )
+        return DEFAULT_INFERENCE_TIMEOUT_SEC
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        _logger.warning(
+            "Non-positive or non-finite PAPERBRIDGE_INFERENCE_TIMEOUT_SEC=%r; falling back to %.1f",
+            value_str,
+            DEFAULT_INFERENCE_TIMEOUT_SEC,
+        )
+        return DEFAULT_INFERENCE_TIMEOUT_SEC
+    return parsed
 
 
 def _is_ipv6_address(value: str) -> bool:
@@ -354,6 +392,7 @@ class AppConfig:
             os.environ.get("PAPERBRIDGE_JOB_TIMEOUT_SEC", "3600")
         )
     )
+    inference_timeout_sec: float = field(default_factory=load_inference_timeout_sec)
     allowed_origins: list[str] = field(
         default_factory=lambda: [
             "http://127.0.0.1:5173",

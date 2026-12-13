@@ -1363,6 +1363,7 @@ class JobManager:
             quantization=cfg.quantization,
             prompt_version=cat_m.prompt_version if cat_m else None,
             stop_tokens=cat_m.stop_tokens if cat_m else None,
+            timeout_sec=self.config.inference_timeout_sec,
         )
         return adapter
 

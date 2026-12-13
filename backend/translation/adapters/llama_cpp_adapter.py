@@ -63,7 +63,13 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
-        return httpx.Client(timeout=self.timeout_sec)
+        timeout = httpx.Timeout(
+            connect=min(10.0, self.timeout_sec),
+            read=self.timeout_sec,
+            write=min(60.0, self.timeout_sec),
+            pool=min(10.0, self.timeout_sec),
+        )
+        return httpx.Client(timeout=timeout)
 
     def check_health(self) -> dict[str, str | bool | None]:
         """Distinguish between server unreachable, model not found, model loading failure, and ready."""
