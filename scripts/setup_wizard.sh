@@ -230,6 +230,10 @@ if [ "${FORCE_TOOLS}" -eq 1 ] || [ ! -x "${NODE_EXE}" ]; then
 fi
 log "Node: $("${NODE_EXE}" --version)"
 
+# npm lifecycle scripts (esbuild postinstall etc.) invoke bare `node`,
+# so the bundled Node must be on PATH, not only referenced by absolute path.
+export PATH="${NODE_DIR}/bin:${PATH}"
+
 # ---------------------------------------------------------------- frontend ---
 export npm_config_cache="${RUNTIME_TOOLS}/npm-cache"
 LOCK_HASH="$(sha256_of "${FRONTEND_DIR}/package-lock.json")"
