@@ -246,22 +246,35 @@ def test_inspect_process_posix_macos_ps_and_unreadable_fallback(
 def test_sanitize_no_proxy_env_handles_ipv6_brackets_ports_cidrs_and_httpx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(
-        "NO_PROXY",
-        "localhost, [::1], [::1]:8000, [::1]/128, ::1/128, 127.0.0.1, 10.0.0.0/8, [], , .corp.local",
-    )
-    monkeypatch.setenv("no_proxy", "[fe80::1],[::1]:9000,[fc00::]/7,[::1]:abc,[::1]:8000/128")
+    # Windows env vars are case-insensitive: NO_PROXY and no_proxy are the
+    # same variable there, so the two cases must run sequentially with only
+    # one of them set at a time (setting both would overwrite on Windows).
+    cases = [
+        (
+            "NO_PROXY",
+            "localhost, [::1], [::1]:8000, [::1]/128, ::1/128, 127.0.0.1, 10.0.0.0/8, [], , .corp.local",
+            "localhost,::1,all://[::1]:8000,127.0.0.1,10.0.0.0/8,.corp.local",
+        ),
+        (
+            "no_proxy",
+            "[fe80::1],[::1]:9000,[fc00::]/7,[::1]:abc,[::1]:8000/128",
+            # Malformed bracketed forms ([ipv6]:<bad port>, [ipv6]:<port>/<cidr>)
+            # must be dropped, not passed through to httpx.
+            "fe80::1,all://[::1]:9000",
+        ),
+    ]
+    for var, raw, expected in cases:
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setenv(var, raw)
 
-    sanitize_no_proxy_env()
+        sanitize_no_proxy_env()
 
-    assert os.environ["NO_PROXY"] == "localhost,::1,all://[::1]:8000,127.0.0.1,10.0.0.0/8,.corp.local"
-    # Malformed bracketed forms ([ipv6]:<bad port>, [ipv6]:<port>/<cidr>)
-    # must be dropped, not passed through to httpx.
-    assert os.environ["no_proxy"] == "fe80::1,all://[::1]:9000"
+        assert os.environ[var] == expected
 
-    # Confirm httpx accepts the sanitized NO_PROXY without raising InvalidURL
-    with httpx.Client() as client:
-        assert client is not None
+        # Confirm httpx accepts the sanitized value without raising InvalidURL
+        with httpx.Client() as client:
+            assert client is not None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX recursive font search priority check")
