@@ -673,6 +673,10 @@ def test_unit_c_inter_span_space_recovery() -> None:
 # ==============================================================================
 # Unit D: Structured Inline Math (Superscripts, Subscripts, Hats, Radical Overbar)
 # ==============================================================================
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_unit_d_superscript_and_radical_overbar_extraction_and_rendering(tmp_path: Path) -> None:
     """Section 5: Verify that `extract_inline_math_spans` and `typeset_and_export` preserve:
     1. Superscripts (`𝑎2`, `𝑏2`) at smaller font size (`0.78 * fitted_size`) and elevated `origin_y`.
@@ -754,6 +758,10 @@ def test_unit_d_superscript_and_radical_overbar_extraction_and_rendering(tmp_pat
     out_pdf.close()
 
 
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_unit_d_circumflex_hat_and_subscript_positioning(tmp_path: Path) -> None:
     """Section 5: Verify that circumflex hats (`ˆ𝜙𝑓`, `ˆ𝑖𝑝`, `ˆ𝑀`) are centered over the base
     character and raised vertically, and subscripts (`𝑓`, `𝑐𝑙𝑠`, `𝑑𝑝`) are rendered at smaller
@@ -849,6 +857,10 @@ def test_unit_d_non_radical_lines_and_plain_text_not_misclassified() -> None:
 # ==============================================================================
 # Unit E: Compatibility with Saved Jobs (`retypeset`), Manual Edits, and New Jobs
 # ==============================================================================
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_unit_e_saved_job_retypeset_and_manual_edit_compatibility(tmp_path: Path) -> None:
     """Section 7 (Path ②): Verify that an already-saved job block from the database
     (which has legacy 4-item `protected_items`, empty `inline_math_spans=[]`, and either
@@ -928,6 +940,10 @@ def test_unit_e_saved_job_retypeset_and_manual_edit_compatibility(tmp_path: Path
         assert token in txt
 
 
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_unit_e_new_job_parse_and_typeset_end_to_end(tmp_path: Path) -> None:
     """Section 7 (Path ①): Verify that extracting blocks from a new PDF populates
     recovered inter-span spaces, full inline math masking (`{v1}..{v7}`), and
@@ -2104,6 +2120,10 @@ def test_review_item5_overbar_whiteout_preserves_adjacent_protected_objects(tmp_
     assert has_dark_pixel, "Overbar whiteout painted white over protected graphic inside protected bbox"
 
 
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_fix_a_japanese_following_subscript_and_superscript_not_suppressed(tmp_path: Path) -> None:
     """Issue A: Directly following Japanese particles/words must NOT suppress inline math
     subscripts, superscripts, or hats, while partial matches before ASCII/math/Greek
@@ -2817,6 +2837,10 @@ def test_compound_subscript_grouping_masking_and_rendering(tmp_path: Path) -> No
             assert l1["origin"][1] > same_line_normals[0]["origin"][1] + 1.0
 
 
+@pytest.mark.skipif(
+    not Path(r"C:\Windows\Fonts\cambria.ttc").exists(),
+    reason="Requires Windows Cambria Math/Regular font (cambria.ttc) for real math glyph rendering verification",
+)
 def test_stopword_colliding_subscript_variables_masked_by_occurrence_and_rendered(
     tmp_path: Path,
 ) -> None:
