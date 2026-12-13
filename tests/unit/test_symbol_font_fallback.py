@@ -658,7 +658,9 @@ def test_disallowed_chars_trigger_fallback_even_with_dejavu_symbol_font(tmp_path
 
     for label, bad_text in [
         ("fffd", "破損文字 \ufffd を含む。"),
-        ("cf_zwsp", "不可視制御 \u200b を含む。"),
+        # Cf (e.g. U+200B) is only rejected via the symbol tier (unit-tested
+        # above); a JA font with a real glyph for it (Windows YuGoth) renders
+        # it as before, so it is not a fallback case here.
         ("pua", "外字 \ue000 を含む。"),
         ("vs", "異体字 A\ufe05 を含む。"),
     ]:
