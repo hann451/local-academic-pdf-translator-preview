@@ -2,7 +2,7 @@
  * Screen 4: Glossary Management (CRUD + TSV/CSV/JSON Import Preview) & Dynamic System Diagnostics (Section 8 & 9).
  */
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   Glossary,
   GlossaryEntry,
@@ -16,6 +16,7 @@ import type {
   SystemUpdateApplyResponse,
   SystemUpdateCheckResponse,
 } from "../types/api";
+import { decodeTextFile, type DetectedTextEncoding } from "../utils/fileDecoder";
 import { parseGlossaryInput, type GlossaryParseReport } from "../utils/glossaryParser";
 import { ModelLicenseNotice, resolveActiveCatalogModel } from "./ModelLicenseNotice";
 import {
@@ -74,6 +75,14 @@ function formatElapsedMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+const ALLOWED_GLOSSARY_IMPORT_EXTENSIONS = ["csv", "tsv", "txt", "json"];
+
+/** True only for drags that carry files (not plain text / links). */
+function dataTransferHasFiles(dt: DataTransfer | null | undefined): boolean {
+  if (!dt || !dt.types) return false;
+  return Array.from(dt.types).includes("Files");
+}
+
 export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   glossaries,
   diagnostics,
@@ -129,6 +138,11 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   const [importRawText, setImportRawText] = useState<string>("");
   const [importFormat, setImportFormat] = useState<"auto" | "tsv" | "csv" | "json">("auto");
   const [importPreview, setImportPreview] = useState<GlossaryParseReport | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isImportDragging, setIsImportDragging] = useState<boolean>(false);
+  const importDragDepthRef = useRef<number>(0);
+  const [importFileNotice, setImportFileNotice] = useState<string | null>(null);
+  const [importFileError, setImportFileError] = useState<string | null>(null);
 
   const [glossaryMessage, setGlossaryMessage] = useState<string | null>(null);
   const [glossaryError, setGlossaryError] = useState<string | null>(null);
@@ -166,6 +180,100 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   // Display slice for fast rendering even with 1,200+ entries
   const visibleEntries = useMemo(() => filteredEntries.slice(0, 200), [filteredEntries]);
 
+  const MAX_GLOSSARY_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+
+  // Prevent the browser from navigating to a file dropped outside the dropzone
+  // while this screen is shown. Only file drags are affected; text D&D stays native.
+  useEffect(() => {
+    const preventFileDropNavigation = (ev: DragEvent) => {
+      if (dataTransferHasFiles(ev.dataTransfer)) {
+        ev.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", preventFileDropNavigation);
+    window.addEventListener("drop", preventFileDropNavigation);
+    return () => {
+      window.removeEventListener("dragover", preventFileDropNavigation);
+      window.removeEventListener("drop", preventFileDropNavigation);
+    };
+  }, []);
+
+  const formatEncodingLabel = (encoding: DetectedTextEncoding): string => {
+    switch (encoding) {
+      case "utf-8-bom":
+        return "UTF-8 (BOM付き)";
+      case "utf-16le":
+        return "UTF-16 LE (Unicode テキスト)";
+      case "utf-16be":
+        return "UTF-16 BE";
+      case "shift_jis":
+        return "Shift_JIS";
+      default:
+        return "UTF-8";
+    }
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    const fileCount = fileList.length;
+
+    setImportFileError(null);
+    setImportFileNotice(null);
+
+    if (file.size > MAX_GLOSSARY_IMPORT_FILE_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      setImportFileError(
+        `ファイルサイズが上限（5MB）を超えています（${file.name}: ${sizeMb}MB）。`
+      );
+      return;
+    }
+
+    const extMatch = /\.([^.]+)$/.exec(file.name);
+    const ext = extMatch ? extMatch[1].toLowerCase() : "";
+    if (!ALLOWED_GLOSSARY_IMPORT_EXTENSIONS.includes(ext)) {
+      if (ext === "xlsx" || ext === "xls" || ext === "xlsm") {
+        setImportFileError(
+          `Excel ファイル（${file.name}）は直接読み込めません。Excel で「CSV UTF-8（コンマ区切り）」または「Unicode テキスト」形式で保存し直してから読み込んでください。`
+        );
+      } else {
+        setImportFileError(
+          `対応していないファイル形式です（${file.name}）。.csv / .tsv / .txt / .json のファイルを指定してください。`
+        );
+      }
+      return;
+    }
+
+    try {
+      const decoded = await decodeTextFile(file);
+      if (decoded.text.length === 0) {
+        setImportFileError(`空のファイルです（${file.name}）。`);
+        return;
+      }
+      if (decoded.text.includes("\u0000")) {
+        setImportFileError(
+          `${file.name} はテキストファイルとして読み込めませんでした（バイナリデータを含んでいます）。CSV / TSV / JSON 形式で保存し直してください。`
+        );
+        return;
+      }
+      setImportRawText(decoded.text);
+      setImportPreview(null);
+      const encodingLabel = formatEncodingLabel(decoded.encoding);
+      const baseNotice = `${file.name} を ${encodingLabel} として読み込みました。内容を確認して「検査・プレビュー」を実行してください。`;
+      setImportFileNotice(
+        fileCount > 1
+          ? `${fileCount}件のファイルが指定されたため、先頭の ${baseNotice}`
+          : baseNotice
+      );
+    } catch (err) {
+      setImportFileError(
+        err instanceof Error
+          ? `ファイルの読み込みに失敗しました: ${err.message}`
+          : "ファイルの読み込みに失敗しました。"
+      );
+    }
+  };
+
   const handlePreviewImport = () => {
     const report = parseGlossaryInput(importRawText, importFormat);
     setImportPreview(report);
@@ -186,6 +294,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
       `プレビュー済みの ${importPreview.entries.length} 件を編集リストへ取り込みました（現在合計 ${merged.length} 語）。「用語集を保存」で確定してください。`
     );
     setImportPreview(null);
+    setImportFileNotice(null);
   };
 
   const handleAddSingleEntry = () => {
@@ -806,17 +915,104 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 <option value="json">JSON ([&#123;source, target&#125;])</option>
               </select>
             </div>
-            <textarea
-              data-testid="glossary-import-textarea"
-              className="form-input"
-              rows={5}
-              placeholder={
-                '例 (TSV):\nstochastic gradient descent\t確率的勾配降下法\t最適化\n' +
-                '例 (CSV):\n"channel state information",チャネル状態情報,通信\nempirical risk,経験リスク'
-              }
-              value={importRawText}
-              onChange={(ev) => setImportRawText(ev.target.value)}
-            />
+            <div
+              data-testid="glossary-import-dropzone"
+              className={`dropzone-compact${isImportDragging ? " is-dragging" : ""}`}
+              onDragEnter={(ev) => {
+                if (!dataTransferHasFiles(ev.dataTransfer)) return;
+                ev.preventDefault();
+                importDragDepthRef.current += 1;
+                setIsImportDragging(true);
+              }}
+              onDragOver={(ev) => {
+                // Plain text drags fall through to the textarea's native behaviour.
+                if (!dataTransferHasFiles(ev.dataTransfer)) return;
+                ev.preventDefault();
+                ev.dataTransfer.dropEffect = "copy";
+              }}
+              onDragLeave={(ev) => {
+                if (!dataTransferHasFiles(ev.dataTransfer)) return;
+                importDragDepthRef.current = Math.max(0, importDragDepthRef.current - 1);
+                if (importDragDepthRef.current === 0) {
+                  setIsImportDragging(false);
+                }
+              }}
+              onDrop={(ev) => {
+                const files = ev.dataTransfer?.files ?? null;
+                if (!files || files.length === 0) return;
+                ev.preventDefault();
+                importDragDepthRef.current = 0;
+                setIsImportDragging(false);
+                void handleImportFiles(files);
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "var(--space-2)",
+                }}
+              >
+                <input
+                  ref={importFileInputRef}
+                  type="file"
+                  accept=".csv,.tsv,.txt,.json"
+                  data-testid="glossary-import-file-input"
+                  style={{ display: "none" }}
+                  onChange={(ev) => {
+                    void handleImportFiles(ev.target.files);
+                    ev.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  data-testid="glossary-import-file-btn"
+                  onClick={() => importFileInputRef.current?.click()}
+                >
+                  📁 ファイルを選択
+                </button>
+                <span className="text-meta">
+                  CSV / TSV / JSON / TXT をここにドロップ、または選択（UTF-8 / UTF-16 / Shift_JIS 自動判定・5MBまで。Excel は CSV で保存し直してください）
+                </span>
+              </div>
+              <textarea
+                data-testid="glossary-import-textarea"
+                className="form-input"
+                rows={5}
+                placeholder={
+                  '例 (TSV):\nstochastic gradient descent\t確率的勾配降下法\t最適化\n' +
+                  '例 (CSV):\n"channel state information",チャネル状態情報,通信\nempirical risk,経験リスク'
+                }
+                value={importRawText}
+                onChange={(ev) => {
+                  setImportRawText(ev.target.value);
+                  setImportFileNotice(null);
+                  setImportFileError(null);
+                }}
+              />
+            </div>
+
+            {importFileNotice && (
+              <div
+                data-testid="glossary-import-file-notice"
+                className="alert alert-info"
+                style={{ marginTop: "var(--space-2)", fontSize: "var(--text-meta)" }}
+              >
+                {importFileNotice}
+              </div>
+            )}
+            {importFileError && (
+              <div
+                role="alert"
+                data-testid="glossary-import-file-error"
+                className="alert alert-error"
+                style={{ marginTop: "var(--space-2)", fontSize: "var(--text-meta)" }}
+              >
+                {importFileError}
+              </div>
+            )}
             <div style={{ display: "flex", gap: "var(--space-2)", marginTop: "var(--space-2)" }}>
               <button
                 type="button"

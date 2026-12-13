@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Screen1HomePreflight } from "../components/Screen1HomePreflight";
 import { Screen2ProtectionEditor } from "../components/Screen2ProtectionEditor";
 import { Screen3ProgressReview } from "../components/Screen3ProgressReview";
@@ -1251,5 +1251,212 @@ describe("Screen 4: Glossary CRUD, TSV Import Preview & Dynamic Diagnostics (Sec
 
     expect(screen.getByTestId("diag-llama-status")).toHaveTextContent("未確認 (not_probed");
     expect(screen.getByTestId("diag-model-server-match")).toHaveTextContent("未確認 (not_probed)");
+  });
+
+  it("imports Shift_JIS CSV via file input and dropzone, rejects >5MB files, and notes multi-file drop", async () => {
+    render(
+      <Screen4GlossaryDiagnostics
+        glossaries={[]}
+        diagnostics={sampleDiag}
+        hasProbedLlama={true}
+        isLoadingDiagnostics={false}
+        diagnosticsError={null}
+        onRefreshDiagnostics={vi.fn()}
+        onCreateGlossary={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        onDeleteGlossary={vi.fn()}
+        onPurgeTempData={vi.fn().mockResolvedValue("C:/runtime/working")}
+        onRotateToken={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    // 1. File input with Shift_JIS CSV ("humidity,湿度")
+    const prefix = new TextEncoder().encode("humidity,");
+    const sjisBytes = new Uint8Array(prefix.length + 4);
+    sjisBytes.set(prefix, 0);
+    sjisBytes.set([0x8e, 0xbc, 0x93, 0x78], prefix.length);
+    const sjisFile = new File([sjisBytes], "glossary_sjis.csv", { type: "text/csv" });
+
+    fireEvent.change(screen.getByTestId("glossary-import-file-input"), {
+      target: { files: [sjisFile] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-textarea")).toHaveValue("humidity,湿度");
+    });
+    expect(screen.getByTestId("glossary-import-file-notice")).toHaveTextContent(
+      "glossary_sjis.csv を Shift_JIS として読み込みました"
+    );
+    // Does not auto-apply without preview
+    expect(screen.getByTestId("glossary-entries-count")).toHaveTextContent("総登録語数: 0語");
+
+    // Existing preview flow works on decoded text
+    fireEvent.click(screen.getByTestId("preview-import-btn"));
+    expect(screen.getByTestId("import-detected-format")).toHaveTextContent("CSV");
+    expect(screen.getByTestId("import-valid-count")).toHaveTextContent("1件");
+
+    // 2. Drag & drop with multiple files processes only the first and notifies user
+    const dropzone = screen.getByTestId("glossary-import-dropzone");
+    fireEvent.dragEnter(dropzone, { dataTransfer: { types: ["Files"] } });
+    expect(dropzone).toHaveClass("is-dragging");
+
+    const firstFile = new File(["gradient,勾配\n"], "first.csv", { type: "text/csv" });
+    const secondFile = new File(["entropy,エントロピー\n"], "second.csv", { type: "text/csv" });
+    fireEvent.drop(dropzone, {
+      dataTransfer: { files: [firstFile, secondFile] },
+    });
+    expect(dropzone).not.toHaveClass("is-dragging");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-textarea")).toHaveValue("gradient,勾配\n");
+    });
+    expect(screen.getByTestId("glossary-import-file-notice")).toHaveTextContent("2件のファイル");
+    expect(screen.getByTestId("glossary-import-file-notice")).toHaveTextContent("first.csv");
+    expect(screen.getByTestId("glossary-import-file-notice")).toHaveTextContent("UTF-8");
+
+    // 3. Reject > 5MB file without overwriting textarea
+    const oversizedFile = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "huge.csv", {
+      type: "text/csv",
+    });
+    fireEvent.drop(dropzone, {
+      dataTransfer: { files: [oversizedFile] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("5MB");
+    });
+    expect(screen.getByTestId("glossary-import-textarea")).toHaveValue("gradient,勾配\n");
+  });
+
+  const renderGlossaryScreen = () =>
+    render(
+      <Screen4GlossaryDiagnostics
+        glossaries={[]}
+        diagnostics={sampleDiag}
+        hasProbedLlama={true}
+        isLoadingDiagnostics={false}
+        diagnosticsError={null}
+        onRefreshDiagnostics={vi.fn()}
+        onCreateGlossary={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        onDeleteGlossary={vi.fn()}
+        onPurgeTempData={vi.fn().mockResolvedValue("C:/runtime/working")}
+        onRotateToken={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+  it("imports Excel 'Unicode テキスト' (UTF-16LE with BOM) without mojibake", async () => {
+    renderGlossaryScreen();
+    const body = "humidity\t湿度";
+    const bytes = new Uint8Array(2 + body.length * 2);
+    bytes.set([0xff, 0xfe], 0);
+    for (let i = 0; i < body.length; i++) {
+      const code = body.charCodeAt(i);
+      bytes[2 + i * 2] = code & 0xff;
+      bytes[2 + i * 2 + 1] = code >> 8;
+    }
+    fireEvent.change(screen.getByTestId("glossary-import-file-input"), {
+      target: { files: [new File([bytes], "unicode.txt", { type: "text/plain" })] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-textarea")).toHaveValue(body);
+    });
+    expect(screen.getByTestId("glossary-import-file-notice")).toHaveTextContent("UTF-16 LE");
+  });
+
+  it("rejects non-text extensions (with Excel guidance), empty files and binary content without overwriting textarea", async () => {
+    renderGlossaryScreen();
+    const textarea = screen.getByTestId("glossary-import-textarea");
+    fireEvent.change(textarea, { target: { value: "keep,保持" } });
+    const dropzone = screen.getByTestId("glossary-import-dropzone");
+
+    fireEvent.drop(dropzone, {
+      dataTransfer: { types: ["Files"], files: [new File(["PK\u0003\u0004"], "terms.XLSX")] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("CSV");
+    });
+    expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("保存し直して");
+    expect(textarea).toHaveValue("keep,保持");
+
+    fireEvent.drop(dropzone, {
+      dataTransfer: { types: ["Files"], files: [new File(["%PDF-1.7"], "paper.pdf")] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("対応していないファイル形式");
+    });
+    expect(textarea).toHaveValue("keep,保持");
+
+    // Uppercase whitelisted extension is accepted, but an empty (BOM-only) file is rejected
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [new File([new Uint8Array([0xef, 0xbb, 0xbf])], "empty.CSV")],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("空のファイルです");
+    });
+    expect(textarea).toHaveValue("keep,保持");
+
+    // NUL bytes => binary error
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [new File([new Uint8Array([0x61, 0x00, 0x62])], "bin.txt")],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-error")).toHaveTextContent("バイナリ");
+    });
+    expect(textarea).toHaveValue("keep,保持");
+
+    // Manual edit clears the error
+    fireEvent.change(textarea, { target: { value: "keep,保持2" } });
+    expect(screen.queryByTestId("glossary-import-file-error")).not.toBeInTheDocument();
+  });
+
+  it("does not highlight or intercept plain-text drags, and clears notice on manual edit", async () => {
+    renderGlossaryScreen();
+    const dropzone = screen.getByTestId("glossary-import-dropzone");
+    const textarea = screen.getByTestId("glossary-import-textarea");
+
+    fireEvent.dragEnter(dropzone, { dataTransfer: { types: ["text/plain"] } });
+    expect(dropzone).not.toHaveClass("is-dragging");
+    const overEvent = createEvent.dragOver(dropzone, { dataTransfer: { types: ["text/plain"] } });
+    fireEvent(dropzone, overEvent);
+    expect(overEvent.defaultPrevented).toBe(false);
+    const dropEvent = createEvent.drop(dropzone, {
+      dataTransfer: { types: ["text/plain"], files: [] },
+    });
+    fireEvent(dropzone, dropEvent);
+    expect(dropEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId("glossary-import-file-notice")).not.toBeInTheDocument();
+
+    // Counter-based highlight: nested enter/leave keeps highlight until the outermost leave
+    fireEvent.dragEnter(dropzone, { dataTransfer: { types: ["Files"] } });
+    fireEvent.dragEnter(textarea, { dataTransfer: { types: ["Files"] } });
+    fireEvent.dragLeave(dropzone, { dataTransfer: { types: ["Files"] } });
+    expect(dropzone).toHaveClass("is-dragging");
+    fireEvent.dragLeave(dropzone, { dataTransfer: { types: ["Files"] } });
+    expect(dropzone).not.toHaveClass("is-dragging");
+
+    // Window-level file drag/drop is prevented (no navigation); text drags are not
+    const winFileOver = createEvent.dragOver(window, { dataTransfer: { types: ["Files"] } });
+    fireEvent(window, winFileOver);
+    expect(winFileOver.defaultPrevented).toBe(true);
+    const winTextDrop = createEvent.drop(window, { dataTransfer: { types: ["text/plain"] } });
+    fireEvent(window, winTextDrop);
+    expect(winTextDrop.defaultPrevented).toBe(false);
+
+    // Notice is cleared on manual edit
+    fireEvent.change(screen.getByTestId("glossary-import-file-input"), {
+      target: { files: [new File(["a,b\n"], "ok.tsv")] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("glossary-import-file-notice")).toBeInTheDocument();
+    });
+    fireEvent.change(textarea, { target: { value: "edited" } });
+    expect(screen.queryByTestId("glossary-import-file-notice")).not.toBeInTheDocument();
   });
 });

@@ -13,6 +13,7 @@ import {
   type BBox4,
 } from "../utils/coordinates";
 import { parseGlossaryInput } from "../utils/glossaryParser";
+import { decodeTextBytes, decodeTextFile } from "../utils/fileDecoder";
 import { validateManualEditClientSide } from "../utils/manualEditValidator";
 import {
   ApiHttpError,
@@ -492,6 +493,108 @@ describe("Glossary TSV / JSON Parser & 1,200 Entries Scaling (Section 8 & 11)", 
     const repNoteOnly = parseGlossaryInput(noteOnlyCsv, "csv");
     expect(repNoteOnly.validCount).toBe(0);
     expect(repNoteOnly.rowErrors).toHaveLength(1);
+  });
+});
+
+describe("Glossary File Decoder (UTF-8 / UTF-8 BOM / Shift_JIS)", () => {
+  it("decodes UTF-8 bytes without BOM and reports encoding 'utf-8'", async () => {
+    const utf8Bytes = new TextEncoder().encode("entropy,エントロピー,熱力学\n");
+    const decoded = decodeTextBytes(utf8Bytes);
+    expect(decoded).toEqual({
+      text: "entropy,エントロピー,熱力学\n",
+      encoding: "utf-8",
+    });
+
+    const file = new File([utf8Bytes], "glossary_utf8.csv", { type: "text/csv" });
+    await expect(decodeTextFile(file)).resolves.toEqual({
+      text: "entropy,エントロピー,熱力学\n",
+      encoding: "utf-8",
+    });
+  });
+
+  it("strips UTF-8 BOM (EF BB BF) and reports encoding 'utf-8-bom'", async () => {
+    const body = new TextEncoder().encode("source,target\nattention,注意機構");
+    const bomBytes = new Uint8Array(3 + body.length);
+    bomBytes.set([0xef, 0xbb, 0xbf], 0);
+    bomBytes.set(body, 3);
+
+    const decoded = decodeTextBytes(bomBytes);
+    expect(decoded.encoding).toBe("utf-8-bom");
+    expect(decoded.text).toBe("source,target\nattention,注意機構");
+    expect(decoded.text.startsWith("\uFEFF")).toBe(false);
+
+    const file = new File([bomBytes], "glossary_bom.csv", { type: "text/csv" });
+    await expect(decodeTextFile(file)).resolves.toEqual({
+      text: "source,target\nattention,注意機構",
+      encoding: "utf-8-bom",
+    });
+  });
+
+  it("decodes Shift_JIS (CP932) bytes without mojibake (e.g. '湿度' = 0x8E 0xBC 0x93 0x78)", async () => {
+    const asciiPrefix = new TextEncoder().encode("humidity,");
+    const shisudoSjis = new Uint8Array([0x8e, 0xbc, 0x93, 0x78]); // 「湿度」
+    const sjisBytes = new Uint8Array(asciiPrefix.length + shisudoSjis.length);
+    sjisBytes.set(asciiPrefix, 0);
+    sjisBytes.set(shisudoSjis, asciiPrefix.length);
+
+    const decoded = decodeTextBytes(sjisBytes);
+    expect(decoded).toEqual({
+      text: "humidity,湿度",
+      encoding: "shift_jis",
+    });
+
+    const file = new File([sjisBytes], "glossary_sjis.csv", { type: "text/csv" });
+    await expect(decodeTextFile(file)).resolves.toEqual({
+      text: "humidity,湿度",
+      encoding: "shift_jis",
+    });
+  });
+
+  it("treats 0-byte empty input as empty string with encoding 'utf-8'", async () => {
+    const emptyBytes = new Uint8Array(0);
+    expect(decodeTextBytes(emptyBytes)).toEqual({
+      text: "",
+      encoding: "utf-8",
+    });
+
+    const emptyFile = new File([], "empty.csv", { type: "text/csv" });
+    await expect(decodeTextFile(emptyFile)).resolves.toEqual({
+      text: "",
+      encoding: "utf-8",
+    });
+  });
+});
+
+describe("Glossary File Decoder (UTF-16 BOM, Excel Unicode text)", () => {
+  it("decodes UTF-16LE with BOM (FF FE) and reports 'utf-16le'", async () => {
+    const body = "source\ttarget\n湿度\thumidity";
+    const bytes = new Uint8Array(2 + body.length * 2);
+    bytes.set([0xff, 0xfe], 0);
+    for (let i = 0; i < body.length; i++) {
+      const code = body.charCodeAt(i);
+      bytes[2 + i * 2] = code & 0xff;
+      bytes[2 + i * 2 + 1] = code >> 8;
+    }
+    expect(decodeTextBytes(bytes)).toEqual({ text: body, encoding: "utf-16le" });
+    const file = new File([bytes], "excel_unicode.txt", { type: "text/plain" });
+    await expect(decodeTextFile(file)).resolves.toEqual({ text: body, encoding: "utf-16le" });
+  });
+
+  it("decodes UTF-16BE with BOM (FE FF) and reports 'utf-16be'", () => {
+    const body = "entropy,エントロピー";
+    const bytes = new Uint8Array(2 + body.length * 2);
+    bytes.set([0xfe, 0xff], 0);
+    for (let i = 0; i < body.length; i++) {
+      const code = body.charCodeAt(i);
+      bytes[2 + i * 2] = code >> 8;
+      bytes[2 + i * 2 + 1] = code & 0xff;
+    }
+    expect(decodeTextBytes(bytes)).toEqual({ text: body, encoding: "utf-16be" });
+  });
+
+  it("returns empty text for BOM-only input", () => {
+    expect(decodeTextBytes(new Uint8Array([0xef, 0xbb, 0xbf])).text).toBe("");
+    expect(decodeTextBytes(new Uint8Array([0xff, 0xfe])).text).toBe("");
   });
 });
 
