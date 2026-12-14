@@ -17,6 +17,13 @@ import {
 import { buildSuggestedArtifactFilename } from "../utils/artifactFilename";
 import { backendToViewportBbox } from "../utils/coordinates";
 import {
+  etaGranularityMinutes,
+  formatEtaRangeJa,
+  stepEtaTrack,
+  type EtaTrackState,
+  type EtaView,
+} from "../utils/eta";
+import {
   computeDisplayPercent,
   formatClockHm,
   formatEstimatedCompletionTime,
@@ -224,7 +231,9 @@ function derivePlainActivityLine(job: Job): string {
     case "canceled":
       return "安全停止により翻訳を停止しました。続きから再開できます。";
     case "interrupted":
-      return "処理が中断されました。問題を確認のうえ再開できます。";
+      return job.recovered_from_state
+        ? "アプリの再起動で処理が止まりました。「再開」で続きから処理できます。"
+        : "処理が中断されました。問題を確認のうえ再開できます。";
     case "failed":
       return "エラーにより停止しました。下のエラー内容を確認してください。";
     default:
@@ -232,76 +241,34 @@ function derivePlainActivityLine(job: Job): string {
   }
 }
 
-interface EtaSmoothState {
-  jobId: string;
-  jobState: JobState;
-  lastRawEta: number;
-  smoothed: number;
-}
-
-function useSmoothedEtaSeconds(
-  jobId: string,
-  jobState: JobState,
+function useEtaView(
+  job: Job,
   isRunning: boolean,
-  rawEta: number | null | undefined
-): number | null {
-  const stateRef = useRef<EtaSmoothState | null>(null);
+  isPollDisconnected: boolean,
+  nowMs: number
+): EtaView | null {
+  const stateRef = useRef<EtaTrackState | null>(null);
 
   if (!isRunning) {
     stateRef.current = null;
     return null;
   }
 
-  const hasValidRaw =
-    rawEta !== null &&
-    rawEta !== undefined &&
-    Number.isFinite(rawEta) &&
-    rawEta >= 0;
-
-  if (!hasValidRaw) {
-    if (
-      stateRef.current &&
-      stateRef.current.jobId === jobId &&
-      stateRef.current.jobState === jobState
-    ) {
-      return stateRef.current.smoothed;
-    }
-    return null;
-  }
-
-  const prev = stateRef.current;
-
-  if (!prev || prev.jobId !== jobId || prev.jobState !== jobState) {
-    stateRef.current = {
-      jobId,
-      jobState,
-      lastRawEta: rawEta,
-      smoothed: rawEta,
-    };
-    return rawEta;
-  }
-
-  if (prev.lastRawEta === rawEta) {
-    return prev.smoothed;
-  }
-
-  let next: number;
-  if (rawEta <= prev.smoothed) {
-    next = prev.smoothed * 0.6 + rawEta * 0.4;
-  } else {
-    const damped = prev.smoothed * 0.85 + rawEta * 0.15;
-    const maxUpStep = Math.max(5, prev.smoothed * 0.1);
-    next = Math.min(damped, prev.smoothed + maxUpStep);
-  }
-
-  const clamped = Math.max(0, next);
-  stateRef.current = {
-    jobId,
-    jobState,
-    lastRawEta: rawEta,
-    smoothed: clamped,
-  };
-  return clamped;
+  const key = `${job.updated_at}|${job.estimated_remaining_seconds}`;
+  const { state, view } = stepEtaTrack(
+    stateRef.current,
+    job.id,
+    {
+      pointSec: job.estimated_remaining_seconds,
+      lowSec: job.eta_low_seconds,
+      highSec: job.eta_high_seconds,
+      key,
+    },
+    nowMs,
+    isPollDisconnected
+  );
+  stateRef.current = state;
+  return view;
 }
 
 export const Screen3ProgressReview: React.FC<Screen3Props> = ({
@@ -355,10 +322,17 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
     "typesetting",
   ].includes(job.state);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const prevRunningRef = useRef<boolean>(isJobRunning);
 
   useEffect(() => {
-    if (!isJobRunning) return;
-    setNowMs(Date.now());
+    if (!isJobRunning) {
+      prevRunningRef.current = false;
+      return;
+    }
+    if (!prevRunningRef.current) {
+      prevRunningRef.current = true;
+      setNowMs(Date.now());
+    }
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [isJobRunning]);
@@ -498,26 +472,25 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
     Number.isFinite(startMs) && Number.isFinite(endMs)
       ? Math.max(0, (endMs - startMs) / 1000)
       : null;
-  const smoothedEtaSeconds = useSmoothedEtaSeconds(
-    job.id,
-    job.state,
-    isJobRunning,
-    job.estimated_remaining_seconds
-  );
+  const etaView = useEtaView(job, isJobRunning, isPollDisconnected, nowMs);
   const etaText =
     job.state === "completed" || job.state === "completed_with_warnings"
       ? "完了"
       : isJobRunning
-      ? smoothedEtaSeconds !== null
-        ? `残り約 ${formatDurationJa(smoothedEtaSeconds)}`
+      ? etaView !== null
+        ? formatEtaRangeJa(etaView.lowSec, etaView.highSec)
         : "計算中..."
       : job.state === "canceled"
       ? "停止済み"
       : "中断中";
   const activityLine = derivePlainActivityLine(job);
   const estimatedCompletionText =
-    isJobRunning && !isPollDisconnected
-      ? formatEstimatedCompletionTime(smoothedEtaSeconds, nowMs)
+    isJobRunning && !isPollDisconnected && etaView !== null
+      ? formatEstimatedCompletionTime(
+          etaView.pointSec,
+          nowMs,
+          etaGranularityMinutes(etaView.highSec)
+        )
       : null;
   const parsedJobUpdatedAt = Date.parse(job.updated_at);
   const lastUpdatedHm = formatClockHm(
@@ -650,6 +623,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   ? "ステータス"
                   : isPollDisconnected
                   ? "残り時間の目安（最終値）"
+                  : job.eta_basis === "prior"
+                  ? "残り時間の目安（計測前の概算）"
                   : "残り時間の目安"}
               </span>
               <strong className={`hero-eta-value${isCompleted ? " is-done" : ""}`}>

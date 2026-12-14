@@ -28,6 +28,7 @@ import {
   fetchJob,
   fetchJobArtifacts,
   fetchJobIssues,
+  fetchRecentJobs,
   fetchModelDownload,
   fetchModelsOverview,
   fetchProtectionRegions,
@@ -51,6 +52,7 @@ import {
   updateGlossary,
   uploadPdfDocument,
 } from "./api/client";
+import { LastJobCard, type LastJobCandidate } from "./components/LastJobCard";
 import { Screen1HomePreflight } from "./components/Screen1HomePreflight";
 import { Screen2ProtectionEditor } from "./components/Screen2ProtectionEditor";
 import { Screen3ProgressReview } from "./components/Screen3ProgressReview";
@@ -66,6 +68,7 @@ import type {
   Glossary,
   GlossaryEntry,
   Job,
+  JobState,
   ModelDownloadJob,
   ModelServerRestartResponse,
   ModelsOverviewResponse,
@@ -87,6 +90,12 @@ import {
   formatJobActionError,
   getExpectedJobModelLabel,
 } from "./utils/jobStatusText";
+import {
+  clearLastJobRef,
+  markLastJobDismissed,
+  readLastJobRef,
+  writeLastJobRef,
+} from "./utils/lastJobStorage";
 
 export type ScreenId = "screen1" | "screen2" | "screen3" | "screen4";
 
@@ -128,7 +137,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   isScreen2DirtyRef.current = isScreen2Dirty;
   const loadedMonoPdfKeyRef = useRef<string | null>(null);
   const pollInFlightRef = useRef<boolean>(false);
+  const userActedRef = useRef<boolean>(false);
+  const restoreStartedRef = useRef<boolean>(false);
   const [isScreen3Dirty, setIsScreen3Dirty] = useState<boolean>(false);
+  const [lastJobCandidate, setLastJobCandidate] = useState<LastJobCandidate | null>(null);
+  const [lastJobCardError, setLastJobCardError] = useState<string | null>(null);
+  const [isOpeningLastJob, setIsOpeningLastJob] = useState<boolean>(false);
 
   // Shared Domain State
   const [currentDocument, setCurrentDocument] = useState<Document | null>(null);
@@ -334,42 +348,275 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     [refreshModelsOverview]
   );
 
-  const refreshJobDetails = useCallback(
-    async (jobId: string, docId: string) => {
-      const [job, blks, iss, arts, doc, splits] = await Promise.all([
-        fetchJob(jobId),
-        fetchDocumentBlocks(docId),
-        fetchJobIssues(jobId),
-        fetchJobArtifacts(jobId),
-        fetchDocument(docId),
-        fetchBlockSplits(docId),
-      ]);
+  const fetchJobDetails = useCallback(async (jobId: string, docId: string) => {
+    const [job, blks, iss, arts, doc, splits] = await Promise.all([
+      fetchJob(jobId),
+      fetchDocumentBlocks(docId),
+      fetchJobIssues(jobId),
+      fetchJobArtifacts(jobId),
+      fetchDocument(docId),
+      fetchBlockSplits(docId),
+    ]);
+    return { job, blks, iss, arts, doc, splits };
+  }, []);
+
+  const applyJobDetails = useCallback(
+    async (
+      jobId: string,
+      details: {
+        job: Job;
+        blks: Block[];
+        iss: ValidationIssue[];
+        arts: ExportArtifact[];
+        doc: Document;
+        splits: Awaited<ReturnType<typeof fetchBlockSplits>>;
+      },
+      options?: {
+        shouldApply?: () => boolean;
+        forceReloadMonoPdf?: boolean;
+      }
+    ): Promise<Job | null> => {
+      if (options?.shouldApply && !options.shouldApply()) {
+        return null;
+      }
+      const { job, blks, iss, arts, doc, splits } = details;
+      let monoPdfData: Uint8Array | null = null;
+      let monoPdfKey: string | null = null;
+      const monoArt = arts.find(
+        (a) => a.artifact_type === "mono_ja_pdf" && a.is_finalized
+      );
+      if (monoArt) {
+        const pdfKey = `${jobId}:${monoArt.sha256_hash}`;
+        if (options?.forceReloadMonoPdf || loadedMonoPdfKeyRef.current !== pdfKey) {
+          try {
+            const pdfRes = await fetchArtifactPdfBytes(jobId, "mono_ja_pdf");
+            monoPdfData = pdfRes.data;
+            monoPdfKey = pdfKey;
+          } catch {
+            // ignore if preview bytes unavailable
+          }
+        }
+      }
+      if (options?.shouldApply && !options.shouldApply()) {
+        return null;
+      }
       setCurrentJob(job);
       setBlocks(blks);
       setIssues(iss);
       setArtifacts(arts);
       setCurrentDocument(doc);
       setBlockSplits(splits);
-
-      const monoArt = arts.find(
-        (a) => a.artifact_type === "mono_ja_pdf" && a.is_finalized
-      );
-      if (monoArt) {
-        const pdfKey = `${jobId}:${monoArt.sha256_hash}`;
-        if (loadedMonoPdfKeyRef.current !== pdfKey) {
-          try {
-            const pdfRes = await fetchArtifactPdfBytes(jobId, "mono_ja_pdf");
-            setTranslatedPdfBytes(pdfRes.data);
-            loadedMonoPdfKeyRef.current = pdfKey;
-          } catch {
-            // ignore if preview bytes unavailable
-          }
-        }
+      if (monoPdfData !== null && monoPdfKey !== null) {
+        setTranslatedPdfBytes(monoPdfData);
+        loadedMonoPdfKeyRef.current = monoPdfKey;
+      } else if (options?.forceReloadMonoPdf) {
+        setTranslatedPdfBytes(null);
+        loadedMonoPdfKeyRef.current = null;
       }
       return job;
     },
     []
   );
+
+  const refreshJobDetails = useCallback(
+    async (jobId: string, docId: string) => {
+      const details = await fetchJobDetails(jobId, docId);
+      return (await applyJobDetails(jobId, details)) as Job;
+    },
+    [fetchJobDetails, applyJobDetails]
+  );
+
+  const openJob = useCallback(
+    async (
+      jobId: string,
+      documentId: string,
+      opts?: { abortIfUserActed?: boolean }
+    ) => {
+      const canApply = () =>
+        !(opts?.abortIfUserActed && userActedRef.current);
+      if (!canApply()) return;
+
+      setIsOpeningLastJob(true);
+      setLastJobCardError(null);
+      if (!opts?.abortIfUserActed) {
+        loadedMonoPdfKeyRef.current = null;
+        setTranslatedPdfBytes(null);
+        pollFailureCountRef.current = 0;
+        setIsPollDisconnected(false);
+        setLastPollUpdatedAtMs(null);
+        setJobActionError(null);
+      }
+      try {
+        const details = await fetchJobDetails(jobId, documentId);
+        if (!canApply()) return;
+
+        let originalBytes: Uint8Array | null = null;
+        try {
+          const pdfRes = await fetchDocumentPdfBytes(documentId);
+          originalBytes = pdfRes.data;
+        } catch {
+          originalBytes = null;
+        }
+        if (!canApply()) return;
+
+        const applied = await applyJobDetails(jobId, details, {
+          shouldApply: canApply,
+          forceReloadMonoPdf: true,
+        });
+        if (!applied || !canApply()) return;
+
+        pollFailureCountRef.current = 0;
+        setIsPollDisconnected(false);
+        setLastPollUpdatedAtMs(null);
+        setJobActionError(null);
+        setOriginalPdfBytes(originalBytes);
+        writeLastJobRef({ jobId, documentId, dismissed: false });
+        setLastJobCandidate(null);
+        if (!canApply()) return;
+        setActiveScreen("screen3");
+      } catch (err) {
+        if (!canApply()) return;
+        if (err instanceof ApiHttpError && err.status === 404) {
+          clearLastJobRef();
+          setLastJobCardError(
+            "前回のジョブが見つかりません（削除された可能性があります）。"
+          );
+        } else {
+          setLastJobCardError(
+            "前回のジョブを開けませんでした。サーバーの起動状態を確認してから再度お試しください。"
+          );
+        }
+        throw err;
+      } finally {
+        setIsOpeningLastJob(false);
+      }
+    },
+    [fetchJobDetails, applyJobDetails]
+  );
+
+  // Restore active job or surface last job card on startup (runs once after mount)
+  useEffect(() => {
+    if (restoreStartedRef.current) return;
+    restoreStartedRef.current = true;
+    void (async () => {
+      try {
+        await ensureSessionToken();
+        if (userActedRef.current) return;
+
+        const ACTIVE_RESTORE_STATES = new Set<JobState>([
+          "created",
+          "preflight",
+          "parsing",
+          "translating",
+          "validating",
+          "typesetting",
+        ]);
+        const COMPLETED_STATES = new Set<JobState>([
+          "completed",
+          "completed_with_warnings",
+        ]);
+        const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+        const ref = readLastJobRef();
+        let jobId: string;
+        let documentId: string;
+        let state: JobState;
+        let progressPercent: number;
+        let updatedAt: string;
+        let recoveredFromState: string | null;
+        let documentFilename: string | null = null;
+        let dismissed = false;
+
+        if (ref) {
+          let job: Job;
+          try {
+            job = await fetchJob(ref.jobId);
+          } catch (err) {
+            if (err instanceof ApiHttpError && err.status === 404) {
+              clearLastJobRef();
+            }
+            return;
+          }
+          if (userActedRef.current) return;
+          jobId = job.id;
+          documentId = job.document_id;
+          state = job.state;
+          progressPercent = job.progress_percent ?? 0;
+          updatedAt = job.updated_at;
+          recoveredFromState = job.recovered_from_state ?? null;
+          dismissed = ref.dismissed;
+        } else {
+          const list = await fetchRecentJobs({ limit: 1 });
+          if (userActedRef.current) return;
+          if (!Array.isArray(list) || !list[0] || typeof list[0].id !== "string") {
+            return;
+          }
+          const summary = list[0];
+          writeLastJobRef({
+            jobId: summary.id,
+            documentId: summary.document_id,
+            dismissed: false,
+          });
+          jobId = summary.id;
+          documentId = summary.document_id;
+          state = summary.state;
+          progressPercent = summary.progress_percent;
+          updatedAt = summary.updated_at;
+          recoveredFromState = summary.recovered_from_state ?? null;
+          documentFilename = summary.document_filename ?? null;
+        }
+
+        if (userActedRef.current) return;
+
+        if (ACTIVE_RESTORE_STATES.has(state)) {
+          await openJob(jobId, documentId, { abortIfUserActed: true });
+          return;
+        }
+
+        if (dismissed) return;
+
+        if (COMPLETED_STATES.has(state)) {
+          const updatedMs = Date.parse(updatedAt);
+          if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > SEVEN_DAYS_MS) {
+            return;
+          }
+        } else if (
+          state !== "interrupted" &&
+          state !== "canceled" &&
+          state !== "failed" &&
+          state !== "awaiting_review"
+        ) {
+          return;
+        }
+
+        if (ref) {
+          try {
+            const doc = await fetchDocument(documentId);
+            if (userActedRef.current) return;
+            documentFilename = doc.original_filename;
+          } catch (err) {
+            if (err instanceof ApiHttpError && err.status === 404) {
+              clearLastJobRef();
+            }
+            return;
+          }
+        }
+
+        if (userActedRef.current) return;
+        setLastJobCandidate({
+          jobId,
+          documentId,
+          documentFilename,
+          state,
+          progressPercent,
+          updatedAt,
+          recoveredFromState,
+        });
+      } catch {
+        // Swallow unexpected errors so normal startup is never blocked
+      }
+    })();
+  }, [openJob]);
 
   // Poll while currentJob is in an active running state (lightweight job status every 800ms)
   useEffect(() => {
@@ -526,6 +773,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
 
   // --- Screen 1 Handlers ---
   const handleUploadFile = async (file: File) => {
+    userActedRef.current = true;
+    setLastJobCandidate(null);
+    setLastJobCardError(null);
     setIsUploading(true);
     setUploadError(null);
     setJobStartError(null);
@@ -582,6 +832,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const handleStartTranslationJob = async (options?: {
     allowPendingSplits?: boolean;
   }) => {
+    userActedRef.current = true;
     if (!currentDocument) return;
     setIsStartingJob(true);
     setJobStartError(null);
@@ -611,6 +862,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(job);
+      writeLastJobRef({
+        jobId: job.id,
+        documentId: currentDocument.id,
+        dismissed: false,
+      });
+      setLastJobCandidate(null);
       const refreshedJob = await refreshJobDetails(job.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
       setActiveScreen("screen3");
@@ -836,6 +1093,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(resumed);
+      writeLastJobRef({
+        jobId: resumed.id,
+        documentId: currentDocument.id,
+        dismissed: false,
+      });
+      setLastJobCandidate(null);
       const refreshedJob = await refreshJobDetails(currentJob.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
     } catch (err) {
@@ -880,6 +1143,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
       setCurrentJob(job);
+      writeLastJobRef({
+        jobId: job.id,
+        documentId: currentDocument.id,
+        dismissed: false,
+      });
+      setLastJobCandidate(null);
       const refreshedJob = await refreshJobDetails(job.id, currentDocument.id);
       maybeRefreshModelsAfterRealJob(refreshedJob);
     } catch (err) {
@@ -1334,7 +1603,32 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       {/* Active Screen Content */}
       <main>
         {activeScreen === "screen1" && (
-          <Screen1HomePreflight
+          <>
+            {lastJobCandidate && !currentJob && !currentDocument && (
+              <LastJobCard
+                candidate={lastJobCandidate}
+                isOpening={isOpeningLastJob}
+                error={lastJobCardError}
+                onOpen={() => {
+                  if (lastJobCandidate) {
+                    void openJob(
+                      lastJobCandidate.jobId,
+                      lastJobCandidate.documentId
+                    ).catch(() => {
+                      // Error message is already recorded in lastJobCardError
+                    });
+                  }
+                }}
+                onDismiss={() => {
+                  if (lastJobCandidate) {
+                    markLastJobDismissed(lastJobCandidate.jobId);
+                  }
+                  setLastJobCandidate(null);
+                  setLastJobCardError(null);
+                }}
+              />
+            )}
+            <Screen1HomePreflight
             currentDocument={currentDocument}
             jobConfig={jobConfig}
             glossaries={glossaries}
@@ -1362,6 +1656,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             onRestartLlamaServer={handleRestartLlamaServer}
             onStartTranslationJob={handleStartTranslationJob}
           />
+          </>
         )}
 
         {activeScreen === "screen2" && currentDocument && (

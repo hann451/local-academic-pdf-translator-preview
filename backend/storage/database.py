@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -771,6 +772,39 @@ class DatabaseRepository:
                 "SELECT payload_json FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
             return Job.model_validate_json(row["payload_json"]) if row else None
+
+    def list_jobs(
+        self,
+        *,
+        states: Iterable[str] | None = None,
+        limit: int | None = None,
+    ) -> list[Job]:
+        query = "SELECT id, payload_json FROM jobs"
+        params: list[Any] = []
+        if states is not None:
+            state_list = [s.value if hasattr(s, "value") else str(s) for s in states]
+            if not state_list:
+                return []
+            placeholders = ",".join("?" for _ in state_list)
+            query += f" WHERE state IN ({placeholders})"
+            params.extend(state_list)
+        query += " ORDER BY updated_at DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        jobs: list[Job] = []
+        for row in rows:
+            try:
+                jobs.append(Job.model_validate_json(row["payload_json"]))
+            except Exception as exc:
+                logging.warning(
+                    "Skipping malformed job payload (id=%s): %s",
+                    row["id"],
+                    type(exc).__name__,
+                )
+        return jobs
 
     # --- ValidationIssue operations ---
     def save_validation_issues(self, issues: list[ValidationIssue]) -> None:

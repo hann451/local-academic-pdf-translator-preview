@@ -368,6 +368,61 @@ samp {
   white-space: nowrap;
 }
 
+/* Last Job Resume / Reconnect Card (Screen 1) */
+.last-job-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-4);
+  background-color: var(--color-primary-soft);
+  border: 1px solid var(--color-primary-border);
+  border-left: 3px solid var(--color-primary);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+  margin: 0 auto var(--space-4);
+  max-width: 1440px;
+}
+
+.last-job-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.last-job-card-title {
+  font-size: var(--text-meta);
+  font-weight: 700;
+  color: var(--color-primary);
+}
+
+.last-job-card-filename {
+  font-size: var(--text-ui);
+  font-weight: 700;
+  color: var(--color-text-primary);
+  word-break: break-word;
+}
+
+.last-job-card-status {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.last-job-card-hint {
+  margin: 0;
+  font-size: var(--text-ui);
+  color: var(--color-text-primary);
+}
+
+.last-job-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .first-run-steps {
   display: flex;
   flex-wrap: wrap;

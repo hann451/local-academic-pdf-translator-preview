@@ -383,6 +383,29 @@ export interface Job {
   started_at?: string | null;
   completed_at: string | null;
   estimated_remaining_seconds?: number | null;
+  eta_low_seconds?: number | null;
+  eta_high_seconds?: number | null;
+  eta_basis?: "prior" | "measured" | null;
+  eta_calibration?: Record<string, number>;
+  recovered_from_state?: string | null;
+}
+
+export interface JobSummary {
+  id: string;
+  document_id: string;
+  document_filename?: string | null;
+  state: JobState;
+  stage_code: string;
+  progress_percent: number;
+  total_pages: number;
+  processed_pages: number;
+  is_active: boolean;
+  is_mock_run: boolean;
+  recovered_from_state?: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
 }
 
 export interface RetypesetJobResponse {

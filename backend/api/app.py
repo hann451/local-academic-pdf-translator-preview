@@ -11,6 +11,8 @@ Security enforcement:
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import re
 import secrets
@@ -24,7 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -41,6 +43,7 @@ from backend.domain.models import (
     Glossary,
     GlossaryEntry,
     Job,
+    JobSummary,
     ProtectionMode,
     ProtectionRegion,
     SystemDiagnostics,
@@ -72,6 +75,7 @@ from backend.updater import (
     UpdateLaunchError,
 )
 
+logger = logging.getLogger(__name__)
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ALLOWED_ARTIFACT_TYPES = {
@@ -426,6 +430,7 @@ def create_app(
     model_download_manager: ModelDownloadManager | None = None,
     llama_server_manager: LlamaServerProcessManager | None = None,
     system_updater: SystemUpdater | None = None,
+    recover_orphaned_jobs_on_startup: bool = True,
 ) -> FastAPI:
     sanitize_no_proxy_env()
     cfg = config or AppConfig()
@@ -442,10 +447,20 @@ def create_app(
     )
     active_token = session_token or secrets.token_urlsafe(32)
 
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if recover_orphaned_jobs_on_startup:
+            try:
+                await anyio.to_thread.run_sync(mgr.recover_orphaned_jobs)
+            except Exception:
+                logger.exception("orphaned job recovery failed")
+        yield
+
     app = FastAPI(
         title="PaperBridge Local API",
         version="0.3.0",
         description="Local-only academic PDF translation API prioritizing formula preservation.",
+        lifespan=_lifespan,
     )
     app.state.config = cfg
     app.state.job_manager = mgr
@@ -1277,6 +1292,45 @@ def create_app(
             if "JobConflict" in str(exc):
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise
+
+    @app.get("/api/jobs", response_model=list[JobSummary])
+    def list_jobs_endpoint(
+        limit: int = Query(10, ge=1, le=50),
+        active_only: bool = False,
+        _sec: None = Depends(verify_security_headers),
+    ) -> list[JobSummary]:
+        states = (
+            ("created", "preflight", "parsing", "translating", "validating", "typesetting")
+            if active_only
+            else None
+        )
+        jobs = mgr.db.list_jobs(states=states, limit=limit)
+        doc_filenames: dict[str, str | None] = {}
+        summaries: list[JobSummary] = []
+        for job in jobs:
+            if job.document_id not in doc_filenames:
+                doc = mgr.db.get_document(job.document_id)
+                doc_filenames[job.document_id] = doc.original_filename if doc else None
+            summaries.append(
+                JobSummary(
+                    id=job.id,
+                    document_id=job.document_id,
+                    document_filename=doc_filenames[job.document_id],
+                    state=job.state,
+                    stage_code=job.stage_code,
+                    progress_percent=job.progress_percent,
+                    total_pages=job.total_pages,
+                    processed_pages=job.processed_pages,
+                    is_active=mgr.is_job_active(job.id),
+                    is_mock_run=job.is_mock_run,
+                    recovered_from_state=job.recovered_from_state,
+                    created_at=job.created_at,
+                    updated_at=job.updated_at,
+                    started_at=job.started_at,
+                    completed_at=job.completed_at,
+                )
+            )
+        return summaries
 
     @app.get("/api/jobs/{job_id}", response_model=Job)
     def get_job_status(

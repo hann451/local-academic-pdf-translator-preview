@@ -702,6 +702,11 @@ class Job(BaseModel):
     started_at: str | None = None
     completed_at: str | None = None
     estimated_remaining_seconds: float | None = None
+    eta_low_seconds: float | None = None
+    eta_high_seconds: float | None = None
+    eta_basis: str | None = None
+    eta_calibration: dict[str, float] = Field(default_factory=dict)
+    recovered_from_state: str | None = None
 
     def can_transition_to(self, next_state: JobState) -> bool:
         return next_state in VALID_JOB_TRANSITIONS.get(self.state, set())
@@ -720,10 +725,35 @@ class Job(BaseModel):
             self.completed_at = self.updated_at
             self.progress_percent = 100.0
             self.estimated_remaining_seconds = 0.0
+            self.eta_low_seconds = 0.0
+            self.eta_high_seconds = 0.0
             if self.total_pages > 0:
                 self.processed_pages = max(self.processed_pages, self.total_pages)
         elif next_state in (JobState.FAILED, JobState.CANCELED, JobState.INTERRUPTED):
             self.estimated_remaining_seconds = None
+            self.eta_low_seconds = None
+            self.eta_high_seconds = None
+            self.eta_basis = None
+
+
+class JobSummary(BaseModel):
+    """Lightweight job summary for recent job listing and startup restoration."""
+
+    id: str
+    document_id: str
+    document_filename: str | None = None
+    state: JobState
+    stage_code: str
+    progress_percent: float
+    total_pages: int
+    processed_pages: int
+    is_active: bool = False
+    is_mock_run: bool = False
+    recovered_from_state: str | None = None
+    created_at: str
+    updated_at: str
+    started_at: str | None = None
+    completed_at: str | None = None
 
 
 class SystemDiagnostics(BaseModel):

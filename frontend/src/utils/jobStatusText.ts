@@ -119,7 +119,8 @@ export function computeDisplayPercent(
 
 export function formatEstimatedCompletionTime(
   remainingSeconds: number | null | undefined,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  roundToMinutes: number = 1
 ): string | null {
   if (
     remainingSeconds === null ||
@@ -130,7 +131,12 @@ export function formatEstimatedCompletionTime(
   ) {
     return null;
   }
-  const targetDate = new Date(nowMs + remainingSeconds * 1000);
+  let targetMs = nowMs + remainingSeconds * 1000;
+  if (roundToMinutes > 1 && Number.isFinite(roundToMinutes)) {
+    const stepMs = roundToMinutes * 60000;
+    targetMs = Math.round(targetMs / stepMs) * stepMs;
+  }
+  const targetDate = new Date(targetMs);
   const nowDate = new Date(nowMs);
   const nowDayStart = new Date(
     nowDate.getFullYear(),

@@ -56,6 +56,7 @@ const mockApi = vi.hoisted(() => ({
   fetchDocument: vi.fn(),
   startTranslationJob: vi.fn(),
   fetchJob: vi.fn(),
+  fetchRecentJobs: vi.fn(async () => []),
   fetchDocumentBlocks: vi.fn(async () => []),
   fetchJobIssues: vi.fn(async () => []),
   fetchJobArtifacts: vi.fn(),
@@ -270,7 +271,7 @@ describe("Progress Hero, ETA & Polling Storm Prevention", () => {
     expect(screen.getByTestId("job-stage-detail")).toHaveTextContent(
       "Stage 8: 翻訳中 120/200 ブロック (P.6)"
     );
-    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 1分 25秒");
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 5分以内");
     expect(screen.getByTestId("job-elapsed-time")).toHaveTextContent("経過時間:");
     expect(screen.queryByTestId("unprotected-pending-notice")).toBeNull();
 
@@ -385,5 +386,105 @@ describe("Progress Hero, ETA & Polling Storm Prevention", () => {
     // fetchJob polled frequently (~7 calls), while mono_ja_pdf bytes stayed cached (still 1 call)
     expect(mockApi.fetchJob.mock.calls.length).toBeGreaterThanOrEqual(5);
     expect(mockApi.fetchArtifactPdfBytes).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps smoothed ETA range continuous across stage transition from translating to typesetting", () => {
+    const baseJob: Job = {
+      id: "job-eta-continuity",
+      document_id: BASE_DOC.id,
+      state: "translating",
+      current_stage: "Stage 8: 翻訳中",
+      stage_code: "translating",
+      stage_detail: "Stage 8: 翻訳中 60/200 ブロック (P.3)",
+      progress_percent: 30,
+      estimated_remaining_seconds: 1800,
+      eta_low_seconds: 1500,
+      eta_high_seconds: 2100,
+      eta_basis: "measured",
+      config: BASE_CFG,
+      total_pages: 10,
+      processed_pages: 3,
+      total_blocks: 200,
+      processed_blocks: 60,
+      retry_count: 0,
+      warning_count: 0,
+      error_message: null,
+      original_sha256: "abc123",
+      original_hash_verified: true,
+      is_mock_run: true,
+      cancel_requested: false,
+      glossary_version_used: null,
+      retypeset_revision: 0,
+      based_on_edit_revision: 0,
+      based_on_protection_revision: 0,
+      applied_block_revisions: {},
+      execution_provenance: {},
+      created_at: "2026-11-22T07:00:00Z",
+      started_at: "2026-11-22T07:01:00Z",
+      updated_at: "2026-11-22T07:02:00Z",
+      completed_at: null,
+    };
+
+    const { rerender } = render(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={baseJob}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 25〜35分");
+
+    rerender(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...baseJob,
+          state: "typesetting",
+          stage_code: "typesetting",
+          estimated_remaining_seconds: 900,
+          eta_low_seconds: 750,
+          eta_high_seconds: 1050,
+          updated_at: "2026-11-22T07:02:10Z",
+        }}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+
+    // Without reset: stepEtaTrack halves delta from ~1800 -> ~1350s (low ~1125s = 18.75m, high ~1575s = 26.25m) -> 残り約 15〜30分
+    // (If reset had occurred, raw 750..1050s would show 残り約 10〜20分)
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 15〜30分");
   });
 });

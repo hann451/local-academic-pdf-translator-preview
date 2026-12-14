@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import shutil
 import threading
 import uuid
@@ -105,6 +106,18 @@ _TRANSIENT_BLOCK_WARNING_CODES: frozenset[str] = TYPESETTING_ISSUE_CODES | froze
 
 _COMPLETED_JOB_STATES: frozenset[JobState] = frozenset(
     {JobState.COMPLETED, JobState.COMPLETED_WITH_WARNINGS}
+)
+_ORPHANABLE_JOB_STATES: tuple[JobState, ...] = (
+    JobState.CREATED,
+    JobState.PREFLIGHT,
+    JobState.PARSING,
+    JobState.TRANSLATING,
+    JobState.VALIDATING,
+    JobState.TYPESETTING,
+)
+RECOVERY_STAGE_TEXT = "アプリ再起動により一時停止（再開可能）"
+RECOVERY_ERROR_MESSAGE = (
+    "前回の終了時に処理中だったため一時停止しました。「再開」で続きから処理できます。"
 )
 
 
@@ -348,6 +361,50 @@ _STAGE_WEIGHTS_RETYPESET: dict[str, tuple[float, float]] = {
     "layout_metrics": (80.0, 99.0),
 }
 
+ETA_BLOCK_OVERHEAD_UNITS = 200.0
+ETA_DEFAULT_SEC_PER_KUNIT = 25.0
+ETA_MOCK_SEC_PER_KUNIT = 0.02
+ETA_DEFAULT_UNITS_PER_PAGE = 4800.0
+ETA_PRIOR_WEIGHT_UNITS = 3000.0
+ETA_SAMPLE_DECAY = 0.97
+ETA_MEASURED_MIN_UNITS = 1500.0
+ETA_STAGE_PRIOR_SEC_PER_PAGE: dict[str, float] = {
+    "parsing": 3.0,
+    "validating": 0.2,
+    "typesetting": 6.0,
+    "exporting": 2.0,
+    "visual_verify": 4.0,
+    "layout_metrics": 4.0,
+}
+ETA_STAGE_PSEUDO_PAGES = 2.0
+_ETA_PER_PAGE_STAGES = (
+    "parsing",
+    "typesetting",
+    "exporting",
+    "visual_verify",
+    "layout_metrics",
+)
+_ETA_FULL_SEQ = (
+    "preflight",
+    "parsing",
+    "translating",
+    "validating",
+    "typesetting",
+    "exporting",
+    "visual_verify",
+    "layout_metrics",
+)
+_ETA_RETYPESET_SEQ = (
+    "typesetting",
+    "exporting",
+    "visual_verify",
+    "layout_metrics",
+)
+
+
+def _eta_units_for_block(block: Block, cfg: TranslationJobConfig) -> float:
+    return float(len(_resolve_block_llm_input(block, cfg)[0])) + ETA_BLOCK_OVERHEAD_UNITS
+
 
 class _JobProgressTracker:
     """Tracks fine-grained %, live page/substage counts, and smoothed ETA with throttled persistence."""
@@ -362,15 +419,149 @@ class _JobProgressTracker:
     ) -> None:
         self.db = db
         self.job = job
+        self.is_retypeset = is_retypeset
         self.weights = _STAGE_WEIGHTS_RETYPESET if is_retypeset else _STAGE_WEIGHTS_FULL
         self.min_save_interval_s = min_save_interval_s
         self.last_save_mono = 0.0
         self.current_phase = ""
         self.phase_start_mono = monotonic()
-        self.ewma_sec_per_block: float | None = None
+
+        is_mock = bool(job.config.use_mock_translator or job.is_mock_run)
+        self.prior_spk = ETA_MOCK_SEC_PER_KUNIT if is_mock else ETA_DEFAULT_SEC_PER_KUNIT
+        self.prior_source = "mock" if is_mock else "default"
+        self._w_units = ETA_PRIOR_WEIGHT_UNITS
+        self._w_sec = self.prior_spk * ETA_PRIOR_WEIGHT_UNITS / 1000.0
+        self.sampled_units = 0.0
+        self.sample_count = 0
+        self.plan_pages = 0
+        self.include_translation = True
+        self.output_mono = True
+        self.output_dual = True
+        self.translate_remaining_units: float | None = None
+        self.units_per_page = ETA_DEFAULT_UNITS_PER_PAGE
+        self._phase_current = 0
+        self._phase_total = 0
+
         if is_retypeset:
             self.job.progress_percent = 0.0
             self.job.estimated_remaining_seconds = None
+            self.job.eta_low_seconds = None
+            self.job.eta_high_seconds = None
+            self.job.eta_basis = None
+
+    def set_plan(
+        self,
+        *,
+        total_pages: int,
+        include_translation: bool,
+        output_mono: bool,
+        output_dual: bool,
+    ) -> None:
+        self.plan_pages = max(0, total_pages)
+        self.include_translation = bool(include_translation)
+        self.output_mono = bool(output_mono)
+        self.output_dual = bool(output_dual)
+
+    def set_translation_estimate(self, units: float) -> None:
+        self.translate_remaining_units = max(0.0, float(units))
+
+    def begin_translation(self, *, total_units: float, remaining_units: float) -> None:
+        self.translate_remaining_units = max(0.0, float(remaining_units))
+        if self.plan_pages > 0:
+            self.job.eta_calibration["units_per_page"] = round(
+                float(total_units) / self.plan_pages, 1
+            )
+
+    def skip_translation(self) -> None:
+        self.include_translation = False
+        self.translate_remaining_units = 0.0
+
+    def _record_phase_calibration(self, phase: str, now: float) -> None:
+        if phase in _ETA_PER_PAGE_STAGES and self._phase_current >= 1:
+            elapsed = max(0.0, now - self.phase_start_mono)
+            self.job.eta_calibration[phase] = round(elapsed / self._phase_current, 3)
+
+    def finalize(self) -> None:
+        self._record_phase_calibration(self.current_phase, monotonic())
+
+    def _spk(self) -> float:
+        if self._w_units <= 0:
+            return self.prior_spk
+        return self._w_sec / self._w_units * 1000.0
+
+    def _compute_eta(
+        self, stage: str, current: int, total: int, now: float
+    ) -> tuple[float, float, float, str] | None:
+        pages = self.plan_pages or self.job.total_pages
+        if pages <= 0:
+            return None
+        seq = _ETA_RETYPESET_SEQ if self.is_retypeset else _ETA_FULL_SEQ
+        if stage not in seq:
+            return None
+
+        parts: list[tuple[float, float]] = []
+
+        def _tr(units: float) -> tuple[float, float]:
+            sec = max(0.0, units) / 1000.0 * self._spk()
+            if self.sampled_units >= ETA_MEASURED_MIN_UNITS:
+                raw_u = 0.45 * math.sqrt(ETA_MEASURED_MIN_UNITS / self.sampled_units)
+                u_tr = min(0.45, max(0.12, raw_u))
+            else:
+                u_tr = 0.45
+            return (sec, u_tr)
+
+        current_per_page_measured = False
+        if stage == "translating":
+            if self.translate_remaining_units is not None:
+                parts.append(_tr(self.translate_remaining_units))
+        elif stage in _ETA_PER_PAGE_STAGES:
+            t_pages = total if total > 0 else pages
+            c = max(0, min(current, t_pages))
+            p = ETA_STAGE_PRIOR_SEC_PER_PAGE[stage]
+            if c >= 1:
+                elapsed = max(0.0, now - self.phase_start_mono)
+                k = ETA_STAGE_PSEUDO_PAGES
+                rate = (p * k + elapsed) / (k + c)
+                u = 0.2
+                current_per_page_measured = True
+            else:
+                rate = p
+                u = 0.5
+            parts.append((max(0, t_pages - c) * rate, u))
+
+        idx = seq.index(stage)
+        for s in seq[idx + 1 :]:
+            if s == "translating":
+                if self.include_translation:
+                    units = (
+                        self.translate_remaining_units
+                        if self.translate_remaining_units is not None
+                        else pages * self.units_per_page
+                    )
+                    parts.append(_tr(units))
+            elif s == "exporting":
+                if self.output_dual:
+                    parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+            elif s == "visual_verify":
+                if self.output_mono:
+                    parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+            else:
+                parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+
+        point = sum(sec for sec, _ in parts)
+        low = sum(sec * (1.0 - u) for sec, u in parts)
+        high = sum(sec * (1.0 + u) for sec, u in parts)
+        basis = (
+            "measured"
+            if (self.sampled_units >= ETA_MEASURED_MIN_UNITS or current_per_page_measured)
+            else "prior"
+        )
+        return (
+            max(0.0, round(point, 1)),
+            max(0.0, round(low, 1)),
+            max(0.0, round(high, 1)),
+            basis,
+        )
 
     def update(
         self,
@@ -382,15 +573,18 @@ class _JobProgressTracker:
         processed_pages: int | None = None,
         stage_detail: str | None = None,
         current_stage_text: str | None = None,
-        remaining_work_units: int | None = None,
+        remaining_translate_units: float | None = None,
+        sample_units: float | None = None,
         sample_dt: float | None = None,
-        tail_pages_for_post_eta: int = 0,
         force_save: bool = False,
     ) -> None:
         now = monotonic()
         if stage_code != self.current_phase:
+            self._record_phase_calibration(self.current_phase, now)
             self.current_phase = stage_code
             self.phase_start_mono = now
+        self._phase_current = max(0, current)
+        self._phase_total = max(0, total)
 
         lo, hi = self.weights.get(stage_code, (0.0, 99.0))
         frac = (max(0, min(current, total)) / total) if total > 0 else 0.0
@@ -410,36 +604,40 @@ class _JobProgressTracker:
         if current_stage_text is not None:
             self.job.current_stage = current_stage_text
 
-        if sample_dt is not None and sample_dt > 0.01:
-            if self.ewma_sec_per_block is None:
-                self.ewma_sec_per_block = sample_dt
-            else:
-                self.ewma_sec_per_block = 0.72 * self.ewma_sec_per_block + 0.28 * sample_dt
+        if remaining_translate_units is not None:
+            self.translate_remaining_units = max(0.0, float(remaining_translate_units))
 
-        eta: float | None = None
-        if stage_code == "translating" and remaining_work_units is not None:
-            if self.ewma_sec_per_block is not None:
-                tail = 0.30 * max(0, tail_pages_for_post_eta)
-                eta = round(remaining_work_units * self.ewma_sec_per_block + tail, 1)
-        elif stage_code in ("typesetting", "exporting", "visual_verify", "layout_metrics"):
-            phase_elapsed = max(0.0, now - self.phase_start_mono)
-            if total > 0 and current >= 1:
-                per_item = phase_elapsed / current
-                rem_in_stage = max(0, total - current) * per_item
-                rem_tail = 0.0
-                if stage_code == "typesetting":
-                    rem_tail = 0.28 * max(1, total)
-                elif stage_code == "exporting":
-                    rem_tail = 0.20 * max(1, total)
-                elif stage_code == "visual_verify":
-                    rem_tail = 0.12 * max(1, total)
-                eta = round(rem_in_stage + rem_tail, 1)
-        elif stage_code == "parsing" and total > 0 and current >= 1:
-            phase_elapsed = max(0.0, now - self.phase_start_mono)
-            eta = round(max(0, total - current) * (phase_elapsed / current), 1)
+        if (
+            sample_dt is not None
+            and sample_dt > 0.01
+            and sample_units is not None
+            and sample_units > 0
+        ):
+            u = float(sample_units)
+            expected = self._spk() * u / 1000.0
+            lim = 4.0 if self.sample_count >= 3 else 10.0
+            obs = min(max(float(sample_dt), expected / lim), expected * lim)
+            self._w_sec = self._w_sec * ETA_SAMPLE_DECAY + obs
+            self._w_units = self._w_units * ETA_SAMPLE_DECAY + u
+            self.sampled_units += u
+            self.sample_count += 1
+            self.job.eta_calibration["sec_per_kunit"] = round(self._spk(), 3)
+            self.job.eta_calibration["sampled_kunits"] = round(
+                self.sampled_units / 1000.0, 3
+            )
 
-        if eta is not None:
-            self.job.estimated_remaining_seconds = max(0.0, eta)
+        r = self._compute_eta(stage_code, current, total, now)
+        if r is None:
+            self.job.estimated_remaining_seconds = None
+            self.job.eta_low_seconds = None
+            self.job.eta_high_seconds = None
+            self.job.eta_basis = None
+        else:
+            point, low, high, basis = r
+            self.job.estimated_remaining_seconds = point
+            self.job.eta_low_seconds = low
+            self.job.eta_high_seconds = high
+            self.job.eta_basis = basis
 
         if force_save or (now - self.last_save_mono >= self.min_save_interval_s):
             self.job.updated_at = utc_now_iso()
@@ -482,6 +680,44 @@ class JobManager:
     def has_active_document_operation(self, document_id: str) -> bool:
         with self._active_lock:
             return document_id in self._active_doc_ops
+
+    def recover_orphaned_jobs(self) -> list[str]:
+        """Park in-flight jobs left behind by a prior process exit into INTERRUPTED/CANCELED."""
+        candidates = self.db.list_jobs(states=[s.value for s in _ORPHANABLE_JOB_STATES])
+        recovered_ids: list[str] = []
+        for job in candidates:
+            with self._active_lock:
+                if job.id in self._active_jobs or job.document_id in self._active_doc_ops:
+                    continue
+            prior = job.state
+            if job.cancel_requested:
+                job.transition_to(
+                    JobState.CANCELED,
+                    "ユーザーにより安全な区切りでキャンセルされました",
+                )
+                self.db.save_job(job)
+                recovered_ids.append(job.id)
+                continue
+
+            job.recovered_from_state = prior.value
+            job.error_message = RECOVERY_ERROR_MESSAGE
+            if job.can_transition_to(JobState.INTERRUPTED):
+                job.transition_to(JobState.INTERRUPTED, RECOVERY_STAGE_TEXT)
+            else:
+                # CREATED -> INTERRUPTED is intentionally omitted from VALID_JOB_TRANSITIONS
+                # so normal execution paths cannot skip preflight; startup orphan recovery
+                # is the sole intentional exception where a persisted CREATED job is parked.
+                job.state = JobState.INTERRUPTED
+                job.stage_code = "interrupted"
+                job.current_stage = RECOVERY_STAGE_TEXT
+                job.updated_at = utc_now_iso()
+                job.estimated_remaining_seconds = None
+                job.eta_low_seconds = None
+                job.eta_high_seconds = None
+                job.eta_basis = None
+            self.db.save_job(job)
+            recovered_ids.append(job.id)
+        return recovered_ids
 
     def _reserve_document_operation(
         self,
@@ -1647,6 +1883,18 @@ class JobManager:
                 raise KeyError(f"Document not found: {job.document_id}")
 
             if resume:
+                if job.state == JobState.INTERRUPTED and job.recovered_from_state:
+                    try:
+                        prior = JobState(job.recovered_from_state)
+                    except ValueError:
+                        prior = None
+                    if prior in _ORPHANABLE_JOB_STATES:
+                        # Restore frozen pipeline state so state-specific resume paths remain intact.
+                        job.state = prior
+                        job.stage_code = prior.value
+                    if job.error_message == RECOVERY_ERROR_MESSAGE:
+                        job.error_message = None
+                job.recovered_from_state = None
                 job.cancel_requested = False
                 if job.id in self._cancel_flags:
                     self._cancel_flags[job.id].clear()
@@ -1697,6 +1945,12 @@ class JobManager:
 
             page_indices = parse_page_range_spec(job.config.page_range_spec, doc.page_count)
             job.total_pages = len(page_indices)
+            tracker.set_plan(
+                total_pages=len(page_indices),
+                include_translation=not job.config.only_roundtrip_preservation,
+                output_mono=job.config.output_mono_pdf,
+                output_dual=job.config.output_dual_pdf,
+            )
             tracker.update(
                 "preflight",
                 current=1,
@@ -1778,7 +2032,24 @@ class JobManager:
             else:
                 blocks = [b for b in existing_blocks if b.page_index in set(page_indices)]
 
+            is_mock_mode = (
+                self.default_translation_adapter.is_mock
+                if self.default_translation_adapter is not None
+                else job.config.use_mock_translator
+            )
             job.total_blocks = len(blocks)
+            tracker.set_translation_estimate(
+                sum(
+                    _eta_units_for_block(b, job.config)
+                    for b in blocks
+                    if not _is_block_translation_done(
+                        b,
+                        resume=resume,
+                        is_mock=is_mock_mode,
+                        target_block_ids=target_block_ids,
+                    )
+                )
+            )
             attach_continuation_candidates(blocks)
             self.db.save_blocks(doc.id, blocks)
             continuation_contexts = build_continuation_contexts(
@@ -1828,11 +2099,6 @@ class JobManager:
             match_res_for_verify = None
             compute_backend = "not_applicable"
 
-            is_mock_mode = (
-                self.default_translation_adapter.is_mock
-                if self.default_translation_adapter is not None
-                else job.config.use_mock_translator
-            )
             skip_translation_stage = (
                 not job.config.only_roundtrip_preservation
                 and resume
@@ -1848,6 +2114,8 @@ class JobManager:
                     for b in blocks
                 )
             )
+            if skip_translation_stage or job.config.only_roundtrip_preservation:
+                tracker.skip_translation()
             reused_from_previous_provenance = False
             if not job.config.only_roundtrip_preservation and skip_translation_stage:
                 prev_prov = job.execution_provenance or {}
@@ -2061,6 +2329,24 @@ class JobManager:
                     else:
                         pending_work_ids.add(item.id)
 
+                unit_by_id = {b.id: _eta_units_for_block(b, job.config) for b in blocks}
+                remaining_units_box = [sum(unit_by_id[i] for i in pending_work_ids)]
+                tracker.begin_translation(
+                    total_units=sum(
+                        unit_by_id[b.id]
+                        for b in blocks
+                        if b.status != BlockStatus.PROTECTED_SKIP
+                    ),
+                    remaining_units=remaining_units_box[0],
+                )
+
+                def _settle(bid: str) -> None:
+                    if bid in pending_work_ids:
+                        pending_work_ids.discard(bid)
+                        remaining_units_box[0] = max(
+                            0.0, remaining_units_box[0] - unit_by_id[bid]
+                        )
+
                 def _finished_page_count() -> int:
                     return sum(
                         1
@@ -2076,8 +2362,7 @@ class JobManager:
                     total=max(1, job.total_blocks),
                     processed_pages=_finished_page_count(),
                     stage_detail=f"Stage 8: 翻訳を開始中 (0/{len(pending_work_ids)} 件残)",
-                    remaining_work_units=len(pending_work_ids),
-                    tail_pages_for_post_eta=len(page_indices),
+                    remaining_translate_units=remaining_units_box[0],
                     force_save=True,
                 )
 
@@ -2091,11 +2376,13 @@ class JobManager:
                     # Skip blocks that are protected or already translated (unless targeted for partial re-translation)
                     if blk.status == BlockStatus.PROTECTED_SKIP:
                         _apply_reused_block_postprocessing(blk)
+                        _settle(blk.id)
                         continue
                     if blk.status == BlockStatus.MANUALLY_EDITED and (
                         target_block_ids is None or blk.id not in target_block_ids
                     ):
                         _apply_reused_block_postprocessing(blk)
+                        _settle(blk.id)
                         continue
                     blk_is_mock_origin = bool(blk.translation_is_mock) or str(
                         blk.translation_text or ""
@@ -2112,6 +2399,7 @@ class JobManager:
                         )
                     ):
                         _apply_reused_block_postprocessing(blk)
+                        _settle(blk.id)
                         continue
                     if (
                         blk.status == BlockStatus.TRANSLATED
@@ -2130,6 +2418,7 @@ class JobManager:
                             )
                         )
                         history_window = history_window[-2:]
+                        _settle(blk.id)
                         continue
 
                     context_parts = []
@@ -2158,7 +2447,7 @@ class JobManager:
                         newly_inferenced_blocks += 1
                     self.db.save_blocks(doc.id, [blk])
                     page_done_ids.setdefault(blk.page_index, set()).add(blk.id)
-                    pending_work_ids.discard(blk.id)
+                    _settle(blk.id)
                     job.processed_blocks = sum(
                         1
                         for b in blocks
@@ -2176,9 +2465,13 @@ class JobManager:
                             f"Stage 8: 翻訳中 {job.processed_blocks}/{job.total_blocks} ブロック"
                             f" (P.{blk.page_index + 1})"
                         ),
-                        remaining_work_units=len(pending_work_ids),
+                        remaining_translate_units=remaining_units_box[0],
+                        sample_units=(
+                            unit_by_id[blk.id]
+                            if block_source_outcome == "llm_inference"
+                            else None
+                        ),
                         sample_dt=blk_dt if block_source_outcome == "llm_inference" else None,
-                        tail_pages_for_post_eta=len(page_indices),
                     )
 
                     if blk.status == BlockStatus.TRANSLATED and blk.translation_text:
@@ -2587,6 +2880,7 @@ class JobManager:
             job.outputs_stale_reason = None
             has_fallbacks = any(b.status == BlockStatus.FALLBACK_ORIGINAL for b in blocks)
 
+            tracker.finalize()
             if issues or has_fallbacks:
                 job.transition_to(
                     JobState.COMPLETED_WITH_WARNINGS,
@@ -2837,6 +3131,12 @@ class JobManager:
 
             job.started_at = utc_now_iso()
             rt_tracker = _JobProgressTracker(self.db, job, is_retypeset=True)
+            rt_tracker.set_plan(
+                total_pages=len(page_indices),
+                include_translation=False,
+                output_mono=job.config.output_mono_pdf,
+                output_dual=job.config.output_dual_pdf,
+            )
             if job.can_transition_to(JobState.TYPESETTING):
                 job.transition_to(JobState.TYPESETTING, "Stage 10-12: 手動修正のPDF再組版（LLM呼び出しなし）")
             rt_tracker.update(
@@ -3170,6 +3470,7 @@ class JobManager:
             has_fallbacks = any(
                 b.status == BlockStatus.FALLBACK_ORIGINAL for b in working_blocks
             )
+            rt_tracker.finalize()
             if issues or has_fallbacks or untranslated_remaining or requires_reparse_or_retranslate:
                 job.transition_to(
                     JobState.COMPLETED_WITH_WARNINGS,

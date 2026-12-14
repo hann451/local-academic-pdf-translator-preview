@@ -54,6 +54,7 @@ const mockApi = vi.hoisted(() => ({
   fetchDocument: vi.fn(),
   startTranslationJob: vi.fn(),
   fetchJob: vi.fn(),
+  fetchRecentJobs: vi.fn(async () => []),
   fetchDocumentBlocks: vi.fn(async (): Promise<Block[]> => []),
   fetchJobIssues: vi.fn(async () => []),
   fetchJobArtifacts: vi.fn(async () => []),

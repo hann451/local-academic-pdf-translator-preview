@@ -22,6 +22,7 @@ import type {
   Glossary,
   GlossaryEntry,
   Job,
+  JobSummary,
   ModelDownloadJob,
   ModelSelectResponse,
   ModelServerRestartRequest,
@@ -471,6 +472,21 @@ export async function fetchJob(
     `/api/jobs/${encodeURIComponent(jobId)}`,
     options?.signal ? { signal: options.signal } : undefined
   );
+}
+
+export async function fetchRecentJobs(opts?: {
+  limit?: number;
+  activeOnly?: boolean;
+}): Promise<JobSummary[]> {
+  const params = new URLSearchParams();
+  if (opts?.limit !== undefined) {
+    params.set("limit", String(opts.limit));
+  }
+  if (opts?.activeOnly) {
+    params.set("active_only", "true");
+  }
+  const qs = params.toString();
+  return apiRequest<JobSummary[]>(`/api/jobs${qs ? `?${qs}` : ""}`);
 }
 
 export async function cancelTranslationJob(jobId: string): Promise<Job> {

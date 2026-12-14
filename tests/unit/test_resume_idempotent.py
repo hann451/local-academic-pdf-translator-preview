@@ -1039,3 +1039,88 @@ def test_resume_skip_clears_transient_block_warnings_and_sets_reused_block_prove
     assert by_id[b2.id].warnings == []
     assert by_id[b3.id].translation_provenance == "manual_edit"
     assert by_id[b3.id].warnings == []
+
+
+@pytest.mark.parametrize(
+    ("frozen_state", "with_existing_blocks", "expect_translate_calls", "expect_parse_calls"),
+    [
+        (JobState.PREFLIGHT, False, 1, 1),
+        (JobState.PREFLIGHT, True, 1, 1),
+        (JobState.PARSING, False, 1, 1),
+        (JobState.PARSING, True, 1, 1),
+        (JobState.TRANSLATING, True, 1, 0),
+        (JobState.VALIDATING, True, 0, 0),
+        (JobState.TYPESETTING, True, 0, 0),
+    ],
+)
+def test_recovered_frozen_states_resume_via_original_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frozen_state: JobState,
+    with_existing_blocks: bool,
+    expect_translate_calls: int,
+    expect_parse_calls: int,
+) -> None:
+    seed = (
+        _seed_two_blocks(
+            "doc-test-1",
+            first_translated=frozen_state
+            in (JobState.TRANSLATING, JobState.VALIDATING, JobState.TYPESETTING),
+        )
+        if with_existing_blocks
+        else None
+    )
+    if seed is not None and frozen_state in (JobState.VALIDATING, JobState.TYPESETTING):
+        for blk in seed:
+            blk.status = BlockStatus.TRANSLATED
+            blk.translation_text = "翻訳済み"
+            blk.translation_is_mock = True
+
+    mgr, doc, job, pdf_adapter, trans_adapter = _build_env(
+        tmp_path,
+        monkeypatch,
+        initial_state=frozen_state,
+        seed_blocks=seed,
+    )
+
+    recovered = mgr.recover_orphaned_jobs()
+    assert recovered == [job.id]
+    parked = mgr.db.get_job(job.id)
+    assert parked is not None
+    assert parked.state == JobState.INTERRUPTED
+    assert parked.recovered_from_state == frozen_state.value
+
+    resumed = mgr.run_job(job.id, resume=True)
+    assert resumed.state == JobState.COMPLETED
+    assert pdf_adapter.parse_calls == expect_parse_calls
+    assert pdf_adapter.typeset_calls == 1
+    assert len(trans_adapter.calls) == expect_translate_calls
+    assert resumed.recovered_from_state is None
+    persisted = mgr.db.get_job(job.id)
+    assert persisted is not None
+    assert persisted.recovered_from_state is None
+
+
+def test_recovered_created_state_resumes_with_parse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, doc, job, pdf_adapter, trans_adapter = _build_env(
+        tmp_path,
+        monkeypatch,
+        initial_state=JobState.CREATED,
+        seed_blocks=None,
+    )
+    recovered = mgr.recover_orphaned_jobs()
+    assert recovered == [job.id]
+    parked = mgr.db.get_job(job.id)
+    assert parked is not None
+    assert parked.state == JobState.INTERRUPTED
+    assert parked.recovered_from_state == JobState.CREATED.value
+
+    resumed = mgr.run_job(job.id, resume=True)
+    assert resumed.state == JobState.COMPLETED
+    assert pdf_adapter.parse_calls == 1
+    assert pdf_adapter.typeset_calls == 1
+    assert len(trans_adapter.calls) == 1
+    assert resumed.recovered_from_state is None
