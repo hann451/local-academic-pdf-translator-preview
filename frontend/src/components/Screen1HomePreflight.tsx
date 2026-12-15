@@ -654,10 +654,10 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                             onClick={() => setShowModelDrawer((prev) => !prev)}
                           >
                             {showModelDrawer
-                              ? "▲ 閉じる"
+                              ? "閉じる"
                               : activeModel
-                              ? "📦 モデルを変更・追加"
-                              : "📦 モデルを導入・追加"}
+                              ? "モデルを変更・追加"
+                              : "モデルを導入・追加"}
                           </button>
                         )}
                         {onOpenModelsScreen && (
@@ -705,14 +705,14 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                                   <div
                                     data-testid="screen1-verification-history-note"
                                     className="text-meta"
-                                    style={{ marginTop: "2px" }}
+                                    style={{ marginTop: "var(--space-1)" }}
                                   >
                                     過去の検証実績: {verificationStatusLabel(activeModel).detailText}
                                   </div>
                                 </div>
                               )}
                               {matchDisplay.detailJa && (
-                                <div className="text-meta" style={{ marginTop: activeModel ? "4px" : 0 }}>
+                                <div className="text-meta" style={{ marginTop: activeModel ? "var(--space-1)" : 0 }}>
                                   {matchDisplay.detailJa}
                                 </div>
                               )}

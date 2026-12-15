@@ -72,6 +72,11 @@ Utility classes: `.text-prose`, `.text-ui`, `.text-meta`, `.text-mono`.
   `--radius-pill` 999px.
 - Shadows are restricted to three tokens: `--shadow-header`,
   `--shadow-paper` (PDF page), `--shadow-modal`. Cards have **no shadow**.
+  (Focus indicator exception: `.btn-primary:focus-visible` pairs
+  `outline: 3px solid var(--color-focus-ring); outline-offset: 2px;`
+  with `box-shadow: 0 0 0 2px var(--color-surface)` solely as a double-ring
+  focus indicator so the navy focus outline remains legible around Oxford
+  Navy buttons.)
 - No gradients anywhere. No decorative animation on data.
   `prefers-reduced-motion` disables transitions/animations.
 
@@ -80,7 +85,10 @@ Utility classes: `.text-prose`, `.text-ui`, `.text-meta`, `.text-mono`.
 - Header is sticky; the 4 nav tabs are a workflow stepper
   (`.nav-step-num` number chips, `aria-current="step"` on the active tab).
 - Buttons: `.btn` + `.btn-primary` / `.btn-secondary` / `.btn-danger-sm`,
-  sizes `.btn-sm` / `.btn-compact`, min height 38px (44px touch at ≤480px).
+  sizes `.btn-sm` / `.btn-compact`, min height 38px (30px for `.btn-sm` /
+  `.btn-compact` / `.btn-danger-sm` on desktop; 44px touch target at
+  `≤768px` or `@media (pointer: coarse)` including `.details-drawer summary`,
+  `.nav-tab-btn`, `.form-input`, and `select`).
 - Panels: `.card`, `.subpanel`, `.subpanel-subtle`; selectable rows use
   `.selectable-item` (+ `.is-selected`); upload uses `.dropzone`
   (+ `.is-dragging`); formula regions use `.formula-box`,

@@ -124,7 +124,7 @@ a:hover {
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-focus-ring);
+  outline: 3px solid var(--color-focus-ring);
   outline-offset: 2px;
 }
 
@@ -549,7 +549,7 @@ input[type="checkbox"] {
 }
 
 .form-group {
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-5);
 }
 
 .form-group label:not(.form-label) {
@@ -662,6 +662,10 @@ input[type="checkbox"] {
 .btn-primary:hover:not(:disabled) {
   background-color: var(--color-primary-hover);
   border-color: var(--color-primary-hover);
+}
+
+.btn-primary:focus-visible {
+  box-shadow: 0 0 0 2px var(--color-surface);
 }
 
 .btn-secondary {
@@ -1365,6 +1369,26 @@ input[type="checkbox"] {
   line-height: 1.5;
 }
 
+/* Spacing & Layout Utilities */
+.stack-2 > * + * {
+  margin-top: var(--space-2);
+}
+
+.stack-3 > * + * {
+  margin-top: var(--space-3);
+}
+
+.stack-5 > * + * {
+  margin-top: var(--space-5);
+}
+
+.cluster {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
 .license-notice {
   background-color: var(--color-surface-subtle);
   border: 1px solid var(--color-border-subtle);
@@ -1435,6 +1459,24 @@ input[type="checkbox"] {
   }
 }
 
+@media (max-width: 768px), (pointer: coarse) {
+  .btn,
+  .btn-sm,
+  .btn-compact,
+  .btn-danger-sm,
+  .nav-tab-btn,
+  .form-input,
+  select {
+    min-height: 44px;
+  }
+
+  .details-drawer summary {
+    min-height: 44px;
+    padding-top: var(--space-2);
+    padding-bottom: var(--space-2);
+  }
+}
+
 @media (max-width: 480px) {
   .app-header {
     position: static;
@@ -1446,12 +1488,6 @@ input[type="checkbox"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
     gap: var(--space-2);
-  }
-
-  .btn,
-  .nav-tab-btn,
-  .form-input {
-    min-height: 44px;
   }
 
   .nav-tab-btn {
@@ -1471,11 +1507,6 @@ input[type="checkbox"] {
 
   .update-notice-actions {
     width: 100%;
-  }
-
-  .first-run-guide .btn {
-    min-height: 36px;
-    width: auto;
   }
 
   .hero-kpi-divider {

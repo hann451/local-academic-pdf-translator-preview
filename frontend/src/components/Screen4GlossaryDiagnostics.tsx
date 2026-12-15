@@ -516,7 +516,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               {updateCheckResult.latest_commit_message && (
                 <div
                   className="text-meta"
-                  style={{ color: "var(--color-text-secondary)", marginTop: "2px" }}
+                  style={{ color: "var(--color-text-secondary)", marginTop: "var(--space-1)" }}
                 >
                   最新コミット: {updateCheckResult.latest_commit_message}
                 </div>
@@ -844,8 +844,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 {isSavingGlossary
                   ? "保存中..."
                   : selectedGlossaryId
-                  ? "💾 更新を保存"
-                  : "💾 新規保存"}
+                  ? "更新を保存"
+                  : "新規保存"}
               </button>
               {selectedGlossaryId && (
                 <button
@@ -971,7 +971,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   data-testid="glossary-import-file-btn"
                   onClick={() => importFileInputRef.current?.click()}
                 >
-                  📁 ファイルを選択
+                  ファイルを選択
                 </button>
                 <span className="text-meta">
                   CSV / TSV / JSON / TXT をここにドロップ、または選択（UTF-8 / UTF-16 / Shift_JIS 自動判定・5MBまで。Excel は CSV で保存し直してください）
@@ -1020,7 +1020,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 data-testid="preview-import-btn"
                 onClick={handlePreviewImport}
               >
-                🔍 インポート内容を検査・プレビュー
+                インポート内容を検査・プレビュー
               </button>
               {importPreview && importPreview.validCount > 0 && (
                 <button
@@ -1029,7 +1029,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   data-testid="apply-import-btn"
                   onClick={handleApplyImportPreview}
                 >
-                  ✓ 有効な {importPreview.validCount} 件を用語集へ反映
+                  有効な {importPreview.validCount} 件を用語集へ反映
                 </button>
               )}
             </div>

@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.parse
@@ -32,6 +33,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from backend.api.instance_lock import SingleInstanceLock, SingleInstanceLockError
 from backend.config import AppConfig, sanitize_no_proxy_env
 from backend.diagnostics import collect_system_diagnostics
 from backend.domain.models import (
@@ -431,9 +433,13 @@ def create_app(
     llama_server_manager: LlamaServerProcessManager | None = None,
     system_updater: SystemUpdater | None = None,
     recover_orphaned_jobs_on_startup: bool = True,
+    enforce_single_instance: bool = True,
 ) -> FastAPI:
     sanitize_no_proxy_env()
     cfg = config or AppConfig()
+    # NOTE: ensure_directories() and JobManager() run before _lifespan acquires
+    # the single-instance lock. Keep pre-lock initialization strictly
+    # non-destructive (no orphaned-job recovery or destructive DB/file writes).
     cfg.ensure_directories()
     mgr = job_manager or JobManager(config=cfg)
     dl_mgr = model_download_manager or ModelDownloadManager(registry=mgr.model_registry)
@@ -449,12 +455,27 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI):
-        if recover_orphaned_jobs_on_startup:
+        instance_lock: SingleInstanceLock | None = None
+        if enforce_single_instance:
+            lock = SingleInstanceLock(cfg.runtime_dir)
             try:
-                await anyio.to_thread.run_sync(mgr.recover_orphaned_jobs)
-            except Exception:
-                logger.exception("orphaned job recovery failed")
-        yield
+                lock.acquire()
+            except SingleInstanceLockError as exc:
+                print(f"[PaperBridge] ERROR: {exc}", file=sys.stderr, flush=True)
+                raise
+            instance_lock = lock
+            _app.state.instance_lock = instance_lock
+        try:
+            if recover_orphaned_jobs_on_startup:
+                try:
+                    await anyio.to_thread.run_sync(mgr.recover_orphaned_jobs)
+                except Exception:
+                    logger.exception("orphaned job recovery failed")
+            yield
+        finally:
+            if instance_lock is not None:
+                instance_lock.release()
+            _app.state.instance_lock = None
 
     app = FastAPI(
         title="PaperBridge Local API",
