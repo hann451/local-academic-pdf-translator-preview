@@ -15,6 +15,7 @@ describe("Full Application E2E Workflow (Screen 1 -> Screen 2 -> Screen 3 -> Scr
     let retypesetRev = 0;
     let savedManualText: string | null = null;
     let retypesetCalledCount = 0;
+    let probeLlamaCallCount = 0;
 
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -37,6 +38,9 @@ describe("Full Application E2E Workflow (Screen 1 -> Screen 2 -> Screen 3 -> Scr
 
       if (url.includes("/api/diagnostics")) {
         const isProbed = url.includes("probe_llama=true");
+        if (isProbed) {
+          probeLlamaCallCount += 1;
+        }
         return new Response(
           JSON.stringify({
             os_name: "Windows",
@@ -445,6 +449,9 @@ describe("Full Application E2E Workflow (Screen 1 -> Screen 2 -> Screen 3 -> Scr
 
       if (method === "GET" && url.startsWith("/api/models")) {
         const isProbe = url.includes("probe_llama=true");
+        if (isProbe) {
+          probeLlamaCallCount += 1;
+        }
         const activeReg = {
           registration_id: "reg-plamo-3-translate-2b-q4_k_m-e2e",
           catalog_model_id: "plamo-3-translate-2b-q4_k_m",
@@ -617,17 +624,23 @@ describe("Full Application E2E Workflow (Screen 1 -> Screen 2 -> Screen 3 -> Scr
     });
     expect(retypesetCalledCount).toBe(1);
 
-    // 6. Navigate to Screen 4 and probe llama-server
+    // 6. Navigate to Screen 4: shared connection store already reflects startup auto-probe ("matched"), then manual probe confirms
     fireEvent.click(screen.getByTestId("nav-screen4-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("screen4-glossary-diagnostics")).toBeInTheDocument();
     });
-    expect(screen.getByTestId("diag-llama-status")).toHaveTextContent("未確認");
+    expect(screen.getByTestId("diag-llama-status")).toHaveTextContent(
+      "実機接続正常 (connected — モデル: plamo-3-translate)"
+    );
+    const probeCallsBeforeManual = probeLlamaCallCount;
+    expect(probeCallsBeforeManual).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByTestId("probe-llama-btn"));
     await waitFor(() => {
+      expect(probeLlamaCallCount).toBe(probeCallsBeforeManual + 1);
       expect(screen.getByTestId("diag-llama-status")).toHaveTextContent(
         "実機接続正常 (connected — モデル: plamo-3-translate)"
       );
+      expect(screen.getByTestId("probe-llama-btn")).toHaveTextContent("✓ 確認完了");
     });
 
     fetchMock.mockRestore();

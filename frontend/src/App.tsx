@@ -59,6 +59,7 @@ import { Screen1HomePreflight } from "./components/Screen1HomePreflight";
 import { Screen2ProtectionEditor } from "./components/Screen2ProtectionEditor";
 import { Screen3ProgressReview } from "./components/Screen3ProgressReview";
 import { Screen4GlossaryDiagnostics } from "./components/Screen4GlossaryDiagnostics";
+import { ToastViewport, useToastQueue } from "./components/ToastHost";
 import type {
   ArtifactSaveResult,
   ArtifactType,
@@ -85,6 +86,12 @@ import type {
   TranslationJobConfig,
   ValidationIssue,
 } from "./types/api";
+import {
+  buildServerMatchFromDiagnostics,
+  INITIAL_SHARED_CONNECTION_STATE,
+  isServerMatchConnected,
+  type SharedServerConnectionState,
+} from "./types/connection";
 import type { BBox4 } from "./utils/coordinates";
 import {
   DEFAULT_DOCUMENT_TITLE,
@@ -128,6 +135,15 @@ export interface AppProps {
 
 export const UPDATE_RECONNECT_TIMEOUT_SEC = 180;
 
+const ACTIVE_JOB_STATES = new Set<JobState>([
+  "created",
+  "preflight",
+  "parsing",
+  "translating",
+  "validating",
+  "typesetting",
+]);
+
 export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [activeScreen, setActiveScreen] = useState<ScreenId>("screen1");
   const [pendingNavScreen, setPendingNavScreen] = useState<ScreenId | null>(null);
@@ -160,11 +176,24 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [glossaries, setGlossaries] = useState<Glossary[]>([]);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
   const [hasProbedLlama, setHasProbedLlama] = useState<boolean>(false);
+  const [connectionState, setConnectionState] = useState<SharedServerConnectionState>(
+    INITIAL_SHARED_CONNECTION_STATE
+  );
+  const overviewRequestSeqRef = useRef<number>(0);
+  const probeRequestSeqRef = useRef<number>(0);
+  const { toasts, pushToast, dismissToast } = useToastQueue();
   const [modelsOverview, setModelsOverview] = useState<ModelsOverviewResponse | null>(null);
+  const initialAutoProbeEvaluatedRef = useRef<boolean>(false);
   const [activeModelDownload, setActiveModelDownload] = useState<ModelDownloadJob | null>(null);
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
   const [isSwitchingServer, setIsSwitchingServer] = useState<boolean>(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const startJobLockRef = useRef<boolean>(false);
+  const serverRestartLockRef = useRef<boolean>(false);
+  const cancelJobLockRef = useRef<boolean>(false);
+  const resumeJobLockRef = useRef<boolean>(false);
+  const retranslateLockRef = useRef<boolean>(false);
+  const retypesetLockRef = useRef<boolean>(false);
 
   // Loading & Error Flags
   const [isUploading, setIsUploading] = useState<boolean>(false);
@@ -242,31 +271,160 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     }
   }, []);
 
-  const refreshModelsOverview = useCallback(
-    async (probeLlama: boolean = false) => {
-      setIsLoadingModels(true);
-      setModelsError(null);
-      try {
-        const overview = await fetchModelsOverview(probeLlama);
-        setModelsOverview(overview);
-        syncJobConfigWithOverview(overview);
-        if (probeLlama) {
-          setHasProbedLlama(true);
-        }
-        const runningDl = overview.downloads.find(
-          (dl) => dl.status === "downloading" || dl.status === "verifying"
-        );
-        if (runningDl) {
-          setActiveModelDownload(runningDl);
-        }
-      } catch (err) {
-        setModelsError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setIsLoadingModels(false);
+  const applyOverviewMetadata = useCallback(
+    (overview: ModelsOverviewResponse, overviewSeq: number): boolean => {
+      if (overviewSeq !== overviewRequestSeqRef.current) return false;
+      setModelsOverview(overview);
+      syncJobConfigWithOverview(overview);
+      const runningDl = overview.downloads.find(
+        (dl) => dl.status === "downloading" || dl.status === "verifying"
+      );
+      if (runningDl) {
+        setActiveModelDownload(runningDl);
       }
+      return true;
     },
     [syncJobConfigWithOverview]
   );
+
+  const applyOverviewToSharedStore = useCallback(
+    (
+      overview: ModelsOverviewResponse,
+      probeLlama: boolean,
+      overviewSeq: number,
+      probeSeq?: number
+    ) => {
+      applyOverviewMetadata(overview, overviewSeq);
+      if (probeLlama) {
+        if (probeSeq === undefined || probeSeq !== probeRequestSeqRef.current) return;
+        const sm = overview.server_match ?? null;
+        setConnectionState({
+          probeState: "done",
+          serverMatch: sm,
+          loadedModelName:
+            sm?.running_loaded_alias || sm?.running_identified_display_name || null,
+          requestSeq: probeSeq,
+        });
+        return;
+      }
+      if (overviewSeq !== overviewRequestSeqRef.current) return;
+      setConnectionState((prev) => {
+        if (prev.probeState === "probing") {
+          return prev;
+        }
+        if (!overview.active_model) {
+          if (prev.probeState === "idle" && prev.serverMatch === null) {
+            return prev;
+          }
+          return {
+            probeState: "idle",
+            serverMatch: null,
+            loadedModelName: null,
+            requestSeq: probeRequestSeqRef.current,
+          };
+        }
+        if (overview.server_match) {
+          const sm = overview.server_match;
+          return {
+            probeState: "done",
+            serverMatch: sm,
+            loadedModelName:
+              sm.running_loaded_alias || sm.running_identified_display_name || null,
+            requestSeq: probeRequestSeqRef.current,
+          };
+        }
+        const activeChanged =
+          Boolean(prev.serverMatch?.active_registration_id) &&
+          prev.serverMatch?.active_registration_id !== overview.active_model_id;
+        if (activeChanged) {
+          return {
+            probeState: "idle",
+            serverMatch: null,
+            loadedModelName: null,
+            requestSeq: probeRequestSeqRef.current,
+          };
+        }
+        return prev;
+      });
+    },
+    [applyOverviewMetadata]
+  );
+
+  const refreshModelsOverview = useCallback(
+    async (
+      probeLlama: boolean = false,
+      opts?: {
+        silent?: boolean;
+        markProbed?: boolean;
+        overviewSeq?: number;
+        probeSeq?: number;
+      }
+    ) => {
+      const silent = opts?.silent ?? false;
+      const markProbed = opts?.markProbed ?? probeLlama;
+      const overviewSeq = opts?.overviewSeq ?? ++overviewRequestSeqRef.current;
+      const probeSeq = probeLlama
+        ? (opts?.probeSeq ?? ++probeRequestSeqRef.current)
+        : undefined;
+      if (!silent) {
+        setIsLoadingModels(true);
+        setModelsError(null);
+      }
+      if (probeLlama && probeSeq !== undefined) {
+        setConnectionState((prev) => ({
+          ...prev,
+          probeState: "probing",
+          requestSeq: probeSeq,
+        }));
+      }
+      try {
+        const overview = await fetchModelsOverview(probeLlama);
+        applyOverviewToSharedStore(overview, probeLlama, overviewSeq, probeSeq);
+        if (markProbed && probeSeq === probeRequestSeqRef.current) {
+          setHasProbedLlama(true);
+        }
+      } catch (err) {
+        if (probeLlama && probeSeq === probeRequestSeqRef.current) {
+          setConnectionState({
+            probeState: "failed",
+            serverMatch: null,
+            loadedModelName: null,
+            requestSeq: probeSeq,
+          });
+        }
+        if (!silent && overviewSeq === overviewRequestSeqRef.current) {
+          setModelsError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!silent) {
+          setIsLoadingModels(false);
+        }
+      }
+    },
+    [applyOverviewToSharedStore]
+  );
+
+  useEffect(() => {
+    if (initialAutoProbeEvaluatedRef.current || !modelsOverview) {
+      return;
+    }
+    initialAutoProbeEvaluatedRef.current = true;
+    const hasRunningJob =
+      Boolean(modelsOverview.has_active_translation_job) ||
+      Boolean(currentJob && ACTIVE_JOB_STATES.has(currentJob.state));
+    if (
+      modelsOverview.active_model &&
+      jobConfig.use_mock_translator === false &&
+      !hasRunningJob
+    ) {
+      void refreshModelsOverview(true, { silent: true, markProbed: false });
+    }
+  }, [
+    modelsOverview,
+    jobConfig.use_mock_translator,
+    currentJob,
+    refreshModelsOverview,
+  ]);
 
   const loadInitialSessionAndData = useCallback(async () => {
     try {
@@ -824,6 +982,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         setProtectionRegions([]);
         setBlockSplits([]);
       }
+      pushToast("PDFを登録しました");
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -835,7 +994,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     allowPendingSplits?: boolean;
   }) => {
     userActedRef.current = true;
-    if (!currentDocument) return;
+    if (!currentDocument || startJobLockRef.current) return;
+    startJobLockRef.current = true;
     setIsStartingJob(true);
     setJobStartError(null);
     setJobActionError(null);
@@ -876,6 +1036,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     } catch (err) {
       setJobStartError(err instanceof Error ? err.message : String(err));
     } finally {
+      startJobLockRef.current = false;
       setIsStartingJob(false);
     }
   };
@@ -1065,7 +1226,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
 
   // --- Screen 3 Handlers ---
   const handleCancelJob = async () => {
-    if (!currentJob || !currentDocument) return;
+    if (!currentJob || !currentDocument || cancelJobLockRef.current) return;
+    cancelJobLockRef.current = true;
     setIsCancelingJob(true);
     setJobActionError(null);
     try {
@@ -1078,12 +1240,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         formatJobActionError("cancel", err, getExpectedJobModelLabel(currentJob))
       );
     } finally {
+      cancelJobLockRef.current = false;
       setIsCancelingJob(false);
     }
   };
 
   const handleResumeJob = async () => {
-    if (!currentJob || !currentDocument) return;
+    if (!currentJob || !currentDocument || resumeJobLockRef.current) return;
+    resumeJobLockRef.current = true;
     setIsResumingJob(true);
     setJobActionError(null);
     try {
@@ -1108,6 +1272,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         formatJobActionError("resume", err, getExpectedJobModelLabel(currentJob))
       );
     } finally {
+      resumeJobLockRef.current = false;
       setIsResumingJob(false);
     }
   };
@@ -1131,11 +1296,13 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     setBlocks((prev) =>
       prev.map((b) => (b.id === updatedBlock.id ? updatedBlock : b))
     );
+    pushToast("手動修正を保存しました");
     return updatedBlock;
   };
 
   const handleRetranslateBlock = async (blockId: string) => {
-    if (!currentJob || !currentDocument) return;
+    if (!currentJob || !currentDocument || retranslateLockRef.current) return;
+    retranslateLockRef.current = true;
     setIsRetranslatingBlock(true);
     setJobActionError(null);
     try {
@@ -1158,12 +1325,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         formatJobActionError("retranslate", err, getExpectedJobModelLabel(currentJob))
       );
     } finally {
+      retranslateLockRef.current = false;
       setIsRetranslatingBlock(false);
     }
   };
 
-  const handleRetypesetJob = async (allowValidationWarnings: boolean) => {
-    if (!currentJob || !currentDocument) return;
+  const handleRetypesetJob = async (allowValidationWarnings: boolean): Promise<boolean> => {
+    if (!currentJob || !currentDocument || retypesetLockRef.current) return false;
+    retypesetLockRef.current = true;
     setIsRetypesetting(true);
     setRetypesetMessage(null);
     setRetypesetError(null);
@@ -1183,9 +1352,13 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             : "。"
         }`
       );
+      pushToast("PDFの再組版が完了しました");
+      return true;
     } catch (err) {
       setRetypesetError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
+      retypesetLockRef.current = false;
       setIsRetypesetting(false);
     }
   };
@@ -1198,6 +1371,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     if (!currentJob) return;
     if (options?.chooseLocation === false) {
       const dl = await downloadArtifactFile(currentJob.id, artifactType, fallbackName);
+      pushToast("成果物をダウンロードしました");
       return {
         canceled: false,
         filename: dl.filename,
@@ -1207,36 +1381,116 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         revokedUrl: dl.revokedUrl,
       };
     }
-    return saveArtifactWithPicker(currentJob.id, artifactType, fallbackName);
+    const saved = await saveArtifactWithPicker(currentJob.id, artifactType, fallbackName);
+    if (!saved.canceled) {
+      pushToast("成果物を保存しました");
+    }
+    return saved;
   };
 
   // --- Screen 4 & Model Management Handlers ---
-  const handleRefreshDiagnostics = async (probeLlama: boolean) => {
+  const handleRefreshDiagnostics = async (probeLlama: boolean): Promise<boolean> => {
+    const overviewSeq = ++overviewRequestSeqRef.current;
+    const probeSeq = probeLlama ? ++probeRequestSeqRef.current : undefined;
     setIsLoadingDiagnostics(true);
     setDiagnosticsError(null);
+    if (probeLlama && probeSeq !== undefined) {
+      setConnectionState((prev) => ({
+        ...prev,
+        probeState: "probing",
+        requestSeq: probeSeq,
+      }));
+    }
     try {
-      const diag = await fetchSystemDiagnostics(probeLlama);
-      setDiagnostics(diag);
-      if (probeLlama) {
-        setHasProbedLlama(true);
+      // Only fetchSystemDiagnostics probes llama when probeLlama=true; overview refreshes metadata without double-probing.
+      const [diagResult, overviewResult] = await Promise.allSettled([
+        fetchSystemDiagnostics(probeLlama),
+        fetchModelsOverview(false),
+      ]);
+
+      if (overviewResult.status === "fulfilled") {
+        if (probeLlama) {
+          applyOverviewMetadata(overviewResult.value, overviewSeq);
+        } else {
+          applyOverviewToSharedStore(overviewResult.value, false, overviewSeq);
+        }
       }
-      void refreshModelsOverview(probeLlama);
-    } catch (err) {
-      setDiagnosticsError(err instanceof Error ? err.message : String(err));
+
+      if (probeLlama && probeSeq !== undefined && probeSeq !== probeRequestSeqRef.current) {
+        return false;
+      }
+
+      if (diagResult.status === "rejected") {
+        const err = diagResult.reason;
+        setDiagnosticsError(err instanceof Error ? err.message : String(err));
+        if (probeLlama && probeSeq !== undefined) {
+          setConnectionState({
+            probeState: "failed",
+            serverMatch: null,
+            loadedModelName: null,
+            requestSeq: probeSeq,
+          });
+        }
+        return false;
+      }
+
+      const diag = diagResult.value;
+      setDiagnostics(diag);
+      if (!probeLlama) {
+        return true;
+      }
+
+      setHasProbedLlama(true);
+      const derivedMatch = buildServerMatchFromDiagnostics(diag);
+      if (!derivedMatch) {
+        setConnectionState({
+          probeState: "failed",
+          serverMatch: null,
+          loadedModelName: null,
+          requestSeq: probeSeq ?? probeRequestSeqRef.current,
+        });
+        return false;
+      }
+
+      setConnectionState({
+        probeState: "done",
+        serverMatch: derivedMatch,
+        loadedModelName:
+          diag.loaded_model_name ?? derivedMatch.running_loaded_alias ?? null,
+        requestSeq: probeSeq ?? probeRequestSeqRef.current,
+      });
+
+      const connected = isServerMatchConnected(diag, derivedMatch);
+      if (connected) {
+        pushToast("推論サーバーの接続を確認しました");
+      }
+      return connected;
     } finally {
       setIsLoadingDiagnostics(false);
     }
   };
 
   const handleRefreshModels = async (probeLlama: boolean): Promise<void> => {
-    await refreshModelsOverview(probeLlama);
+    const overviewSeq = ++overviewRequestSeqRef.current;
+    const probeSeq = probeLlama ? ++probeRequestSeqRef.current : undefined;
+    await refreshModelsOverview(probeLlama, { overviewSeq, probeSeq });
     try {
-      const diag = await fetchSystemDiagnostics(probeLlama);
+      // Avoid double-probing llama: refreshModelsOverview(true) already probed when probeLlama=true.
+      const diag = await fetchSystemDiagnostics(false);
+      if (probeLlama && probeSeq !== probeRequestSeqRef.current) return;
       setDiagnostics(diag);
       if (probeLlama) {
         setHasProbedLlama(true);
+        if (diag.loaded_model_name) {
+          setConnectionState((prev) => ({
+            ...prev,
+            loadedModelName:
+              prev.loadedModelName || diag.loaded_model_name || null,
+          }));
+        }
       }
     } catch (err) {
+      if (probeLlama && probeSeq !== probeRequestSeqRef.current) return;
       setDiagnosticsError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -1265,6 +1519,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   };
 
   const handleSelectModel = async (registrationId: string): Promise<void> => {
+    // Invalidate any in-flight probe started for the previous active model
+    probeRequestSeqRef.current += 1;
     await selectActiveModel(registrationId, true);
     await handleRefreshModels(true);
   };
@@ -1298,6 +1554,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const handleRestartLlamaServer = async (
     registrationId?: string | null
   ): Promise<ModelServerRestartResponse> => {
+    if (serverRestartLockRef.current) {
+      throw new Error("推論サーバーの起動・切替処理を実行中です。");
+    }
+    serverRestartLockRef.current = true;
     setIsSwitchingServer(true);
     setModelsError(null);
     try {
@@ -1305,6 +1565,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         registrationId ? { registration_id: registrationId } : {}
       );
       await handleRefreshModels(true);
+      pushToast("推論サーバーの準備が完了しました");
       return res;
     } catch (err) {
       try {
@@ -1314,6 +1575,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       }
       throw err;
     } finally {
+      serverRestartLockRef.current = false;
       setIsSwitchingServer(false);
     }
   };
@@ -1325,6 +1587,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     const created = await createGlossary(name, entries);
     const gls = await fetchGlossaries();
     setGlossaries(gls);
+    pushToast("用語集を保存しました");
     return created;
   };
 
@@ -1336,6 +1599,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     const updated = await updateGlossary(glossaryId, name, entries);
     const gls = await fetchGlossaries();
     setGlossaries(gls);
+    pushToast("用語集を保存しました");
     return updated;
   };
 
@@ -1642,10 +1906,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             )}
             <Screen1HomePreflight
             currentDocument={currentDocument}
+            currentJob={currentJob}
+            lastJobCandidate={lastJobCandidate}
             jobConfig={jobConfig}
             glossaries={glossaries}
             llamaServerUrl={diagnostics?.llama_server_url ?? null}
             modelsOverview={modelsOverview}
+            modelsProbeState={connectionState.probeState}
+            serverConnectionState={connectionState}
             activeModelDownload={activeModelDownload}
             isLoadingModels={isLoadingModels}
             isSwitchingServer={isSwitchingServer}
@@ -1659,6 +1927,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             onOpenProtectionScreen={() => handleNavigate("screen2")}
             onOpenModelsScreen={() => handleNavigate("screen4")}
             onRefreshModels={handleRefreshModels}
+            onProbeServer={() => refreshModelsOverview(true)}
+            onStartServer={() =>
+              handleRestartLlamaServer(modelsOverview?.active_model_id ?? null)
+            }
             onBrowseLocalModelFile={handleBrowseLocalModelFile}
             onRegisterLocalModel={handleRegisterLocalModel}
             onSelectModel={handleSelectModel}
@@ -1735,6 +2007,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             glossaries={glossaries}
             diagnostics={diagnostics}
             hasProbedLlama={hasProbedLlama}
+            serverConnectionState={connectionState}
             isLoadingDiagnostics={isLoadingDiagnostics}
             diagnosticsError={diagnosticsError}
             modelsOverview={modelsOverview}
@@ -1773,6 +2046,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
           />
         )}
       </main>
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 };

@@ -32,6 +32,7 @@ import {
   type BBox4,
 } from "../utils/coordinates";
 import { displayPageToIndex0 } from "../utils/pageRange";
+import { ButtonSpinner } from "../utils/useActionButtonState";
 import { PdfPageCanvas } from "./PdfPageCanvas";
 
 export interface Screen2Props {
@@ -360,6 +361,8 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
   const suppressClickTimeoutRef = useRef<number | null>(null);
   const wheelDeltaAccumRef = useRef<number>(0);
   const wheelLastEventTsRef = useRef<number>(0);
+  const startJobLockRef = useRef<boolean>(false);
+  const [isLocalStartingJob, setIsLocalStartingJob] = useState<boolean>(false);
 
   const hasUnsavedEdits = Boolean(
     splitPreview !== null ||
@@ -1326,9 +1329,17 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 className="btn btn-secondary"
                 data-testid="screen2-refresh-sync-btn"
                 disabled={syncStatus === "loading" || isParsing || saveStatus === "saving"}
+                aria-busy={syncStatus === "loading" || undefined}
                 onClick={() => void handleRequestSync(false)}
               >
-                {syncStatus === "loading" ? "取得中..." : "🔄 再同期"}
+                {syncStatus === "loading" ? (
+                  <>
+                    <ButtonSpinner />
+                    <span>取得中...</span>
+                  </>
+                ) : (
+                  "再同期"
+                )}
               </button>
             )}
             <button
@@ -1336,9 +1347,17 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               className="btn btn-secondary"
               data-testid="reparse-blocks-btn"
               disabled={isParsing || syncStatus === "loading"}
+              aria-busy={isParsing || undefined}
               onClick={() => void onReparseBlocks()}
             >
-              {isParsing ? "解析中..." : "ブロック再解析"}
+              {isParsing ? (
+                <>
+                  <ButtonSpinner />
+                  <span>解析中...</span>
+                </>
+              ) : (
+                "ブロック再解析"
+              )}
             </button>
             {onReapplyAutoProtection && (
               <button
@@ -1356,17 +1375,34 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
               className="btn btn-primary"
               data-testid="screen2-start-job-btn"
               disabled={
+                isLocalStartingJob ||
                 syncStatus === "loading" ||
                 syncStatus === "error" ||
                 (pendingSplits.length > 0 && !allowPendingSplitsStart)
               }
-              onClick={() =>
-                void onProceedToStartJob(
-                  allowPendingSplitsStart ? { allowPendingSplits: true } : undefined
-                )
-              }
+              aria-busy={isLocalStartingJob || undefined}
+              onClick={async () => {
+                if (startJobLockRef.current || isLocalStartingJob) return;
+                startJobLockRef.current = true;
+                setIsLocalStartingJob(true);
+                try {
+                  await onProceedToStartJob(
+                    allowPendingSplitsStart ? { allowPendingSplits: true } : undefined
+                  );
+                } finally {
+                  startJobLockRef.current = false;
+                  setIsLocalStartingJob(false);
+                }
+              }}
             >
-              この設定で翻訳を開始 ▶
+              {isLocalStartingJob ? (
+                <>
+                  <ButtonSpinner />
+                  <span>翻訳ジョブを起動中...</span>
+                </>
+              ) : (
+                "この設定で翻訳を開始"
+              )}
             </button>
           </div>
         </div>
@@ -1408,7 +1444,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 data-testid="screen2-retry-sync-btn"
                 onClick={() => void handleRequestSync(false)}
               >
-                🔄 再取得
+                再取得
               </button>
             )}
           </div>
@@ -2193,7 +2229,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                         disabled={isConfirmingSplit}
                         onClick={() => void handleConfirmSplit()}
                       >
-                        {isConfirmingSplit ? "確定・保存中..." : "✂ 分割を確定して保存"}
+                        {isConfirmingSplit ? "確定・保存中..." : "分割を確定して保存"}
                       </button>
                       <button
                         type="button"

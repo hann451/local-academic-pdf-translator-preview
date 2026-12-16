@@ -16,8 +16,10 @@ import type {
   SystemUpdateApplyResponse,
   SystemUpdateCheckResponse,
 } from "../types/api";
+import type { SharedServerConnectionState } from "../types/connection";
 import { decodeTextFile, type DetectedTextEncoding } from "../utils/fileDecoder";
 import { parseGlossaryInput, type GlossaryParseReport } from "../utils/glossaryParser";
+import { ButtonSpinner, useTransientSuccess } from "../utils/useActionButtonState";
 import { ModelLicenseNotice, resolveActiveCatalogModel } from "./ModelLicenseNotice";
 import {
   describeServerMatchStatus,
@@ -29,6 +31,7 @@ export interface Screen4Props {
   glossaries: Glossary[];
   diagnostics: SystemDiagnostics | null;
   hasProbedLlama: boolean;
+  serverConnectionState?: SharedServerConnectionState;
   isLoadingDiagnostics: boolean;
   diagnosticsError: string | null;
   modelsOverview?: ModelsOverviewResponse | null;
@@ -36,7 +39,7 @@ export interface Screen4Props {
   isLoadingModels?: boolean;
   isSwitchingServer?: boolean;
   modelsError?: string | null;
-  onRefreshDiagnostics: (probeLlama: boolean) => Promise<void>;
+  onRefreshDiagnostics: (probeLlama: boolean) => Promise<boolean | void>;
   onRefreshModels?: (probeLlama: boolean) => Promise<void>;
   onBrowseLocalModelFile?: () => Promise<string | null>;
   onRegisterLocalModel?: (payload: RegisterLocalModelRequest) => Promise<RegisteredModel>;
@@ -89,6 +92,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   glossaries,
   diagnostics,
   hasProbedLlama,
+  serverConnectionState,
   isLoadingDiagnostics,
   diagnosticsError,
   modelsOverview = null,
@@ -153,6 +157,12 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   const [isSavingGlossary, setIsSavingGlossary] = useState<boolean>(false);
   const [systemActionFeedback, setSystemActionFeedback] = useState<string | null>(null);
   const [diagSwitchError, setDiagSwitchError] = useState<string | null>(null);
+  const saveGlossaryLockRef = useRef<boolean>(false);
+  const deleteGlossaryLockRef = useRef<boolean>(false);
+  const probeLockRef = useRef<boolean>(false);
+  const restartLockRef = useRef<boolean>(false);
+  const glossarySaveSuccess = useTransientSuccess(1800);
+  const probeSuccess = useTransientSuccess(1800);
   const [showUpdateConfirmModal, setShowUpdateConfirmModal] = useState<boolean>(false);
   const [localUpdateError, setLocalUpdateError] = useState<string | null>(null);
 
@@ -321,10 +331,12 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   };
 
   const handleSaveGlossary = async () => {
+    if (saveGlossaryLockRef.current || isSavingGlossary) return;
     if (!glossaryName.trim()) {
       setGlossaryError("用語集の名前を入力してください。");
       return;
     }
+    saveGlossaryLockRef.current = true;
     setIsSavingGlossary(true);
     setGlossaryError(null);
     setGlossaryMessage(null);
@@ -345,30 +357,110 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           `新規用語集「${created.name}」を作成しました (${created.entries.length}語, v${created.version})。`
         );
       }
+      glossarySaveSuccess.triggerSuccess();
     } catch (err) {
       setGlossaryError(err instanceof Error ? err.message : String(err));
     } finally {
+      saveGlossaryLockRef.current = false;
       setIsSavingGlossary(false);
     }
   };
 
   const handleDeleteCurrentGlossary = async () => {
-    if (!selectedGlossaryId) return;
+    if (!selectedGlossaryId || deleteGlossaryLockRef.current || isSavingGlossary) return;
+    deleteGlossaryLockRef.current = true;
     setIsSavingGlossary(true);
     setGlossaryError(null);
     try {
       await onDeleteGlossary(selectedGlossaryId);
       selectGlossary(null);
+      glossarySaveSuccess.resetSuccess();
       setGlossaryMessage("用語集を削除しました。");
     } catch (err) {
       setGlossaryError(err instanceof Error ? err.message : String(err));
     } finally {
+      deleteGlossaryLockRef.current = false;
       setIsSavingGlossary(false);
     }
   };
 
-  // Determine explicit connection label from server response (never hardcoded)
+  const handleProbeDiagnosticsClick = async () => {
+    if (probeLockRef.current || isLoadingDiagnostics) return;
+    probeLockRef.current = true;
+    probeSuccess.resetSuccess();
+    try {
+      const ok = await onRefreshDiagnostics(true);
+      if (ok !== false) {
+        probeSuccess.triggerSuccess();
+      }
+    } catch {
+      // Do not show success morph if diagnostics probe throws
+    } finally {
+      probeLockRef.current = false;
+    }
+  };
+
+  const sharedConnectedStatuses = new Set([
+    "matched",
+    "matched_same_model_different_path",
+    "server_path_unverified",
+  ]);
+
+  // Determine explicit connection label from shared connection store (or standalone diagnostics fallback)
   const renderConnectionBadge = (diag: SystemDiagnostics) => {
+    if (serverConnectionState !== undefined) {
+      const { probeState, serverMatch, loadedModelName } = serverConnectionState;
+      if (probeState === "probing") {
+        return (
+          <span data-testid="diag-llama-status" className="badge badge-neutral">
+            確認中 (probing)
+          </span>
+        );
+      }
+      if (probeState === "failed") {
+        return (
+          <span data-testid="diag-llama-status" className="badge badge-warning">
+            確認失敗 (probe_failed)
+          </span>
+        );
+      }
+      if (probeState === "idle" || !serverMatch) {
+        return (
+          <span data-testid="diag-llama-status" className="badge badge-neutral">
+            未確認 (not_probed)
+          </span>
+        );
+      }
+      if (serverMatch.match_status === "server_unreachable") {
+        return (
+          <span data-testid="diag-llama-status" className="badge badge-error">
+            接続できない (server_unreachable)
+          </span>
+        );
+      }
+      if (
+        sharedConnectedStatuses.has(serverMatch.match_status) ||
+        serverMatch.match_status === "mismatch"
+      ) {
+        const modelLabel =
+          loadedModelName ||
+          serverMatch.running_loaded_alias ||
+          serverMatch.running_identified_display_name ||
+          diag.loaded_model_name ||
+          "不明";
+        return (
+          <span data-testid="diag-llama-status" className="badge badge-success">
+            実機接続正常 (connected — モデル: {modelLabel})
+          </span>
+        );
+      }
+      return (
+        <span data-testid="diag-llama-status" className="badge badge-warning">
+          ステータス: {serverMatch.match_status}
+        </span>
+      );
+    }
+
     const status = diag.llama_connection_status;
     if (status === "not_probed" || (!hasProbedLlama && status === "not_connected")) {
       return (
@@ -478,7 +570,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               disabled={isCheckingUpdate || isApplyingUpdate || !onCheckUpdate}
               onClick={() => void handleCheckUpdateClick()}
             >
-              {isCheckingUpdate ? "確認中..." : "🔄 更新を確認"}
+              {isCheckingUpdate ? "確認中..." : "更新を確認"}
             </button>
           </div>
         </div>
@@ -803,6 +895,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               isLoading={isLoadingModels}
               isSwitchingServer={isSwitchingServer}
               error={modelsError}
+              probeState={serverConnectionState?.probeState}
+              serverMatchOverride={serverConnectionState?.serverMatch}
               onRefreshModels={onRefreshModels}
               onBrowseLocalFile={onBrowseLocalModelFile}
               onRegisterLocalModel={onRegisterLocalModel}
@@ -870,17 +964,28 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               />
               <button
                 type="button"
-                className="btn btn-primary"
+                className={`btn btn-primary${glossarySaveSuccess.isSuccess ? " btn-success-morph" : ""}`}
                 data-testid="save-glossary-btn"
                 disabled={isSavingGlossary}
+                aria-busy={isSavingGlossary || undefined}
                 onClick={() => void handleSaveGlossary()}
               >
-                {isSavingGlossary
-                  ? "保存中..."
-                  : selectedGlossaryId
-                  ? "更新を保存"
-                  : "新規保存"}
+                {isSavingGlossary ? (
+                  <>
+                    <ButtonSpinner />
+                    <span>保存中...</span>
+                  </>
+                ) : glossarySaveSuccess.isSuccess ? (
+                  "✓ 保存しました"
+                ) : selectedGlossaryId ? (
+                  "更新を保存"
+                ) : (
+                  "新規保存"
+                )}
               </button>
+              <span className="sr-only" aria-live="polite">
+                {glossarySaveSuccess.isSuccess ? "用語集を保存しました" : ""}
+              </span>
               {selectedGlossaryId && (
                 <button
                   type="button"
@@ -1226,15 +1331,38 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               >
                 再取得
               </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="probe-llama-btn"
-                disabled={isLoadingDiagnostics}
-                onClick={() => void onRefreshDiagnostics(true)}
-              >
-                {isLoadingDiagnostics ? "確認中..." : "🔌 推論サーバ疎通確認"}
-              </button>
+              {(() => {
+                const showProbeSuccess =
+                  probeSuccess.isSuccess &&
+                  serverConnectionState?.probeState !== "failed" &&
+                  serverConnectionState?.serverMatch?.match_status !== "server_unreachable";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-primary${showProbeSuccess ? " btn-success-morph" : ""}`}
+                      data-testid="probe-llama-btn"
+                      disabled={isLoadingDiagnostics}
+                      aria-busy={isLoadingDiagnostics || undefined}
+                      onClick={() => void handleProbeDiagnosticsClick()}
+                    >
+                      {isLoadingDiagnostics ? (
+                        <>
+                          <ButtonSpinner />
+                          <span>確認中...</span>
+                        </>
+                      ) : showProbeSuccess ? (
+                        "✓ 確認完了"
+                      ) : (
+                        "推論サーバ疎通確認"
+                      )}
+                    </button>
+                    <span className="sr-only" aria-live="polite">
+                      {showProbeSuccess ? "推論サーバの接続を確認しました" : ""}
+                    </span>
+                  </>
+                );
+              })()}
             </div>
           </div>
 
@@ -1316,6 +1444,29 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   <dt>モデル一致状態</dt>
                   <dd data-testid="diag-model-server-match">
                     {(() => {
+                      if (serverConnectionState !== undefined) {
+                        const info = describeServerMatchStatus(
+                          serverConnectionState.serverMatch,
+                          undefined,
+                          serverConnectionState.probeState
+                        );
+                        const displayMessage =
+                          serverConnectionState.serverMatch?.message_ja ||
+                          info.detailJa;
+                        return (
+                          <>
+                            <span className={`badge ${info.badgeClass}`}>{info.labelJa}</span>{" "}
+                            {displayMessage && (
+                              <span
+                                className="text-meta"
+                                style={{ color: "var(--color-text-secondary)" }}
+                              >
+                                {displayMessage}
+                              </span>
+                            )}
+                          </>
+                        );
+                      }
                       const fallbackCode = diagnostics.model_server_match_status || "not_probed";
                       const syntheticMatch =
                         modelsOverview?.server_match ??
@@ -1354,7 +1505,37 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   <dt>推論サーバ接続</dt>
                   <dd style={{ marginTop: "var(--space-1)" }}>
                     {renderConnectionBadge(diagnostics)}
-                    {diagnostics.model_server_mismatch && (
+                    {(() => {
+                      const sharedMatch = serverConnectionState?.serverMatch;
+                      const isSharedMismatch =
+                        serverConnectionState !== undefined
+                          ? sharedMatch?.match_status === "mismatch" ||
+                            sharedMatch?.match_status === "selected_model_invalid"
+                          : diagnostics.model_server_mismatch;
+                      const mismatchMessage =
+                        serverConnectionState !== undefined
+                          ? sharedMatch?.message_ja ||
+                            "選択したモデルの再起動または実機切替が必要です。"
+                          : diagnostics.model_server_match_message ||
+                            "選択したモデルの再起動または実機切替が必要です。";
+                      const canRestartMismatch =
+                        serverConnectionState !== undefined
+                          ? sharedMatch?.match_status === "mismatch"
+                          : diagnostics.model_server_match_status === "mismatch";
+                      const isConnectedNow =
+                        serverConnectionState !== undefined
+                          ? serverConnectionState.probeState === "done" &&
+                            Boolean(sharedMatch) &&
+                            (sharedConnectedStatuses.has(sharedMatch!.match_status) ||
+                              sharedMatch!.match_status === "mismatch")
+                          : diagnostics.llama_connection_status === "connected";
+                      const isUnreachableNow =
+                        serverConnectionState !== undefined
+                          ? sharedMatch?.match_status === "server_unreachable"
+                          : diagnostics.llama_connection_status === "server_unreachable";
+                      return (
+                        <>
+                          {isSharedMismatch && (
                       <div
                         role="alert"
                         data-testid="diag-model-server-mismatch-alert"
@@ -1363,10 +1544,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                       >
                         <div>
                           <strong>選択モデルと応答中 llama-server が一致していません:</strong>{" "}
-                          {diagnostics.model_server_match_message ||
-                            "選択したモデルの再起動または実機切替が必要です。"}
+                          {mismatchMessage}
                         </div>
-                        {diagnostics.model_server_match_status === "mismatch" &&
+                        {canRestartMismatch &&
                           onRestartLlamaServer && (
                             <div style={{ marginTop: "var(--space-2)" }}>
                               <button
@@ -1377,7 +1557,10 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                                   isSwitchingServer ||
                                   Boolean(modelsOverview?.has_active_translation_job)
                                 }
+                                aria-busy={isSwitchingServer || undefined}
                                 onClick={async () => {
+                                  if (restartLockRef.current || isSwitchingServer) return;
+                                  restartLockRef.current = true;
                                   setDiagSwitchError(null);
                                   try {
                                     await onRestartLlamaServer(
@@ -1389,12 +1572,19 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                                     setDiagSwitchError(
                                       err instanceof Error ? err.message : String(err)
                                     );
+                                  } finally {
+                                    restartLockRef.current = false;
                                   }
                                 }}
                               >
-                                {isSwitchingServer
-                                  ? "推論サーバーを再起動・モデルをロード中..."
-                                  : "このモデルで推論サーバーを再起動して切り替える"}
+                                {isSwitchingServer ? (
+                                  <>
+                                    <ButtonSpinner />
+                                    <span>推論サーバーを再起動・モデルをロード中...</span>
+                                  </>
+                                ) : (
+                                  "このモデルで推論サーバーを再起動して切り替える"
+                                )}
                               </button>
                               {diagSwitchError && (
                                 <div
@@ -1412,7 +1602,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                           )}
                       </div>
                     )}
-                    {diagnostics.llama_connection_status !== "connected" && (
+                    {!isConnectedNow && (
                       <details className="details-drawer details-drawer-compact">
                         <summary>接続できない場合の対処手順</summary>
                         <div
@@ -1422,18 +1612,21 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                             color: "var(--color-text-secondary)",
                           }}
                         >
-                          {diagnostics.llama_connection_status === "server_unreachable"
+                          {isUnreachableNow
                             ? "推論エンドポイントへ接続できません（サーバー未起動のほか、ポート・URL設定の差異や接続制限により接続できない可能性があります）。"
                             : "現在の推論エンドポイント接続状態はまだ確認されていません。"}{" "}
                           実機翻訳を行う場合は、選択中の翻訳モデルを指定した{" "}
                           <code>llama-server</code>（接続先設定:{" "}
                           <code>{diagnostics.llama_server_url}</code>
-                          ）へ接続できる状態にしたうえで、上部の「🔌 推論サーバ疎通確認 (probe_llama=true)」を押してください（疎通確認は{" "}
+                          ）へ接続できる状態にしたうえで、上部の「推論サーバ疎通確認 (probe_llama=true)」を押してください（疎通確認は{" "}
                           <code>GET /v1/models</code>{" "}
                           の軽量確認のみを行い、翻訳リクエストは送信しません）。モデル未導入で画面遷移のみ試す場合は画面1で「モック推論」を選択できますが、モックは決定論的な疑似翻訳であり実翻訳ではありません。
                         </div>
                       </details>
                     )}
+                        </>
+                      );
+                    })()}
                   </dd>
                 </div>
               </dl>
@@ -1531,7 +1724,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   );
                 }}
               >
-                🔑 セッショントークンを更新 (Rotate Token)
+                セッショントークンを更新 (Rotate Token)
               </button>
               <button
                 type="button"
@@ -1542,7 +1735,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   setSystemActionFeedback(`一時作業ディレクトリを消去しました (${dir})。`);
                 }}
               >
-                🧹 一時作業データを削除 (Purge Working Data)
+                一時作業データを削除 (Purge Working Data)
               </button>
             </div>
           </details>
