@@ -39,6 +39,11 @@ DEFAULT_UPDATE_BRANCH = "main"
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
 
 
+def is_packaged_mode() -> bool:
+    """Return True when running from an installer or portable standalone payload."""
+    return os.environ.get("PAPERBRIDGE_PACKAGED", "").strip() == "1"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -49,6 +54,10 @@ class UpdateConflictError(RuntimeError):
 
 class UpdateLaunchError(RuntimeError):
     """Raised when the external updater script cannot be located or launched."""
+
+
+class UpdatePackagedModeError(UpdateLaunchError):
+    """Raised when self-update apply is requested in packaged/installer distribution mode."""
 
 
 class UpdateCheckResponse(BaseModel):
@@ -63,6 +72,8 @@ class UpdateCheckResponse(BaseModel):
         "rate_limited",
     ] = "up_to_date"
     is_git_repo: bool = False
+    self_update_supported: bool = True
+    release_url: str | None = None
     latest_commit_message: str | None = None
     latest_commit_date: str | None = None
     checked_at: str = Field(default_factory=_utc_now_iso)
@@ -259,6 +270,10 @@ class SystemUpdater:
     def github_commit_api_url(self) -> str:
         return f"https://api.github.com/repos/{self.repo_slug}/commits/{self.branch}"
 
+    @property
+    def releases_url(self) -> str:
+        return f"https://github.com/{self.repo_slug}/releases"
+
     def _new_client(self) -> httpx.Client:
         if self.http_client_factory is not None:
             return self.http_client_factory()
@@ -274,6 +289,9 @@ class SystemUpdater:
     def check_for_updates(self) -> UpdateCheckResponse:
         """Query GitHub API for latest commit on target branch with safe offline/rate-limit handling."""
         current_short, current_full, is_git = get_local_version(self.project_root)
+        packaged = is_packaged_mode()
+        self_update_supported = not packaged
+        release_url = self.releases_url if packaged else None
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "PaperBridgeLocal-Updater/1.0",
@@ -289,6 +307,8 @@ class SystemUpdater:
                 message="オフラインまたはネットワークエラーのため更新を確認できませんでした。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
         except Exception:
             return UpdateCheckResponse(
@@ -298,6 +318,8 @@ class SystemUpdater:
                 message="更新確認中に予期しないエラーが発生しました。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
 
         if resp.status_code in (403, 429):
@@ -311,6 +333,8 @@ class SystemUpdater:
                     message="GitHub API の利用制限（Rate Limit）に達しました。しばらく時間を置いてから再確認してください。",
                     status="rate_limited",
                     is_git_repo=is_git,
+                    self_update_supported=self_update_supported,
+                    release_url=release_url,
                 )
             return UpdateCheckResponse(
                 update_available=False,
@@ -319,6 +343,8 @@ class SystemUpdater:
                 message=f"GitHub API へのアクセスが拒否されました（HTTP {resp.status_code}）。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
 
         if resp.status_code != 200:
@@ -329,6 +355,8 @@ class SystemUpdater:
                 message=f"最新バージョン情報を取得できませんでした（HTTP {resp.status_code}）。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
 
         try:
@@ -341,6 +369,8 @@ class SystemUpdater:
                 message="GitHub API の応答形式を解析できませんでした。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
 
         remote_sha = str(payload.get("sha") or "").strip() if isinstance(payload, dict) else ""
@@ -352,6 +382,8 @@ class SystemUpdater:
                 message="GitHub API の応答に有効なコミット SHA が含まれていませんでした。",
                 status="offline_or_error",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
             )
 
         self._last_latest_sha = remote_sha
@@ -375,17 +407,27 @@ class SystemUpdater:
                 message="現在、最新バージョンを使用しています。",
                 status="up_to_date",
                 is_git_repo=is_git,
+                self_update_supported=self_update_supported,
+                release_url=release_url,
                 latest_commit_message=commit_msg,
                 latest_commit_date=commit_date,
             )
 
+        avail_msg = (
+            "新しいバージョンが利用可能です。パッケージ版ではアプリ内からの自動更新を行えないため、"
+            "GitHub Releases から最新版をダウンロードしてください。"
+            if packaged
+            else "最新のアップデートが利用可能です"
+        )
         return UpdateCheckResponse(
             update_available=True,
             current_version=current_short,
             latest_version=latest_short,
-            message="最新のアップデートが利用可能です",
+            message=avail_msg,
             status="update_available",
             is_git_repo=is_git,
+            self_update_supported=self_update_supported,
+            release_url=release_url,
             latest_commit_message=commit_msg,
             latest_commit_date=commit_date,
         )
@@ -405,6 +447,12 @@ class SystemUpdater:
         target_commit_sha: str | None = None,
     ) -> UpdateApplyResponse:
         """Guard active jobs, spawn external updater script, and schedule graceful shutdown."""
+        if is_packaged_mode():
+            raise UpdatePackagedModeError(
+                "パッケージ版（インストーラー／ポータブル ZIP）ではアプリ内からの自動更新は無効です。"
+                f"GitHub Releases ({self.releases_url}) から最新版をダウンロードして更新してください。"
+            )
+
         active_job = bool(has_active_job() if callable(has_active_job) else has_active_job)
         if active_job:
             raise UpdateConflictError(

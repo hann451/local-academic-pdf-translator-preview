@@ -7,14 +7,17 @@ Enforces local loopback defaults and security limits.
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import math
 import os
 import re
 import sys
 import unicodedata
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 _BRACKETED_IPV6_RE = re.compile(r"^\[([^\]]+)\]$")
@@ -131,6 +134,39 @@ def _default_runtime_dir() -> Path:
         if local_app_data:
             return (Path(local_app_data) / "PaperBridgeLocal").resolve()
     return (Path.home() / ".paperbridge_local").resolve()
+
+
+def user_settings_path(runtime_dir: Path) -> Path:
+    return Path(runtime_dir) / "app_settings.json"
+
+
+def load_user_settings(runtime_dir: Path) -> dict[str, Any]:
+    """Load persisted user settings from ``runtime_dir/app_settings.json`` safely."""
+    path = user_settings_path(runtime_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_user_settings(runtime_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
+    """Atomically update ``runtime_dir/app_settings.json`` without touching install dir."""
+    rt = Path(runtime_dir)
+    rt.mkdir(parents=True, exist_ok=True)
+    current = load_user_settings(rt)
+    for key, val in updates.items():
+        if val is None or (isinstance(val, str) and not val.strip()):
+            current.pop(key, None)
+        else:
+            current[key] = val
+    target = user_settings_path(rt)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return current
 
 
 def _font_search_dirs() -> list[Path]:
@@ -316,6 +352,13 @@ class AppConfig:
         default_factory=lambda: int(os.environ.get("PAPERBRIDGE_PORT", "8080"))
     )
     runtime_dir: Path = field(default_factory=_default_runtime_dir)
+    models_dir: Path | None = field(
+        default_factory=lambda: (
+            Path(p).expanduser().resolve()
+            if (p := os.environ.get("PAPERBRIDGE_MODELS_DIR", "").strip())
+            else None
+        )
+    )
     model_catalog_path: Path | None = field(
         default_factory=lambda: (
             Path(p) if (p := os.environ.get("PAPERBRIDGE_MODEL_CATALOG_PATH", "").strip()) else None
@@ -430,6 +473,20 @@ class AppConfig:
     def ensure_directories(self) -> None:
         for sub in ("uploads", "working", "outputs", "cache", "db"):
             (self.runtime_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    @property
+    def effective_models_dir(self) -> Path:
+        """Resolve model storage directory (explicit > env > app_settings.json > runtime_dir/models)."""
+        if self.models_dir is not None:
+            return Path(self.models_dir).expanduser().resolve()
+        env_dir = os.environ.get("PAPERBRIDGE_MODELS_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser().resolve()
+        settings = load_user_settings(self.runtime_dir)
+        saved_dir = settings.get("models_dir")
+        if isinstance(saved_dir, str) and saved_dir.strip():
+            return Path(saved_dir.strip()).expanduser().resolve()
+        return (self.runtime_dir / "models").resolve()
 
     @property
     def db_path(self) -> Path:

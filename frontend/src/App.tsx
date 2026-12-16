@@ -7,6 +7,7 @@ import {
   ApiHttpError,
   applySystemUpdate,
   browseLocalModelFile,
+  browseManagedModelsDir,
   cancelModelDownload,
   cancelTranslationJob,
   checkSystemUpdate,
@@ -40,6 +41,7 @@ import {
   selectActiveModel,
   startModelDownload,
   updateBlockProtection,
+  updateManagedModelsDir,
   reapplyAutoProtection,
   parseDocumentBlocks,
   purgeRuntimeTempData,
@@ -1244,6 +1246,16 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     return res.canceled ? null : res.file_path;
   };
 
+  const handleBrowseManagedModelsDir = async (): Promise<string | null> => {
+    const res = await browseManagedModelsDir();
+    return res.canceled ? null : res.models_dir;
+  };
+
+  const handleUpdateManagedModelsDir = async (modelsDir: string): Promise<void> => {
+    await updateManagedModelsDir(modelsDir);
+    await handleRefreshModels(false);
+  };
+
   const handleRegisterLocalModel = async (
     payload: RegisterLocalModelRequest
   ): Promise<RegisteredModel> => {
@@ -1654,6 +1666,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             onStartModelDownload={handleStartModelDownload}
             onCancelModelDownload={handleCancelModelDownload}
             onRestartLlamaServer={handleRestartLlamaServer}
+            onBrowseManagedModelsDir={handleBrowseManagedModelsDir}
+            onUpdateManagedModelsDir={handleUpdateManagedModelsDir}
             onStartTranslationJob={handleStartTranslationJob}
           />
           </>
@@ -1737,6 +1751,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             onStartModelDownload={handleStartModelDownload}
             onCancelModelDownload={handleCancelModelDownload}
             onRestartLlamaServer={handleRestartLlamaServer}
+            onBrowseManagedModelsDir={handleBrowseManagedModelsDir}
+            onUpdateManagedModelsDir={handleUpdateManagedModelsDir}
             onCreateGlossary={handleCreateGlossary}
             onUpdateGlossary={handleUpdateGlossary}
             onDeleteGlossary={handleDeleteGlossary}

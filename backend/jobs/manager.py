@@ -661,6 +661,7 @@ class JobManager:
         self.model_registry = ModelRegistryManager(
             runtime_dir=self.config.runtime_dir,
             catalog_path=self.config.model_catalog_path,
+            managed_models_dir=self.config.effective_models_dir,
         )
         self._cancel_flags: dict[str, threading.Event] = {}
         self._interrupt_flags: dict[str, threading.Event] = {}

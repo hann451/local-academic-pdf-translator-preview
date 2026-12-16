@@ -488,4 +488,42 @@ describe("Software Update Card on Screen 4 & Default 0.8B Selection", () => {
     );
     expect(screen.getByTestId("start-model-download-btn")).toHaveTextContent("0.57 GB");
   });
+
+  it("shows GitHub Releases link instead of auto-update button in packaged mode", () => {
+    const packagedResult: SystemUpdateCheckResponse = {
+      update_available: true,
+      current_version: "c7f9296",
+      latest_version: "fe517c2",
+      message: "新しいバージョンが利用可能です。パッケージ版ではアプリ内からの自動更新を行えないため、GitHub Releases から最新版をダウンロードしてください。",
+      status: "update_available",
+      self_update_supported: false,
+      release_url: "https://github.com/hann451/local-academic-pdf-translator-preview/releases",
+    };
+
+    render(
+      <Screen4GlossaryDiagnostics
+        glossaries={[]}
+        diagnostics={makeDiagnostics({ app_version: "c7f9296" })}
+        hasProbedLlama={false}
+        isLoadingDiagnostics={false}
+        diagnosticsError={null}
+        onRefreshDiagnostics={vi.fn()}
+        onCreateGlossary={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        onDeleteGlossary={vi.fn()}
+        onPurgeTempData={vi.fn()}
+        onRotateToken={vi.fn()}
+        updateCheckResult={packagedResult}
+        onCheckUpdate={vi.fn()}
+        onApplyUpdate={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByTestId("apply-update-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("update-packaged-release-notice")).toBeInTheDocument();
+    expect(screen.getByTestId("open-releases-link")).toHaveAttribute(
+      "href",
+      "https://github.com/hann451/local-academic-pdf-translator-preview/releases"
+    );
+  });
 });

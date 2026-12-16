@@ -17,6 +17,7 @@ import type {
   BlockSplitPreviewResult,
   BlockSplitSpec,
   BrowseLocalModelResponse,
+  BrowseManagedModelsDirResponse,
   Document,
   ExportArtifact,
   Glossary,
@@ -838,6 +839,21 @@ export async function fetchModelsOverview(
 export async function browseLocalModelFile(): Promise<BrowseLocalModelResponse> {
   return apiRequest<BrowseLocalModelResponse>("/api/models/browse-local-file", {
     method: "POST",
+  });
+}
+
+export async function browseManagedModelsDir(): Promise<BrowseManagedModelsDirResponse> {
+  return apiRequest<BrowseManagedModelsDirResponse>("/api/models/browse-managed-dir", {
+    method: "POST",
+  });
+}
+
+export async function updateManagedModelsDir(
+  modelsDir: string
+): Promise<{ managed_models_dir: string }> {
+  return apiRequest<{ managed_models_dir: string }>("/api/models/managed-dir", {
+    method: "PUT",
+    body: JSON.stringify({ models_dir: modelsDir }),
   });
 }
 

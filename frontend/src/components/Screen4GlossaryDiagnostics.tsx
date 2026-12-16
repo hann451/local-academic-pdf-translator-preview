@@ -45,6 +45,8 @@ export interface Screen4Props {
   onStartModelDownload?: (payload: StartModelDownloadRequest) => Promise<ModelDownloadJob>;
   onCancelModelDownload?: (downloadId: string) => Promise<void>;
   onRestartLlamaServer?: (registrationId?: string | null) => Promise<ModelServerRestartResponse | void>;
+  onBrowseManagedModelsDir?: () => Promise<string | null>;
+  onUpdateManagedModelsDir?: (modelsDir: string) => Promise<void>;
   onCreateGlossary: (name: string, entries: GlossaryEntry[]) => Promise<Glossary>;
   onUpdateGlossary: (
     glossaryId: string,
@@ -103,6 +105,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   onStartModelDownload,
   onCancelModelDownload,
   onRestartLlamaServer,
+  onBrowseManagedModelsDir,
+  onUpdateManagedModelsDir,
   onCreateGlossary,
   onUpdateGlossary,
   onDeleteGlossary,
@@ -530,15 +534,43 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="apply-update-btn"
-              disabled={isApplyingUpdate || hasActiveJobForUpdate || !onApplyUpdate}
-              onClick={() => setShowUpdateConfirmModal(true)}
-            >
-              今すぐアップデートして再起動
-            </button>
+            {updateCheckResult.self_update_supported === false ? (
+              <div
+                data-testid="update-packaged-release-notice"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-1)",
+                  alignItems: "flex-end",
+                }}
+              >
+                <a
+                  href={
+                    updateCheckResult.release_url ||
+                    "https://github.com/hann451/local-academic-pdf-translator-preview/releases"
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-primary"
+                  data-testid="open-releases-link"
+                >
+                  GitHub Releases を開く
+                </a>
+                <span className="text-meta" style={{ color: "var(--color-text-secondary)" }}>
+                  パッケージ版は配布ページから最新版を取得してください（設定・モデルは保持されます）
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="apply-update-btn"
+                disabled={isApplyingUpdate || hasActiveJobForUpdate || !onApplyUpdate}
+                onClick={() => setShowUpdateConfirmModal(true)}
+              >
+                今すぐアップデートして再起動
+              </button>
+            )}
           </div>
         )}
 
@@ -779,6 +811,8 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               onStartDownload={onStartModelDownload}
               onCancelDownload={onCancelModelDownload}
               onRestartLlamaServer={onRestartLlamaServer}
+              onBrowseManagedDir={onBrowseManagedModelsDir}
+              onUpdateManagedDir={onUpdateManagedModelsDir}
             />
           </section>
         )}

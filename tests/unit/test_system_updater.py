@@ -22,6 +22,7 @@ from backend.updater import (
     SystemUpdater,
     UpdateConflictError,
     UpdateLaunchError,
+    UpdatePackagedModeError,
     get_local_version,
 )
 from backend.updater.manager import _default_spawn_detached
@@ -392,3 +393,51 @@ def test_update_api_endpoints_auth_mock_check_409_conflict_and_apply(tmp_path: P
     assert apply_body["updater_pid"] == 51515
     assert len(spawned_cmds) == 1
     assert shutdown_called.wait(timeout=3.0)
+
+
+def test_packaged_mode_disables_self_update_apply_and_guides_to_releases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("PAPERBRIDGE_PACKAGED", "1")
+    proj = tmp_path / "packaged_app"
+    proj.mkdir()
+    (proj / ".paperbridge_version.json").write_text(
+        json.dumps({"commit_sha": "c7f9296000000000000000000000000000000000", "short_sha": "c7f9296"}),
+        encoding="utf-8",
+    )
+    cfg = AppConfig(runtime_dir=tmp_path / "rt_pkg")
+    cfg.ensure_directories()
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "sha": "fe517c2b0f724785bd01fe6b1f9cbc45418ba2cc",
+                "commit": {"message": "feat: new release"},
+            },
+        )
+
+    spawned: list[list[str]] = []
+    updater = SystemUpdater(
+        config=cfg,
+        project_root=proj,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(transport_handler)),
+        spawn_updater_fn=lambda cmd, cwd: (spawned.append(cmd), 1)[1],
+    )
+
+    check_res = updater.check_for_updates()
+    assert check_res.update_available is True
+    assert check_res.self_update_supported is False
+    assert check_res.release_url == "https://github.com/hann451/local-academic-pdf-translator-preview/releases"
+    assert "GitHub Releases" in check_res.message
+
+    with pytest.raises(UpdatePackagedModeError, match="GitHub Releases"):
+        updater.apply_update(has_active_job=False)
+    assert spawned == []
+
+    app = create_app(config=cfg, session_token="test-tok", system_updater=updater)
+    client = TestClient(app)
+    resp = client.post("/api/system/update/apply", headers=_auth_headers())
+    assert resp.status_code == 400
+    assert "GitHub Releases" in resp.json()["detail"]

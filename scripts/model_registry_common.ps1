@@ -843,6 +843,60 @@ function Sync-ModelsRegistryWithLegacy {
     }
 }
 
+function Get-PaperBridgeModelsDir {
+    param([string]$UserDataDir)
+    if (-not [string]::IsNullOrWhiteSpace($env:PAPERBRIDGE_MODELS_DIR)) {
+        return $env:PAPERBRIDGE_MODELS_DIR.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($UserDataDir)) {
+        $settingsPath = Join-Path $UserDataDir "app_settings.json"
+        if (Test-Path -LiteralPath $settingsPath) {
+            try {
+                $raw = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8)
+                $parsed = $raw | ConvertFrom-Json
+                if ($parsed -and -not [string]::IsNullOrWhiteSpace([string]$parsed.models_dir)) {
+                    return ([string]$parsed.models_dir).Trim()
+                }
+            } catch {}
+        }
+        return (Join-Path $UserDataDir "models")
+    }
+    return ""
+}
+
+function Set-PaperBridgeModelsDirSetting {
+    param(
+        [string]$UserDataDir,
+        [string]$ModelsDir
+    )
+    if ([string]::IsNullOrWhiteSpace($UserDataDir)) { return }
+    if (-not (Test-Path -LiteralPath $UserDataDir)) {
+        New-Item -ItemType Directory -Path $UserDataDir -Force | Out-Null
+    }
+    $settingsPath = Join-Path $UserDataDir "app_settings.json"
+    $obj = [ordered]@{}
+    if (Test-Path -LiteralPath $settingsPath) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8)
+            $parsed = $raw | ConvertFrom-Json
+            if ($parsed) {
+                foreach ($p in $parsed.PSObject.Properties) {
+                    $obj[$p.Name] = $p.Value
+                }
+            }
+        } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($ModelsDir)) {
+        $obj.Remove("models_dir") | Out-Null
+    } else {
+        $obj["models_dir"] = $ModelsDir.Trim()
+    }
+    $tmpPath = Join-Path $UserDataDir (".app_settings.json.{0}.tmp" -f ([guid]::NewGuid().ToString("N").Substring(0, 8)))
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($tmpPath, ($obj | ConvertTo-Json -Depth 6), $utf8NoBom)
+    Move-Item -LiteralPath $tmpPath -Destination $settingsPath -Force
+}
+
 function Register-PaperBridgeLocalModel {
     param(
         [string]$UserDataDir,
@@ -854,7 +908,8 @@ function Register-PaperBridgeLocalModel {
         [bool]$LicenseAccepted = $false,
         [bool]$SetActive = $true,
         [string]$ReplacesRegistrationId = "",
-        [string]$SourceTypeOverride = ""
+        [string]$SourceTypeOverride = "",
+        [string]$ManagedModelsDir = ""
     )
     $sync = Sync-ModelsRegistryWithLegacy -UserDataDir $UserDataDir -ProjectRoot $ProjectRoot
     $catalog = $sync.Catalog
@@ -873,7 +928,8 @@ function Register-PaperBridgeLocalModel {
     $finalSourceType = if (-not [string]::IsNullOrWhiteSpace($SourceTypeOverride)) {
         $SourceTypeOverride
     } elseif ($RegisterMode -eq "copy") {
-        $targetDir = Join-Path (Join-Path $UserDataDir "models") $actualCat.relative_subdir
+        $baseModelsDir = if (-not [string]::IsNullOrWhiteSpace($ManagedModelsDir)) { $ManagedModelsDir } else { Get-PaperBridgeModelsDir -UserDataDir $UserDataDir }
+        $targetDir = Join-Path $baseModelsDir $actualCat.relative_subdir
         $targetPath = [System.IO.Path]::GetFullPath((Join-Path $targetDir $actualCat.filename))
         if ((Get-NormalizedModelPathKey -FilePath $insp.file_path) -eq (Get-NormalizedModelPathKey -FilePath $targetPath)) {
             # Self-copy guard: never copy a file onto itself

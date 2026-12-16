@@ -789,3 +789,86 @@ def test_server_restart_and_switch_endpoints_and_guards(
     )
     launch_res = client.post("/api/models/server/restart", headers=_auth_headers())
     assert launch_res.status_code == 500
+
+
+def test_managed_models_dir_browse_and_update_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cat_path = build_temp_catalog(
+        tmp_path,
+        [{"model_id": "plamo-3-translate-0.8b-q4_k_m", "primary_bytes": build_synthetic_gguf()}],
+    )
+    cfg = AppConfig(runtime_dir=tmp_path / "rt_dir", model_catalog_path=cat_path)
+    cfg.ensure_directories()
+    app = create_app(config=cfg, session_token="test-tok")
+    client = TestClient(app)
+
+    # 1. Auth required
+    assert client.post("/api/models/browse-managed-dir").status_code == 401
+    assert client.put("/api/models/managed-dir", json={"models_dir": str(tmp_path)}).status_code == 401
+
+    # 2. Browse folder dialog (Windows mocked vs non-Windows 501)
+    chosen_dir = tmp_path / "custom_models_pick"
+    monkeypatch.setattr("backend.api.app._is_windows", lambda: True)
+    monkeypatch.setattr(
+        "backend.api.app.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout=str(chosen_dir), stderr=""
+        ),
+    )
+    browse_ok = client.post("/api/models/browse-managed-dir", headers=_auth_headers())
+    assert browse_ok.status_code == 200
+    assert browse_ok.json() == {"canceled": False, "models_dir": str(chosen_dir)}
+
+    monkeypatch.setattr(
+        "backend.api.app.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="", stderr=""
+        ),
+    )
+    browse_cancel = client.post("/api/models/browse-managed-dir", headers=_auth_headers())
+    assert browse_cancel.status_code == 200
+    assert browse_cancel.json() == {"canceled": True, "models_dir": None}
+
+    monkeypatch.setattr("backend.api.app._is_windows", lambda: False)
+    browse_nonwin = client.post("/api/models/browse-managed-dir", headers=_auth_headers())
+    assert browse_nonwin.status_code == 501
+
+    # 3. PUT /api/models/managed-dir persists to app_settings.json & updates overview
+    new_models_dir = tmp_path / "stored_models"
+    upd = client.put(
+        "/api/models/managed-dir",
+        headers=_auth_headers(),
+        json={"models_dir": str(new_models_dir)},
+    )
+    assert upd.status_code == 200
+    assert Path(upd.json()["managed_models_dir"]) == new_models_dir.resolve()
+    assert new_models_dir.is_dir()
+
+    ov = client.get("/api/models", headers=_auth_headers())
+    assert ov.status_code == 200
+    assert Path(ov.json()["managed_models_dir"]) == new_models_dir.resolve()
+
+    reloaded_cfg = AppConfig(runtime_dir=cfg.runtime_dir, model_catalog_path=cat_path)
+    assert reloaded_cfg.effective_models_dir == new_models_dir.resolve()
+
+    # 4. Reject install directory when PAPERBRIDGE_PACKAGED=1
+    import backend.api.app as app_mod
+
+    app_root = Path(app_mod.__file__).resolve().parent.parent.parent.resolve()
+    monkeypatch.setenv("PAPERBRIDGE_PACKAGED", "1")
+    bad_pkg = client.put(
+        "/api/models/managed-dir",
+        headers=_auth_headers(),
+        json={"models_dir": str(app_root / "models_inside_install")},
+    )
+    assert bad_pkg.status_code == 400
+
+    # 5. Reject blank directory with 400
+    bad_blank = client.put(
+        "/api/models/managed-dir",
+        headers=_auth_headers(),
+        json={"models_dir": "   "},
+    )
+    assert bad_blank.status_code == 400

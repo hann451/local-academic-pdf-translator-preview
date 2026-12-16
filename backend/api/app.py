@@ -34,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.api.instance_lock import SingleInstanceLock, SingleInstanceLockError
-from backend.config import AppConfig, sanitize_no_proxy_env
+from backend.config import AppConfig, sanitize_no_proxy_env, save_user_settings
 from backend.diagnostics import collect_system_diagnostics
 from backend.domain.models import (
     Block,
@@ -75,6 +75,7 @@ from backend.updater import (
     UpdateCheckResponse,
     UpdateConflictError,
     UpdateLaunchError,
+    UpdatePackagedModeError,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,6 +203,10 @@ class ModelsOverviewResponse(BaseModel):
     managed_models_dir: str
     downloads: list[ModelDownloadJob] = Field(default_factory=list)
     server_match: ModelServerMatchResult | None = None
+
+
+class UpdateManagedModelsDirRequest(BaseModel):
+    models_dir: str = Field(..., min_length=1)
 
 
 class SaveArtifactAsResponse(BaseModel):
@@ -336,6 +341,39 @@ def _open_windows_gguf_file_dialog(initial_dir: Path | None = None) -> str | Non
         encoding="utf-8",
         timeout=300,
         check=False,
+    )
+    chosen = (proc.stdout or "").strip()
+    return chosen or None
+
+
+def _open_windows_folder_dialog(initial_dir: Path | None = None) -> str | None:
+    """Open a native Windows FolderBrowserDialog on localhost to choose a model storage folder."""
+    if not _is_windows():
+        raise NotImplementedError("Windows FolderBrowserDialog is only supported on Windows.")
+    env = os.environ.copy()
+    env["PB_FOLDER_INIT"] = (
+        str(initial_dir) if initial_dir and initial_dir.exists() and initial_dir.is_dir() else ""
+    )
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$dlg.Description = '翻訳モデル (GGUF) の保存先フォルダーを選択してください'; "
+        "$dlg.ShowNewFolderButton = $true; "
+        "if (-not [string]::IsNullOrWhiteSpace($env:PB_FOLDER_INIT) -and (Test-Path -LiteralPath $env:PB_FOLDER_INIT)) { "
+        "$dlg.SelectedPath = $env:PB_FOLDER_INIT; "
+        "}; "
+        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"
+    )
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=300,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     chosen = (proc.stdout or "").strip()
     return chosen or None
@@ -600,6 +638,8 @@ def create_app(
             )
         except UpdateConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except UpdatePackagedModeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except UpdateLaunchError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -666,6 +706,58 @@ def create_app(
         if not chosen:
             return {"canceled": True, "file_path": None}
         return {"canceled": False, "file_path": chosen}
+
+    @app.post("/api/models/browse-managed-dir")
+    async def browse_managed_models_dir(
+        _sec: None = Depends(verify_security_headers),
+    ) -> dict[str, Any]:
+        try:
+            chosen = await anyio.to_thread.run_sync(
+                lambda: _open_windows_folder_dialog(mgr.model_registry.managed_models_dir)
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"モデル保存先フォルダー選択ダイアログを開けませんでした: {exc}",
+            ) from exc
+        if not chosen:
+            return {"canceled": True, "models_dir": None}
+        return {"canceled": False, "models_dir": chosen}
+
+    @app.put("/api/models/managed-dir")
+    def update_managed_models_dir(
+        req: UpdateManagedModelsDirRequest,
+        _sec: None = Depends(verify_security_headers),
+    ) -> dict[str, str]:
+        if any(d.status in ("downloading", "verifying") for d in dl_mgr.list_downloads()):
+            raise HTTPException(
+                status_code=409,
+                detail="モデルダウンロード進行中はモデル保存先を変更できません。",
+            )
+        raw = req.models_dir.strip().strip('"')
+        if not raw:
+            raise HTTPException(status_code=400, detail="保存先フォルダーを指定してください。")
+        target = Path(raw).expanduser().resolve()
+        app_install_root = Path(__file__).resolve().parent.parent.parent.resolve()
+        packaged_mode = os.environ.get("PAPERBRIDGE_PACKAGED", "").strip() == "1"
+        if packaged_mode and target.is_relative_to(app_install_root):
+            raise HTTPException(
+                status_code=400,
+                detail="アプリインストール先ディレクトリ配下にはモデルを保存できません。別のフォルダーを選択してください。",
+            )
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"指定されたモデル保存先を作成または参照できません: {exc}",
+            ) from exc
+        save_user_settings(cfg.runtime_dir, {"models_dir": str(target)})
+        cfg.models_dir = target
+        mgr.model_registry.managed_models_dir = target
+        return {"managed_models_dir": str(target)}
 
     @app.post("/api/models/register-local", response_model=RegisteredModel)
     async def register_local_model_endpoint(

@@ -417,6 +417,7 @@ def collect_system_diagnostics(
     reg_mgr = ModelRegistryManager(
         runtime_dir=cfg.runtime_dir,
         catalog_path=cfg.model_catalog_path,
+        managed_models_dir=cfg.effective_models_dir,
     )
     match_res = reg_mgr.compare_with_running_server(health_payload)
     _cat_diag, reg_diag = reg_mgr.get_registry_snapshot(auto_migrate=False, revalidate=False)

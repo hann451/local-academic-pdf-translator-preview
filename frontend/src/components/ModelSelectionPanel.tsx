@@ -33,6 +33,8 @@ export interface ModelSelectionPanelProps {
   onStartDownload: (payload: StartModelDownloadRequest) => Promise<ModelDownloadJob>;
   onCancelDownload: (downloadId: string) => Promise<void>;
   onRestartLlamaServer?: (registrationId?: string | null) => Promise<ModelServerRestartResponse | void>;
+  onBrowseManagedDir?: () => Promise<string | null>;
+  onUpdateManagedDir?: (modelsDir: string) => Promise<void>;
 }
 
 const SOURCE_TYPE_LABELS: Record<RegisteredModel["source_type"], string> = {
@@ -240,6 +242,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
   onStartDownload,
   onCancelDownload,
   onRestartLlamaServer,
+  onBrowseManagedDir,
+  onUpdateManagedDir,
 }) => {
   const catalog = overview?.catalog ?? [];
   const defaultCatalogId =
@@ -254,6 +258,9 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
   const [copyToManagedDir, setCopyToManagedDir] = useState<boolean>(false);
   const [strictCatalogMatch, setStrictCatalogMatch] = useState<boolean>(false);
   const [relocateTarget, setRelocateTarget] = useState<RegisteredModel | null>(null);
+  const [managedDirInput, setManagedDirInput] = useState<string>(
+    overview?.managed_models_dir ?? ""
+  );
   const [actionBusy, setActionBusy] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -263,6 +270,12 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       setSelectedCatalogId(defaultCatalogId);
     }
   }, [defaultCatalogId, selectedCatalogId]);
+
+  useEffect(() => {
+    if (overview?.managed_models_dir) {
+      setManagedDirInput(overview.managed_models_dir);
+    }
+  }, [overview?.managed_models_dir]);
 
   const selectedCatalog: CatalogModel | null =
     catalog.find((c) => c.model_id === selectedCatalogId) ?? catalog[0] ?? null;
@@ -289,6 +302,47 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       if (picked) {
         setLocalFilePath(picked);
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleBrowseManagedDir = async () => {
+    if (!onBrowseManagedDir) return;
+    setActionError(null);
+    setActionMessage(null);
+    setActionBusy(true);
+    try {
+      const picked = await onBrowseManagedDir();
+      if (picked) {
+        setManagedDirInput(picked);
+        if (onUpdateManagedDir) {
+          await onUpdateManagedDir(picked);
+          setActionMessage(`モデル保存先を変更しました: ${picked}`);
+        }
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSaveManagedDir = async () => {
+    if (!onUpdateManagedDir) return;
+    const trimmed = managedDirInput.trim();
+    if (!trimmed) {
+      setActionError("モデル保存先フォルダーを入力してください。");
+      return;
+    }
+    setActionError(null);
+    setActionMessage(null);
+    setActionBusy(true);
+    try {
+      await onUpdateManagedDir(trimmed);
+      setActionMessage(`モデル保存先を変更しました: ${trimmed}`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -777,6 +831,49 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
               {selectedCatalog.license.disclosure_note_ja && (
                 <> {selectedCatalog.license.disclosure_note_ja}</>
               )}
+            </div>
+          </div>
+        )}
+
+        {onUpdateManagedDir && (
+          <div
+            data-testid="managed-models-dir-editor"
+            className="subpanel-subtle text-ui"
+            style={{ marginBottom: "var(--space-2)" }}
+          >
+            <div className="form-label" style={{ marginBottom: "var(--space-1)" }}>
+              モデル保存先フォルダー（ダウンロード／コピー先）
+            </div>
+            <div style={{ display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                data-testid="managed-models-dir-input"
+                className="form-input"
+                value={managedDirInput}
+                disabled={isDownloading || actionBusy}
+                onChange={(ev) => setManagedDirInput(ev.target.value)}
+                style={{ flex: "1 1 260px" }}
+              />
+              {onBrowseManagedDir && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  data-testid="browse-managed-dir-btn"
+                  disabled={isDownloading || actionBusy}
+                  onClick={() => void handleBrowseManagedDir()}
+                >
+                  📁 フォルダ選択...
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                data-testid="save-managed-dir-btn"
+                disabled={isDownloading || actionBusy}
+                onClick={() => void handleSaveManagedDir()}
+              >
+                保存先を変更
+              </button>
             </div>
           </div>
         )}

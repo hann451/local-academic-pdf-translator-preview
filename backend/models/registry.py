@@ -180,12 +180,17 @@ class ModelRegistryManager:
         runtime_dir: Path,
         catalog_path: Path | None = None,
         extra_legacy_search_dirs: list[Path] | None = None,
+        managed_models_dir: Path | None = None,
     ) -> None:
         self.runtime_dir = Path(runtime_dir)
         self.catalog_path = catalog_path
         self.extra_legacy_search_dirs = [Path(p) for p in (extra_legacy_search_dirs or [])]
         self.registry_path = self.runtime_dir / "models_registry.json"
-        self.managed_models_dir = self.runtime_dir / "models"
+        self.managed_models_dir = (
+            Path(managed_models_dir)
+            if managed_models_dir is not None
+            else (self.runtime_dir / "models")
+        )
         self._lock = threading.RLock()
         self._hash_cache: dict[tuple[str, int, int], GgufInspectionResult] = {}
 

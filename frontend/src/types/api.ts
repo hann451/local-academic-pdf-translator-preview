@@ -460,6 +460,8 @@ export interface SystemUpdateCheckResponse {
   message: string;
   status?: "up_to_date" | "update_available" | "offline_or_error" | "rate_limited";
   is_git_repo?: boolean;
+  self_update_supported?: boolean;
+  release_url?: string | null;
   latest_commit_message?: string | null;
   latest_commit_date?: string | null;
   checked_at?: string;
@@ -659,6 +661,11 @@ export interface ModelServerRestartResponse {
 export interface BrowseLocalModelResponse {
   canceled: boolean;
   file_path: string | null;
+}
+
+export interface BrowseManagedModelsDirResponse {
+  canceled: boolean;
+  models_dir: string | null;
 }
 
 export interface RegisterLocalModelRequest {

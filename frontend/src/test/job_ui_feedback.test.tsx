@@ -84,6 +84,8 @@ const mockApi = vi.hoisted(() => ({
   selectActiveModel: vi.fn(),
   registerLocalModel: vi.fn(),
   browseLocalModelFile: vi.fn(),
+  browseManagedModelsDir: vi.fn(),
+  updateManagedModelsDir: vi.fn(),
   deleteRegisteredModel: vi.fn(),
   startModelDownload: vi.fn(),
   cancelModelDownload: vi.fn(),

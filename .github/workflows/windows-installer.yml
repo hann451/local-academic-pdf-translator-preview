@@ -1,0 +1,162 @@
+name: Windows Installer & Portable ZIP Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override package version (defaults to tag or pyproject.toml version)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "pb_launcher/**"
+      - "backend/**"
+      - "frontend/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/windows-installer.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js (build-time only; not bundled in payload)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Build frontend dist
+        run: npm run build
+        working-directory: frontend
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Resolve package version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          GITHUB_REF_TYPE_VAL: ${{ github.ref_type }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+        run: |
+          $ver = "$env:INPUT_VERSION".Trim()
+          if ([string]::IsNullOrWhiteSpace($ver) -and "$env:GITHUB_REF_TYPE_VAL" -eq "tag") {
+            $ver = "$env:GITHUB_REF_NAME_VAL".TrimStart("v")
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $pyp = Get-Content -LiteralPath "pyproject.toml" -Raw -Encoding UTF8
+            if ($pyp -match 'version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "0.1.0"
+            }
+          }
+          $ver = $ver -replace '[^A-Za-z0-9._-]', '-'
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved version: $ver"
+
+      - name: Assemble standalone payload and portable ZIP
+        shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ver = "$env:PKG_VERSION"
+          & .\packaging\build_payload.ps1 `
+            -OutputDir "dist\payload" `
+            -ZipOutputPath "dist\PaperBridgeLocal-$ver-win-x64-portable.zip" `
+            -Clean
+          if ($LASTEXITCODE -ne 0) {
+            throw "build_payload.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is available
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          if (-not $candidates) {
+            Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ }
+          }
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            throw "Inno Setup 6 ISCC.exe could not be located."
+          }
+          Write-Output "ISCC_EXE=$iscc" >> $env:GITHUB_ENV
+          Write-Host "Using ISCC: $iscc"
+
+      - name: Compile Inno Setup installer (unsigned)
+        shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ver = "$env:PKG_VERSION"
+          $payloadAbs = (Resolve-Path "dist\payload").Path
+          $outAbs = (Resolve-Path "dist").Path
+          & "$env:ISCC_EXE" `
+            "/DMyAppVersion=$ver" `
+            "/DPayloadDir=$payloadAbs" `
+            "/DOutputDir=$outAbs" `
+            "packaging\PaperBridgeLocal.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify build artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ver = "$env:PKG_VERSION"
+          $exePath = "dist\PaperBridgeLocal-Setup-$ver-win-x64.exe"
+          $zipPath = "dist\PaperBridgeLocal-$ver-win-x64-portable.zip"
+          foreach ($f in @($exePath, $zipPath)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+              throw "Expected artifact not found: $f"
+            }
+          }
+          $lines = foreach ($f in @($exePath, $zipPath)) {
+            $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            "$hash  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), $lines, $utf8NoBom)
+          Get-Content -LiteralPath "dist\SHA256SUMS.txt"
+
+      - name: Upload Windows installer and portable ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperbridge-local-windows-x64
+          path: |
+            dist/PaperBridgeLocal-Setup-*.exe
+            dist/PaperBridgeLocal-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

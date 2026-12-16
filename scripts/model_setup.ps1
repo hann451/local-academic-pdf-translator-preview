@@ -57,13 +57,14 @@ if (-not (Test-Path -LiteralPath $UserDataDir)) {
 
 $Catalog = Get-PaperBridgeModelCatalog -ProjectRoot $ProjectRoot
 $syncState = Sync-ModelsRegistryWithLegacy -UserDataDir $UserDataDir -ProjectRoot $ProjectRoot -Catalog $Catalog
+$script:SelectedModelsBaseDir = Get-PaperBridgeModelsDir -UserDataDir $UserDataDir
 
 function Get-DestinationPathForModel {
     param($CatalogModel)
     if (-not [string]::IsNullOrWhiteSpace($TargetModelDir)) {
         return (Join-Path $TargetModelDir ([string]$CatalogModel.filename))
     }
-    return (Join-Path (Join-Path (Join-Path $UserDataDir "models") ([string]$CatalogModel.relative_subdir)) ([string]$CatalogModel.filename))
+    return (Join-Path (Join-Path $script:SelectedModelsBaseDir ([string]$CatalogModel.relative_subdir)) ([string]$CatalogModel.filename))
 }
 
 # 0. Dry-run resolution output (no network or disk mutation)
@@ -185,7 +186,7 @@ if ($NonInteractive) {
 # 4. Interactive GUI Model Setup & Switcher Form
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "PaperBridge Local - 翻訳モデルの選択・導入・切替"
-$form.Size = New-Object System.Drawing.Size(700, 680)
+$form.Size = New-Object System.Drawing.Size(700, 725)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -289,46 +290,67 @@ $lnkJa.Add_LinkClicked({ if ($script:CurrentUrlJa) { Start-Process $script:Curre
 $lnkEn.Add_LinkClicked({ if ($script:CurrentUrlEn) { Start-Process $script:CurrentUrlEn } })
 $lnkCard.Add_LinkClicked({ if ($script:CurrentUrlCard) { Start-Process $script:CurrentUrlCard } })
 
+$lblModelsDir = New-Object System.Windows.Forms.Label
+$lblModelsDir.Location = New-Object System.Drawing.Point(20, 418)
+$lblModelsDir.Size = New-Object System.Drawing.Size(148, 24)
+$lblModelsDir.Text = "モデル保存先フォルダー:"
+$form.Controls.Add($lblModelsDir)
+
+$txtModelsDir = New-Object System.Windows.Forms.TextBox
+$txtModelsDir.Location = New-Object System.Drawing.Point(172, 416)
+$txtModelsDir.Size = New-Object System.Drawing.Size(392, 24)
+$txtModelsDir.Text = if (-not [string]::IsNullOrWhiteSpace($TargetModelDir)) { $TargetModelDir } else { $script:SelectedModelsBaseDir }
+$txtModelsDir.ReadOnly = $true
+$txtModelsDir.BackColor = [System.Drawing.Color]::WhiteSmoke
+$form.Controls.Add($txtModelsDir)
+
+$btnBrowseModelsDir = New-Object System.Windows.Forms.Button
+$btnBrowseModelsDir.Location = New-Object System.Drawing.Point(572, 415)
+$btnBrowseModelsDir.Size = New-Object System.Drawing.Size(93, 26)
+$btnBrowseModelsDir.Text = "変更..."
+$btnBrowseModelsDir.Enabled = [string]::IsNullOrWhiteSpace($TargetModelDir)
+$form.Controls.Add($btnBrowseModelsDir)
+
 $chkCopyMode = New-Object System.Windows.Forms.CheckBox
-$chkCopyMode.Location = New-Object System.Drawing.Point(20, 418)
+$chkCopyMode.Location = New-Object System.Drawing.Point(20, 448)
 $chkCopyMode.Size = New-Object System.Drawing.Size(645, 24)
 $chkCopyMode.Text = "ローカル選択時は管理フォルダーへコピーして配置する（OFF時は元ファイルをコピー・移動せず参照登録）"
 $chkCopyMode.Checked = ($RegisterMode -eq "Copy")
 $form.Controls.Add($chkCopyMode)
 
 $chkAgree = New-Object System.Windows.Forms.CheckBox
-$chkAgree.Location = New-Object System.Drawing.Point(20, 448)
+$chkAgree.Location = New-Object System.Drawing.Point(20, 478)
 $chkAgree.Size = New-Object System.Drawing.Size(645, 42)
 $chkAgree.Checked = [bool]$AcceptLicense
 $form.Controls.Add($chkAgree)
 
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Location = New-Object System.Drawing.Point(20, 498)
+$lblStatus.Location = New-Object System.Drawing.Point(20, 528)
 $lblStatus.Size = New-Object System.Drawing.Size(645, 42)
 $lblStatus.Text = "状態: モデルを選択し、利用条件へ同意したうえで取得方法を選んでください。"
 $form.Controls.Add($lblStatus)
 
 $progBar = New-Object System.Windows.Forms.ProgressBar
-$progBar.Location = New-Object System.Drawing.Point(20, 544)
+$progBar.Location = New-Object System.Drawing.Point(20, 574)
 $progBar.Size = New-Object System.Drawing.Size(645, 24)
 $progBar.Style = "Continuous"
 $form.Controls.Add($progBar)
 
 $btnDownload = New-Object System.Windows.Forms.Button
-$btnDownload.Location = New-Object System.Drawing.Point(20, 584)
+$btnDownload.Location = New-Object System.Drawing.Point(20, 614)
 $btnDownload.Size = New-Object System.Drawing.Size(240, 40)
 $btnDownload.Enabled = $chkAgree.Checked
 $form.Controls.Add($btnDownload)
 
 $btnSelect = New-Object System.Windows.Forms.Button
-$btnSelect.Location = New-Object System.Drawing.Point(272, 584)
+$btnSelect.Location = New-Object System.Drawing.Point(272, 614)
 $btnSelect.Size = New-Object System.Drawing.Size(235, 40)
 $btnSelect.Text = "手元の GGUF をファイル選択..."
 $btnSelect.Enabled = $chkAgree.Checked
 $form.Controls.Add($btnSelect)
 
 $btnCancel = New-Object System.Windows.Forms.Button
-$btnCancel.Location = New-Object System.Drawing.Point(520, 584)
+$btnCancel.Location = New-Object System.Drawing.Point(520, 614)
 $btnCancel.Size = New-Object System.Drawing.Size(145, 40)
 $btnCancel.Text = "閉じる / キャンセル"
 $form.Controls.Add($btnCancel)
@@ -419,6 +441,27 @@ $($cm.hardware_note_ja)
 
 $cmbRegistered.Add_SelectedIndexChanged($script:UpdateSelectedRegisteredDetails)
 $cmbCatalog.Add_SelectedIndexChanged($script:RefreshCatalogDetails)
+$btnBrowseModelsDir.Add_Click({
+    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fbd.Description = "翻訳モデル (GGUF) の保存先フォルダーを選択してください（アプリインストール先以外のフォルダー推奨）"
+    $fbd.ShowNewFolderButton = $true
+    if (-not [string]::IsNullOrWhiteSpace($script:SelectedModelsBaseDir) -and (Test-Path -LiteralPath $script:SelectedModelsBaseDir)) {
+        $fbd.SelectedPath = $script:SelectedModelsBaseDir
+    }
+    if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $chosenDir = $fbd.SelectedPath.Trim()
+        $normChosen = [System.IO.Path]::GetFullPath($chosenDir).TrimEnd('\', '/').ToLowerInvariant()
+        $normRoot = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/').ToLowerInvariant()
+        if ($env:PAPERBRIDGE_PACKAGED -eq "1" -and ($normChosen -eq $normRoot -or $normChosen.StartsWith("$normRoot\"))) {
+            [System.Windows.Forms.MessageBox]::Show("アプリのインストール先フォルダー配下にはモデルを保存できません。別のフォルダー（既定の %LOCALAPPDATA% やドキュメント、別ドライブ等）を選択してください。", "保存先エラー", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            return
+        }
+        $script:SelectedModelsBaseDir = $chosenDir
+        $txtModelsDir.Text = $chosenDir
+        Set-PaperBridgeModelsDirSetting -UserDataDir $UserDataDir -ModelsDir $chosenDir
+        & $script:RefreshCatalogDetails
+    }
+})
 $chkAgree.Add_CheckedChanged({
     if ($cmbCatalog.SelectedIndex -ge 0 -and $cmbCatalog.SelectedIndex -lt $catalogModels.Count) {
         $cm = $catalogModels[$cmbCatalog.SelectedIndex]
@@ -510,7 +553,8 @@ $btnSelect.Add_Click({
                 -ExpectedCatalogModelId ([string]$cm.model_id) `
                 -RegisterMode $modeStr `
                 -LicenseAccepted:($chkAgree.Checked -or (-not $cm.license.requires_agreement)) `
-                -SetActive:$true
+                -SetActive:$true `
+                -ManagedModelsDir $script:SelectedModelsBaseDir
             $progBar.Value = 100
             $script:SetupOutcome = 0
             [System.Windows.Forms.MessageBox]::Show("モデルの検証と登録が完了しました（$modeStr）:`n$($regRes.Registration.display_name)`n$($regRes.Registration.file_path)", "PaperBridge Local", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
@@ -523,6 +567,7 @@ $btnSelect.Add_Click({
             $ok = (-not $cm.license.requires_agreement) -or $chkAgree.Checked
             $btnDownload.Enabled = $ok
             $btnSelect.Enabled = $ok
+            $btnBrowseModelsDir.Enabled = [string]::IsNullOrWhiteSpace($TargetModelDir)
         }
     }
 })
@@ -535,6 +580,7 @@ $btnDownload.Add_Click({
     $chkAgree.Enabled = $false
     $cmbCatalog.Enabled = $false
     $btnUseRegistered.Enabled = $false
+    $btnBrowseModelsDir.Enabled = $false
     $script:CancelRequested = $false
     $script:DownloadActive = $true
     $progBar.Value = 0
@@ -592,6 +638,7 @@ $btnDownload.Add_Click({
             $ok = (-not $cm.license.requires_agreement) -or $chkAgree.Checked
             $btnDownload.Enabled = $ok
             $btnSelect.Enabled = $ok
+            $btnBrowseModelsDir.Enabled = [string]::IsNullOrWhiteSpace($TargetModelDir)
             & $script:RefreshRegisteredUi
             & $script:UpdateSelectedRegisteredDetails
         }

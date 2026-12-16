@@ -8,7 +8,9 @@ from backend.updater.manager import (
     UpdateCheckResponse,
     UpdateConflictError,
     UpdateLaunchError,
+    UpdatePackagedModeError,
     get_local_version,
+    is_packaged_mode,
 )
 
 __all__ = [
@@ -19,5 +21,7 @@ __all__ = [
     "UpdateCheckResponse",
     "UpdateConflictError",
     "UpdateLaunchError",
+    "UpdatePackagedModeError",
     "get_local_version",
+    "is_packaged_mode",
 ]

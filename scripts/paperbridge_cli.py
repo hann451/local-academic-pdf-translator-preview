@@ -40,7 +40,11 @@ from backend.models.registry import (  # noqa: E402
 def _registry() -> tuple[AppConfig, ModelRegistryManager]:
     cfg = AppConfig()
     cfg.ensure_directories()
-    return cfg, ModelRegistryManager(cfg.runtime_dir, cfg.model_catalog_path)
+    return cfg, ModelRegistryManager(
+        cfg.runtime_dir,
+        cfg.model_catalog_path,
+        managed_models_dir=cfg.effective_models_dir,
+    )
 
 
 def _active(registry: ModelRegistryManager):

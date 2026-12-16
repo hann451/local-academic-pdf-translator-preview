@@ -48,6 +48,8 @@ export interface Screen1Props {
   onStartModelDownload?: (payload: StartModelDownloadRequest) => Promise<ModelDownloadJob>;
   onCancelModelDownload?: (downloadId: string) => Promise<void>;
   onRestartLlamaServer?: (registrationId?: string | null) => Promise<ModelServerRestartResponse | void>;
+  onBrowseManagedModelsDir?: () => Promise<string | null>;
+  onUpdateManagedModelsDir?: (modelsDir: string) => Promise<void>;
   onStartTranslationJob: () => Promise<void>;
 }
 
@@ -93,6 +95,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
   onStartModelDownload,
   onCancelModelDownload,
   onRestartLlamaServer,
+  onBrowseManagedModelsDir,
+  onUpdateManagedModelsDir,
   onStartTranslationJob,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -881,6 +885,8 @@ export const Screen1HomePreflight: React.FC<Screen1Props> = ({
                             onStartDownload={onStartModelDownload}
                             onCancelDownload={onCancelModelDownload}
                             onRestartLlamaServer={onRestartLlamaServer}
+                            onBrowseManagedDir={onBrowseManagedModelsDir}
+                            onUpdateManagedDir={onUpdateManagedModelsDir}
                           />
                         </div>
                       )}
