@@ -69,7 +69,9 @@ Linux（x64 / arm64）と macOS（Apple Silicon / Intel）にも対応してい�
 
 データ保存先は `~/.paperbridge_local` です（`PAPERBRIDGE_RUNTIME_DIR` で変更可）。日本語フォントは OS のフォントから自動検出します（Linux では `fonts-noto-cjk` が入っている環境を推奨）。画面4からの自己アップデートも POSIX 版（`scripts/apply_update.sh`）で動作します。
 
-詳細は [Linux / macOS セットアップガイド](docs/SETUP_POSIX.md) を参照してください。なお macOS は Linux と同じ POSIX 実装で動作しますが、実機での検証は未実施です。
+詳細は [Linux / macOS セットアップガイド](docs/SETUP_POSIX.md) を参照してください。
+Linux版の導入の様子（ZIP展開〜起動〜アプリ画面、約48秒）: [紹介動画（MP4）](docs/assets/paperbridge-linux-intro.mp4)
+なお macOS は Linux と同じ POSIX 実装で動作しますが、実機での検証は未実施です。
 
 ---
 
