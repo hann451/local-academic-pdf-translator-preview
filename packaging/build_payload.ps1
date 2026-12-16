@@ -238,7 +238,7 @@ try {
 
     Invoke-Checked -Label "uv python install $PythonVersion" -Exe $uvExe -ArgList @("python", "install", $PythonVersion, "--no-bin", "--no-registry") -WorkingDir $RepoRoot
 
-    $managedPyExe = (& $uvExe python find --managed-python $PythonVersion).Trim()
+    $managedPyExe = (& $uvExe python find $PythonVersion).Trim()
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $managedPyExe)) {
         throw "Failed to locate managed python-build-standalone for Python $PythonVersion"
     }
