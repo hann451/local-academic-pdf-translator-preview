@@ -210,12 +210,12 @@ describe("Screen 1: Home, Preflight & Job Configuration (Section 5)", () => {
       "https://plamo.preferredai.jp/info/plamo-community-license-en"
     );
 
-    // Switch to custom range and enter reverse range "2-1" -> error shown & start button disabled
+    // Switch to custom range and enter reverse range "2-1" -> error shown & start button soft-gated (aria-disabled)
     fireEvent.click(screen.getByTestId("range-mode-custom"));
     const rangeInput = screen.getByTestId("page-range-input");
     fireEvent.change(rangeInput, { target: { value: "2-1" } });
     expect(screen.getByTestId("page-range-error")).toHaveTextContent("逆順のページ範囲");
-    expect(screen.getByTestId("start-job-btn")).toBeDisabled();
+    expect(screen.getByTestId("start-job-btn")).toHaveAttribute("aria-disabled", "true");
 
     // Reject scanned PDF without silent OCR
     const scannedDoc: Document = {
@@ -240,7 +240,7 @@ describe("Screen 1: Home, Preflight & Job Configuration (Section 5)", () => {
       />
     );
     expect(screen.getByTestId("unsupported-pdf-alert")).toHaveTextContent("無断OCR");
-    expect(screen.getByTestId("start-job-btn")).toBeDisabled();
+    expect(screen.getByTestId("start-job-btn")).toHaveAttribute("aria-disabled", "true");
   });
 });
 

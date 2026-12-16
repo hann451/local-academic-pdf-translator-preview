@@ -31,6 +31,7 @@ import {
 } from "../utils/jobStatusText";
 import { validateManualEditClientSide } from "../utils/manualEditValidator";
 import { displayPageToIndex0 } from "../utils/pageRange";
+import { ButtonSpinner, useTransientSuccess } from "../utils/useActionButtonState";
 import { PdfPageCanvas } from "./PdfPageCanvas";
 
 export interface Screen3Props {
@@ -58,7 +59,7 @@ export interface Screen3Props {
     expectedEditRevision?: number
   ) => Promise<Block>;
   onRetranslateBlock: (blockId: string) => Promise<void>;
-  onRetypesetJob: (allowValidationWarnings: boolean) => Promise<void>;
+  onRetypesetJob: (allowValidationWarnings: boolean) => Promise<boolean | void>;
   onDownloadArtifact: (
     artifactType: ArtifactType,
     fallbackName: string,
@@ -313,6 +314,10 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const saveManualLockRef = useRef<boolean>(false);
+  const retypesetLockRef = useRef<boolean>(false);
+  const manualSaveSuccess = useTransientSuccess(1800);
+  const retypesetSuccess = useTransientSuccess(1800);
   const isJobRunning = [
     "created",
     "preflight",
@@ -409,10 +414,12 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   }, [selectedBlock, draftManualText]);
 
   const handleSaveManual = async () => {
-    if (!selectedBlock) return;
+    if (!selectedBlock || saveManualLockRef.current || isSavingBlock) return;
+    saveManualLockRef.current = true;
     setIsSavingBlock(true);
     setSaveFeedback(null);
     setSaveError(null);
+    manualSaveSuccess.resetSuccess();
     try {
       const updated = await onSaveManualEdit(
         selectedBlock.id,
@@ -424,15 +431,18 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
       setSaveFeedback(
         `ブロック #${updated.reading_order + 1} の手動修正を保存しました (edit_revision=${updated.edit_revision})。AI訳 (translation_text) は上書きせずそのまま保持されています。`
       );
+      manualSaveSuccess.triggerSuccess();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
+      saveManualLockRef.current = false;
       setIsSavingBlock(false);
     }
   };
 
   const handleRevertToAiTranslation = async () => {
-    if (!selectedBlock) return;
+    if (!selectedBlock || saveManualLockRef.current || isSavingBlock) return;
+    saveManualLockRef.current = true;
     setIsSavingBlock(true);
     setSaveFeedback(null);
     setSaveError(null);
@@ -445,11 +455,29 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
       setDraftManualText(updated.translation_text || "");
       setIsDirty(false);
       onDirtyStateChange?.(false);
+      manualSaveSuccess.resetSuccess();
       setSaveFeedback("手動修正を解除し、モデル出力訳文 (translation_text) に戻しました。");
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
+      saveManualLockRef.current = false;
       setIsSavingBlock(false);
+    }
+  };
+
+  const handleRetypesetClick = async () => {
+    if (retypesetLockRef.current || isRetypesetting || isJobRunning) return;
+    retypesetLockRef.current = true;
+    retypesetSuccess.resetSuccess();
+    try {
+      const ok = await onRetypesetJob(!strictRetypesetGate);
+      if (ok !== false) {
+        retypesetSuccess.triggerSuccess();
+      }
+    } catch {
+      // Do not display success morph if retypeset throws
+    } finally {
+      retypesetLockRef.current = false;
     }
   };
 
@@ -658,9 +686,13 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 className="btn btn-danger-sm"
                 data-testid="cancel-job-btn"
                 disabled={isCanceling || job.cancel_requested}
+                aria-busy={(isCanceling || job.cancel_requested) || undefined}
                 onClick={() => void onCancelJob()}
               >
-                {job.cancel_requested ? "停止要求送信済み..." : "⏹ 安全停止"}
+                {isCanceling && <ButtonSpinner />}
+                <span>
+                  {job.cancel_requested ? "停止要求送信済み..." : "安全停止"}
+                </span>
               </button>
             )}
 
@@ -670,9 +702,17 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 className="btn btn-primary"
                 data-testid="resume-job-btn"
                 disabled={isResuming}
+                aria-busy={isResuming || undefined}
                 onClick={() => void onResumeJob()}
               >
-                {isResuming ? "再開処理中..." : "▶ 中断箇所からジョブを再開 (Resume)"}
+                {isResuming ? (
+                  <>
+                    <ButtonSpinner />
+                    <span>再開処理中...</span>
+                  </>
+                ) : (
+                  "中断箇所からジョブを再開 (Resume)"
+                )}
               </button>
             )}
           </div>
@@ -797,7 +837,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   を起動し、画面4の「推論サーバ疎通確認」（翻訳リクエストは送信しません）で接続を確認してください。
                   {canResume && (
                     <>
-                      接続確認後、「▶ 中断箇所からジョブを再開 (Resume)」で続きから再開できます。
+                      接続確認後、「中断箇所からジョブを再開 (Resume)」で続きから再開できます。
                     </>
                   )}
                   モデル未導入で画面動作のみ確認する場合は、画面1で「モック推論」（疑似翻訳であり実翻訳ではありません）を選択して新規ジョブを開始してください。
@@ -810,7 +850,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   対処方法：この停止は推論サーバ未接続によるものではありません（サーバの再起動だけでは解消しない場合があります）。上記のエラー要約や画面1のPreflight検査結果・設定内容を確認してください。
                   {job.state === "interrupted" && canResume && (
                     <>
-                      一時中断からの再開を行う場合は「▶ 中断箇所からジョブを再開 (Resume)」を使用できます。
+                      一時中断からの再開を行う場合は「中断箇所からジョブを再開 (Resume)」を使用できます。
                     </>
                   )}
                 </div>
@@ -969,15 +1009,26 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             </label>
             <button
               type="button"
-              className="btn btn-primary"
+              className={`btn btn-primary${retypesetSuccess.isSuccess ? " btn-success-morph" : ""}`}
               data-testid="retypeset-btn"
               disabled={isRetypesetting || isJobRunning}
-              onClick={() => void onRetypesetJob(!strictRetypesetGate)}
+              aria-busy={isRetypesetting || undefined}
+              onClick={() => void handleRetypesetClick()}
             >
-              {isRetypesetting
-                ? "再組版中..."
-                : "🔄 PDFを再組版"}
+              {isRetypesetting ? (
+                <>
+                  <ButtonSpinner />
+                  <span>再組版中...</span>
+                </>
+              ) : retypesetSuccess.isSuccess ? (
+                "✓ 再組版完了"
+              ) : (
+                "PDFを再組版"
+              )}
             </button>
+            <span className="sr-only" aria-live="polite">
+              {retypesetSuccess.isSuccess ? "PDFの再組版が完了しました" : ""}
+            </span>
           </div>
         </div>
 
@@ -1138,7 +1189,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                     >
                       {downloadingKey === chooseKey
                         ? "保存先を選択中..."
-                        : "💾 保存先を選んで保存"}
+                        : "保存先を選んで保存"}
                     </button>
                     <button
                       type="button"
@@ -1149,7 +1200,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                     >
                       {downloadingKey === quickKey
                         ? "ダウンロード中..."
-                        : "⬇ 既定フォルダへダウンロード"}
+                        : "既定フォルダへダウンロード"}
                     </button>
                   </div>
                 </div>
@@ -1485,6 +1536,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                       isJobRunning ||
                       selectedBlock.split_role === "formula"
                     }
+                    aria-busy={isRetranslatingBlock || undefined}
                     title={
                       selectedBlock.split_role === "formula"
                         ? "分割指定で原文保護された数式のため部分再翻訳できません（解除は画面2で分割を削除）"
@@ -1492,11 +1544,16 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                     }
                     onClick={() => void onRetranslateBlock(selectedBlock.id)}
                   >
-                    {isRetranslatingBlock
-                      ? "部分再翻訳中..."
-                      : selectedBlock.split_role === "formula"
-                      ? "分割数式（原文保護）"
-                      : "このブロックを再翻訳"}
+                    {isRetranslatingBlock ? (
+                      <>
+                        <ButtonSpinner />
+                        <span>部分再翻訳中...</span>
+                      </>
+                    ) : selectedBlock.split_role === "formula" ? (
+                      "分割数式（原文保護）"
+                    ) : (
+                      "このブロックを再翻訳"
+                    )}
                   </button>
                 </div>
                 <div
@@ -1614,13 +1671,26 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               <div style={{ display: "flex", gap: "var(--space-3)" }}>
                 <button
                   type="button"
-                  className="btn btn-primary"
+                  className={`btn btn-primary${manualSaveSuccess.isSuccess ? " btn-success-morph" : ""}`}
                   data-testid="save-manual-edit-btn"
                   disabled={isSavingBlock || draftManualText.trim().length === 0}
+                  aria-busy={isSavingBlock || undefined}
                   onClick={() => void handleSaveManual()}
                 >
-                  {isSavingBlock ? "保存中..." : "💾 手動修正を保存"}
+                  {isSavingBlock ? (
+                    <>
+                      <ButtonSpinner />
+                      <span>保存中...</span>
+                    </>
+                  ) : manualSaveSuccess.isSuccess ? (
+                    "✓ 保存しました"
+                  ) : (
+                    "手動修正を保存"
+                  )}
                 </button>
+                <span className="sr-only" aria-live="polite">
+                  {manualSaveSuccess.isSuccess ? "手動修正を保存しました" : ""}
+                </span>
               </div>
             </>
           )}

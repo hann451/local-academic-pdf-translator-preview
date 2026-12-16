@@ -4,7 +4,7 @@
  * Shared cleanly between Screen 4 (full model management) and Screen 1 (optional quick setup drawer).
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   CatalogModel,
   ModelDownloadJob,
@@ -16,6 +16,8 @@ import type {
   StartModelDownloadRequest,
   VerificationStage,
 } from "../types/api";
+import type { ModelsProbeState } from "../types/connection";
+import { ButtonSpinner } from "../utils/useActionButtonState";
 import { formatBytesHuman } from "./ModelLicenseNotice";
 
 export interface ModelSelectionPanelProps {
@@ -25,6 +27,8 @@ export interface ModelSelectionPanelProps {
   isSwitchingServer?: boolean;
   error: string | null;
   compact?: boolean;
+  probeState?: ModelsProbeState;
+  serverMatchOverride?: ModelServerMatchResult | null;
   onRefreshModels: (probeLlama: boolean) => Promise<void>;
   onBrowseLocalFile: () => Promise<string | null>;
   onRegisterLocalModel: (payload: RegisterLocalModelRequest) => Promise<RegisteredModel>;
@@ -181,8 +185,30 @@ const MATCH_STATUS_LABELS: Record<
 
 export function describeServerMatchStatus(
   serverMatch: Pick<ModelServerMatchResult, "match_status" | "message_ja" | "is_matched"> | null | undefined,
-  fallbackStatus?: string | null
+  fallbackStatus?: string | null,
+  probeState?: ModelsProbeState
 ): ServerMatchDisplayInfo {
+  if (probeState === "probing") {
+    return {
+      statusCode: "probing",
+      labelJa: "確認中 (probing)",
+      summaryJa: "確認中",
+      detailJa: "推論サーバーの接続状態を確認しています...",
+      badgeClass: "badge-neutral",
+      alertClass: "alert-info",
+    };
+  }
+  if (probeState === "failed" && !serverMatch) {
+    return {
+      statusCode: "probe_failed",
+      labelJa: "確認失敗 (probe_failed)",
+      summaryJa: "確認失敗",
+      detailJa: "推論サーバーの接続確認に失敗しました。「再確認」をお試しください。",
+      badgeClass: "badge-warning",
+      alertClass: "alert-warning",
+    };
+  }
+
   const code = serverMatch?.match_status || fallbackStatus || "not_probed";
   const meta = MATCH_STATUS_LABELS[code] || {
     labelJa: `状態: ${code}`,
@@ -195,7 +221,7 @@ export function describeServerMatchStatus(
       statusCode: "not_probed",
       labelJa: "未確認 (not_probed)",
       summaryJa: "未確認",
-      detailJa: "「🔄 状態を再確認」で確認できます。",
+      detailJa: "「状態を再確認」で確認できます。",
       badgeClass: "badge-neutral",
       alertClass: "alert-info",
     };
@@ -232,6 +258,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
   isSwitchingServer = false,
   error,
   compact = false,
+  probeState,
+  serverMatchOverride,
   onRefreshModels,
   onBrowseLocalFile,
   onRegisterLocalModel,
@@ -257,6 +285,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
   const [actionBusy, setActionBusy] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const actionLockRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!selectedCatalogId && defaultCatalogId) {
@@ -272,7 +301,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     (activeDownload.status === "downloading" || activeDownload.status === "verifying");
 
   const hasActiveJob = Boolean(overview?.has_active_translation_job);
-  const serverMatch = overview?.server_match ?? null;
+  const serverMatch =
+    serverMatchOverride !== undefined ? serverMatchOverride : overview?.server_match ?? null;
   const displayError = actionError || error;
 
   const destinationPreview =
@@ -281,6 +311,8 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       : "";
 
   const handleBrowse = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -292,17 +324,20 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleRegisterLocal = async (overridePath?: string, replaces?: RegisteredModel | null) => {
+    if (actionLockRef.current) return;
     const pathToRegister = (overridePath ?? localFilePath).trim();
     if (!pathToRegister) {
       setActionError("登録する GGUF ファイルのパスを指定するか「参照...」から選択してください。");
       return;
     }
     const targetReg = replaces !== undefined ? replaces : relocateTarget;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -328,13 +363,16 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleStartDownload = async (catModelId?: string) => {
+    if (actionLockRef.current) return;
     const targetId = catModelId || selectedCatalog?.model_id;
     if (!targetId) return;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -349,11 +387,14 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleSelect = async (registrationId: string) => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -363,12 +404,14 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleRestartServer = async () => {
-    if (!onRestartLlamaServer) return;
+    if (!onRestartLlamaServer || actionLockRef.current) return;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -382,11 +425,14 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleDelete = async (reg: RegisteredModel) => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -401,12 +447,15 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleRelocateWithDialog = async (reg: RegisteredModel) => {
+    if (actionLockRef.current) return;
     setRelocateTarget(reg);
+    actionLockRef.current = true;
     setActionError(null);
     setActionMessage(null);
     setActionBusy(true);
@@ -414,11 +463,13 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
       const picked = await onBrowseLocalFile();
       if (picked) {
         setLocalFilePath(picked);
+        actionLockRef.current = false;
         await handleRegisterLocal(picked, reg);
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionLockRef.current = false;
       setActionBusy(false);
     }
   };
@@ -471,9 +522,17 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
           className="btn btn-secondary btn-sm"
           data-testid="refresh-models-btn"
           disabled={isLoading || actionBusy || isSwitchingServer}
+          aria-busy={isLoading || undefined}
           onClick={() => void onRefreshModels(true)}
         >
-          {isLoading ? "確認中..." : "🔄 状態を再確認"}
+          {isLoading ? (
+            <>
+              <ButtonSpinner />
+              <span>確認中...</span>
+            </>
+          ) : (
+            "状態を再確認"
+          )}
         </button>
       </div>
 
@@ -492,7 +551,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
 
       {/* Running Server vs Selected Model Current Connection & Consistency */}
       {(() => {
-        const matchDisplay = describeServerMatchStatus(serverMatch);
+        const matchDisplay = describeServerMatchStatus(serverMatch, undefined, probeState);
         const headingPrefix = "接続状態:";
         if (!serverMatch) {
           return (
@@ -544,11 +603,17 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
                       className="btn btn-primary btn-sm"
                       data-testid="restart-llama-server-btn"
                       disabled={isSwitchingServer || actionBusy || hasActiveJob}
+                      aria-busy={isSwitchingServer || undefined}
                       onClick={() => void handleRestartServer()}
                     >
-                      {isSwitchingServer
-                        ? "推論サーバーを再起動・モデルをロード中..."
-                        : "このモデルで推論サーバーを再起動して切り替える"}
+                      {isSwitchingServer ? (
+                        <>
+                          <ButtonSpinner />
+                          <span>推論サーバーを再起動・モデルをロード中...</span>
+                        </>
+                      ) : (
+                        "このモデルで推論サーバーを再起動して切り替える"
+                      )}
                     </button>
                   </div>
                 )}
@@ -829,9 +894,17 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
               !selectedCatalog ||
               (selectedCatalog.license.requires_agreement && !licenseAgreed)
             }
+            aria-busy={isDownloading || undefined}
             onClick={() => void handleStartDownload()}
           >
-            ⬇ 公式からダウンロード ({selectedCatalog ? formatBytesHuman(selectedCatalog.known_size_bytes) : "-"})
+            {isDownloading && activeDownload ? (
+              <>
+                <ButtonSpinner />
+                <span>取得中 {Math.round(activeDownload.percent)}%</span>
+              </>
+            ) : (
+              `公式からダウンロード (${selectedCatalog ? formatBytesHuman(selectedCatalog.known_size_bytes) : "-"})`
+            )}
           </button>
 
           {isDownloading && activeDownload && (
@@ -907,7 +980,7 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
               disabled={actionBusy}
               onClick={() => void handleBrowse()}
             >
-              📁 参照...
+              参照...
             </button>
             <button
               type="button"

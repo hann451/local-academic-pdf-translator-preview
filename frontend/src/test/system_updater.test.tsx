@@ -168,7 +168,7 @@ describe("Software Update Card on Screen 4 & Default 0.8B Selection", () => {
 
     expect(screen.getByTestId("software-update-card")).toBeInTheDocument();
     expect(screen.getByTestId("update-current-version")).toHaveTextContent("c7f9296");
-    expect(screen.getByTestId("check-update-btn")).toHaveTextContent("🔄 更新を確認");
+    expect(screen.getByTestId("check-update-btn")).toHaveTextContent("更新を確認");
 
     fireEvent.click(screen.getByTestId("check-update-btn"));
     expect(onCheckUpdate).toHaveBeenCalledTimes(1);
