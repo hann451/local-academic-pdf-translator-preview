@@ -20,6 +20,7 @@ import type { SharedServerConnectionState } from "../types/connection";
 import { decodeTextFile, type DetectedTextEncoding } from "../utils/fileDecoder";
 import { parseGlossaryInput, type GlossaryParseReport } from "../utils/glossaryParser";
 import { ButtonSpinner, useTransientSuccess } from "../utils/useActionButtonState";
+import { AlertDialog } from "./AlertDialog";
 import { ModelLicenseNotice, resolveActiveCatalogModel } from "./ModelLicenseNotice";
 import {
   describeServerMatchStatus,
@@ -165,6 +166,17 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   const probeSuccess = useTransientSuccess(1800);
   const [showUpdateConfirmModal, setShowUpdateConfirmModal] = useState<boolean>(false);
   const [localUpdateError, setLocalUpdateError] = useState<string | null>(null);
+  const [activeConfirmDialog, setActiveConfirmDialog] = useState<
+    "delete-glossary" | "purge-temp" | "rotate-token" | null
+  >(null);
+  const [pendingDeleteGlossary, setPendingDeleteGlossary] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [confirmDialogBusy, setConfirmDialogBusy] = useState<boolean>(false);
+  const [confirmDialogError, setConfirmDialogError] = useState<string | null>(null);
+  const confirmDialogLockRef = useRef<boolean>(false);
+  const newGlossaryBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const selectGlossary = (g: Glossary | null) => {
     if (!g) {
@@ -366,21 +378,70 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
     }
   };
 
-  const handleDeleteCurrentGlossary = async () => {
-    if (!selectedGlossaryId || deleteGlossaryLockRef.current || isSavingGlossary) return;
-    deleteGlossaryLockRef.current = true;
-    setIsSavingGlossary(true);
-    setGlossaryError(null);
+  const openConfirmDialog = (
+    kind: "delete-glossary" | "purge-temp" | "rotate-token"
+  ) => {
+    if (confirmDialogLockRef.current || confirmDialogBusy) return;
+    if (kind === "delete-glossary") {
+      if (!selectedGlossaryId || isSavingGlossary) return;
+      setPendingDeleteGlossary({
+        id: selectedGlossaryId,
+        name: glossaryName.trim() || "選択中の用語集",
+      });
+    } else {
+      setPendingDeleteGlossary(null);
+    }
+    setConfirmDialogError(null);
+    setActiveConfirmDialog(kind);
+  };
+
+  const handleCloseConfirmDialog = () => {
+    if (confirmDialogBusy || confirmDialogLockRef.current) return;
+    setActiveConfirmDialog(null);
+    setConfirmDialogError(null);
+    setPendingDeleteGlossary(null);
+  };
+
+  const handleConfirmDestructiveAction = async () => {
+    if (!activeConfirmDialog || confirmDialogLockRef.current) return;
+    confirmDialogLockRef.current = true;
+    setConfirmDialogBusy(true);
+    setConfirmDialogError(null);
     try {
-      await onDeleteGlossary(selectedGlossaryId);
-      selectGlossary(null);
-      glossarySaveSuccess.resetSuccess();
-      setGlossaryMessage("用語集を削除しました。");
+      if (activeConfirmDialog === "delete-glossary") {
+        const targetId = pendingDeleteGlossary?.id ?? selectedGlossaryId;
+        if (!targetId) {
+          setActiveConfirmDialog(null);
+          return;
+        }
+        deleteGlossaryLockRef.current = true;
+        setIsSavingGlossary(true);
+        setGlossaryError(null);
+        try {
+          await onDeleteGlossary(targetId);
+          selectGlossary(null);
+          glossarySaveSuccess.resetSuccess();
+          setGlossaryMessage("用語集を削除しました。");
+        } finally {
+          deleteGlossaryLockRef.current = false;
+          setIsSavingGlossary(false);
+        }
+      } else if (activeConfirmDialog === "purge-temp") {
+        const dir = await onPurgeTempData();
+        setSystemActionFeedback(`一時作業ディレクトリを消去しました (${dir})。`);
+      } else if (activeConfirmDialog === "rotate-token") {
+        await onRotateToken();
+        setSystemActionFeedback(
+          "X-PaperBridge-Token をローテーションしました（旧トークンは即時失効済み）。"
+        );
+      }
+      setActiveConfirmDialog(null);
+      setPendingDeleteGlossary(null);
     } catch (err) {
-      setGlossaryError(err instanceof Error ? err.message : String(err));
+      setConfirmDialogError(err instanceof Error ? err.message : String(err));
     } finally {
-      deleteGlossaryLockRef.current = false;
-      setIsSavingGlossary(false);
+      confirmDialogLockRef.current = false;
+      setConfirmDialogBusy(false);
     }
   };
 
@@ -919,6 +980,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
               2. 用語集管理
             </h2>
             <button
+              ref={newGlossaryBtnRef}
               type="button"
               className="btn btn-secondary"
               data-testid="new-glossary-btn"
@@ -992,7 +1054,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   className="btn btn-danger-sm"
                   data-testid="delete-glossary-btn"
                   disabled={isSavingGlossary}
-                  onClick={() => void handleDeleteCurrentGlossary()}
+                  onClick={() => openConfirmDialog("delete-glossary")}
                 >
                   削除
                 </button>
@@ -1382,7 +1444,29 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           )}
 
           {!diagnostics ? (
-            <div data-testid="diagnostics-loading">診断情報を取得中...</div>
+            isLoadingDiagnostics && !diagnosticsError ? (
+              <div data-testid="diagnostics-loading">
+                <div
+                  data-testid="diagnostics-skeleton"
+                  className="skeleton-grid"
+                  role="status"
+                  aria-busy="true"
+                  aria-label="診断情報を読み込み中"
+                >
+                  <span className="sr-only">診断情報を取得中...</span>
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <div key={idx} className="skeleton-field" aria-hidden="true">
+                      <span className="skeleton-line" style={{ width: "42%" }} />
+                      <span className="skeleton-line skeleton-line-lg" style={{ width: "86%" }} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : !diagnosticsError ? (
+              <div data-testid="diagnostics-empty" className="text-meta">
+                診断情報はまだ取得されていません。「再取得」を押して読み込んでください。
+              </div>
+            ) : null
           ) : (
             <>
               <dl className="meta-grid" data-testid="diagnostics-dl">
@@ -1717,12 +1801,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 type="button"
                 className="btn btn-secondary"
                 data-testid="rotate-token-btn"
-                onClick={async () => {
-                  await onRotateToken();
-                  setSystemActionFeedback(
-                    "X-PaperBridge-Token をローテーションしました（旧トークンは即時失効済み）。"
-                  );
-                }}
+                onClick={() => openConfirmDialog("rotate-token")}
               >
                 セッショントークンを更新 (Rotate Token)
               </button>
@@ -1730,10 +1809,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 type="button"
                 className="btn btn-secondary"
                 data-testid="purge-temp-btn"
-                onClick={async () => {
-                  const dir = await onPurgeTempData();
-                  setSystemActionFeedback(`一時作業ディレクトリを消去しました (${dir})。`);
-                }}
+                onClick={() => openConfirmDialog("purge-temp")}
               >
                 一時作業データを削除 (Purge Working Data)
               </button>
@@ -1741,6 +1817,44 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
           </details>
         </section>
       </div>
+
+      <AlertDialog
+        open={activeConfirmDialog !== null}
+        testIdPrefix={activeConfirmDialog ?? "confirm"}
+        title={
+          activeConfirmDialog === "delete-glossary"
+            ? "用語集を削除しますか？"
+            : activeConfirmDialog === "purge-temp"
+            ? "一時作業データを削除しますか？"
+            : "セッショントークンを更新しますか？"
+        }
+        description={
+          activeConfirmDialog === "delete-glossary" ? (
+            <>
+              選択中の用語集「<strong>{pendingDeleteGlossary?.name ?? glossaryName}</strong>
+              」を削除します。この操作は取り消せません。
+            </>
+          ) : activeConfirmDialog === "purge-temp" ? (
+            "一時作業ディレクトリの中間データ・作業ファイルをすべて削除します。この操作は取り消せません。"
+          ) : (
+            "新しい X-PaperBridge-Token を発行し、現在のトークンを即時失効させます。他のクライアントやスクリプトで旧トークンを使用している場合は再認証が必要になります。"
+          )
+        }
+        confirmLabel={
+          activeConfirmDialog === "rotate-token" ? "更新する" : "削除する"
+        }
+        busyLabel={
+          activeConfirmDialog === "rotate-token" ? "更新中..." : "削除中..."
+        }
+        tone="danger"
+        isBusy={confirmDialogBusy}
+        error={confirmDialogError}
+        fallbackFocusRef={
+          activeConfirmDialog === "delete-glossary" ? newGlossaryBtnRef : undefined
+        }
+        onConfirm={handleConfirmDestructiveAction}
+        onCancel={handleCloseConfirmDialog}
+      />
     </div>
   );
 };

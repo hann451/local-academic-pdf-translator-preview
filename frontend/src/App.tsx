@@ -144,6 +144,11 @@ const ACTIVE_JOB_STATES = new Set<JobState>([
   "typesetting",
 ]);
 
+const COMPLETED_JOB_STATES = new Set<JobState>([
+  "completed",
+  "completed_with_warnings",
+]);
+
 export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [activeScreen, setActiveScreen] = useState<ScreenId>("screen1");
   const prevActiveScreenRef = useRef<ScreenId>(activeScreen);
@@ -172,8 +177,11 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [protectionRegions, setProtectionRegions] = useState<ProtectionRegion[]>([]);
   const [blockSplits, setBlockSplits] = useState<BlockSplitSpec[]>([]);
   const [currentJob, setCurrentJob] = useState<Job | null>(null);
+  const currentJobRef = useRef<Job | null>(null);
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
   const [artifacts, setArtifacts] = useState<ExportArtifact[]>([]);
+  const [isLoadingArtifacts, setIsLoadingArtifacts] = useState<boolean>(false);
+  const jobDetailsSeqRef = useRef<number>(0);
   const [glossaries, setGlossaries] = useState<Glossary[]>([]);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
   const [hasProbedLlama, setHasProbedLlama] = useState<boolean>(false);
@@ -186,7 +194,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [modelsOverview, setModelsOverview] = useState<ModelsOverviewResponse | null>(null);
   const initialAutoProbeEvaluatedRef = useRef<boolean>(false);
   const [activeModelDownload, setActiveModelDownload] = useState<ModelDownloadJob | null>(null);
-  const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
+  const [isLoadingModels, setIsLoadingModels] = useState<boolean>(true);
   const [isSwitchingServer, setIsSwitchingServer] = useState<boolean>(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const startJobLockRef = useRef<boolean>(false);
@@ -224,8 +232,38 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [retypesetMessage, setRetypesetMessage] = useState<string | null>(null);
   const [retypesetError, setRetypesetError] = useState<string | null>(null);
 
-  const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState<boolean>(false);
+  const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState<boolean>(true);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const notifiedCompletedJobsRef = useRef<Set<string>>(new Set());
+
+  const updateCurrentJob = useCallback(
+    (
+      nextJob: Job | null,
+      options?: { suppressCompletionToast?: boolean }
+    ) => {
+      const prevJob = currentJobRef.current;
+      currentJobRef.current = nextJob;
+      setCurrentJob(nextJob);
+      if (!nextJob || options?.suppressCompletionToast) {
+        return;
+      }
+      if (
+        COMPLETED_JOB_STATES.has(nextJob.state) &&
+        prevJob !== null &&
+        prevJob.id === nextJob.id &&
+        ACTIVE_JOB_STATES.has(prevJob.state) &&
+        !notifiedCompletedJobsRef.current.has(nextJob.id)
+      ) {
+        notifiedCompletedJobsRef.current.add(nextJob.id);
+        pushToast(
+          nextJob.state === "completed_with_warnings"
+            ? "翻訳が完了しました（要確認箇所あり）"
+            : "翻訳が完了しました"
+        );
+      }
+    },
+    [pushToast]
+  );
 
   const [updateCheckResult, setUpdateCheckResult] = useState<SystemUpdateCheckResponse | null>(
     null
@@ -428,6 +466,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   ]);
 
   const loadInitialSessionAndData = useCallback(async () => {
+    setIsLoadingDiagnostics(true);
+    setDiagnosticsError(null);
+    setIsLoadingModels(true);
+    setModelsError(null);
     try {
       await ensureSessionToken();
       const [gls, diag] = await Promise.all([
@@ -438,7 +480,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       setDiagnostics(diag);
       void refreshModelsOverview(false);
     } catch (err) {
-      setDiagnosticsError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setDiagnosticsError(msg);
+      setModelsError(msg);
+      setIsLoadingModels(false);
+    } finally {
+      setIsLoadingDiagnostics(false);
     }
   }, [refreshModelsOverview]);
 
@@ -498,8 +545,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   }, [activeModelDownload?.download_id, activeModelDownload?.status, refreshModelsOverview]);
 
   const maybeRefreshModelsAfterRealJob = useCallback(
-    (job: Job) => {
+    (job: Job | null | undefined) => {
       if (
+        job &&
         (job.state === "completed" || job.state === "completed_with_warnings") &&
         !job.is_mock_run
       ) {
@@ -535,6 +583,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       options?: {
         shouldApply?: () => boolean;
         forceReloadMonoPdf?: boolean;
+        suppressCompletionToast?: boolean;
       }
     ): Promise<Job | null> => {
       if (options?.shouldApply && !options.shouldApply()) {
@@ -561,7 +610,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       if (options?.shouldApply && !options.shouldApply()) {
         return null;
       }
-      setCurrentJob(job);
+      updateCurrentJob(job, {
+        suppressCompletionToast: options?.suppressCompletionToast,
+      });
       setBlocks(blks);
       setIssues(iss);
       setArtifacts(arts);
@@ -576,13 +627,28 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       }
       return job;
     },
-    []
+    [updateCurrentJob]
   );
 
   const refreshJobDetails = useCallback(
-    async (jobId: string, docId: string) => {
-      const details = await fetchJobDetails(jobId, docId);
-      return (await applyJobDetails(jobId, details)) as Job;
+    async (
+      jobId: string,
+      docId: string,
+      options?: { suppressCompletionToast?: boolean }
+    ): Promise<Job | null> => {
+      const seq = ++jobDetailsSeqRef.current;
+      setIsLoadingArtifacts(true);
+      try {
+        const details = await fetchJobDetails(jobId, docId);
+        return await applyJobDetails(jobId, details, {
+          shouldApply: () => seq === jobDetailsSeqRef.current,
+          suppressCompletionToast: options?.suppressCompletionToast,
+        });
+      } finally {
+        if (seq === jobDetailsSeqRef.current) {
+          setIsLoadingArtifacts(false);
+        }
+      }
     },
     [fetchJobDetails, applyJobDetails]
   );
@@ -623,6 +689,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         const applied = await applyJobDetails(jobId, details, {
           shouldApply: canApply,
           forceReloadMonoPdf: true,
+          suppressCompletionToast: true,
         });
         if (!applied || !canApply()) return;
 
@@ -823,10 +890,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         pollFailureCountRef.current = 0;
         setIsPollDisconnected(false);
         setLastPollUpdatedAtMs(Date.now());
-        setCurrentJob(updatedJob);
         const stateChanged = updatedJob.state !== prevState;
         const leftRunning = !activeStates.has(updatedJob.state);
-        if (stateChanged || leftRunning || tickCount % 6 === 0) {
+        const shouldRefresh = stateChanged || leftRunning || tickCount % 6 === 0;
+        if (shouldRefresh) {
+          setIsLoadingArtifacts(true);
+        }
+        updateCurrentJob(updatedJob);
+        if (shouldRefresh) {
           const refreshed = await refreshJobDetails(currentJob.id, currentDocument.id);
           if (cancelled) return;
           maybeRefreshModelsAfterRealJob(refreshed);
@@ -854,7 +925,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       activeController?.abort();
       pollInFlightRef.current = false;
     };
-  }, [currentJob?.id, currentJob?.state, currentDocument?.id, refreshJobDetails, maybeRefreshModelsAfterRealJob]);
+  }, [
+    currentJob?.id,
+    currentJob?.state,
+    currentDocument?.id,
+    refreshJobDetails,
+    maybeRefreshModelsAfterRealJob,
+    updateCurrentJob,
+  ]);
 
   // Keep browser tab title synced with job progress even when viewing other screens
   useEffect(() => {
@@ -950,8 +1028,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     setJobStartError(null);
     try {
       const doc = await uploadPdfDocument(file);
+      jobDetailsSeqRef.current += 1;
+      setIsLoadingArtifacts(false);
       setCurrentDocument(doc);
-      setCurrentJob(null);
+      updateCurrentJob(null);
       pollFailureCountRef.current = 0;
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(null);
@@ -1032,7 +1112,9 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       pollFailureCountRef.current = 0;
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
-      setCurrentJob(job);
+      setArtifacts([]);
+      setIsLoadingArtifacts(true);
+      updateCurrentJob(job);
       writeLastJobRef({
         jobId: job.id,
         documentId: currentDocument.id,
@@ -1241,7 +1323,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
     setJobActionError(null);
     try {
       const updated = await cancelTranslationJob(currentJob.id);
-      setCurrentJob(updated);
+      setIsLoadingArtifacts(true);
+      updateCurrentJob(updated);
       setLastPollUpdatedAtMs(Date.now());
       await refreshJobDetails(currentJob.id, currentDocument.id);
     } catch (err) {
@@ -1267,7 +1350,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       pollFailureCountRef.current = 0;
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
-      setCurrentJob(resumed);
+      setIsLoadingArtifacts(true);
+      updateCurrentJob(resumed);
       writeLastJobRef({
         jobId: resumed.id,
         documentId: currentDocument.id,
@@ -1320,7 +1404,8 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       pollFailureCountRef.current = 0;
       setIsPollDisconnected(false);
       setLastPollUpdatedAtMs(Date.now());
-      setCurrentJob(job);
+      setIsLoadingArtifacts(true);
+      updateCurrentJob(job);
       writeLastJobRef({
         jobId: job.id,
         documentId: currentDocument.id,
@@ -1350,10 +1435,12 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         expected_edit_revision: currentDocument.edit_revision,
         allow_validation_warnings: allowValidationWarnings,
       });
-      setCurrentJob(res.job);
+      updateCurrentJob(res.job, { suppressCompletionToast: true });
       setArtifacts(res.artifacts);
       setIssues(res.issues);
-      await refreshJobDetails(currentJob.id, currentDocument.id);
+      await refreshJobDetails(currentJob.id, currentDocument.id, {
+        suppressCompletionToast: true,
+      });
       setRetypesetMessage(
         `LLM再呼び出しなし（LLM呼び出し ${res.llm_calls_made} 回）でPDF再組版が完了しました (retypeset_revision=${res.job.retypeset_revision}, based_on_edit_revision=${res.job.based_on_edit_revision})${
           res.requires_reparse_or_retranslate
@@ -1488,6 +1575,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       const diag = await fetchSystemDiagnostics(false);
       if (probeLlama && probeSeq !== probeRequestSeqRef.current) return;
       setDiagnostics(diag);
+      setDiagnosticsError(null);
       if (probeLlama) {
         setHasProbedLlama(true);
         if (diag.loaded_model_name) {
@@ -1992,6 +2080,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             blocks={blocks}
             issues={issues}
             artifacts={artifacts}
+            isLoadingArtifacts={isLoadingArtifacts}
             isCanceling={isCancelingJob}
             isResuming={isResumingJob}
             isRetypesetting={isRetypesetting}

@@ -42,6 +42,7 @@ export interface Screen3Props {
   blocks: Block[];
   issues: ValidationIssue[];
   artifacts: ExportArtifact[];
+  isLoadingArtifacts?: boolean;
   isCanceling: boolean;
   isResuming: boolean;
   isRetypesetting: boolean;
@@ -82,6 +83,69 @@ const STAGE_ORDER_INDEX: Record<JobState, number> = {
   canceled: -1,
   interrupted: -1,
 };
+
+function getArtifactEmptyStateCopy(jobState: JobState): {
+  title: string;
+  reason: string;
+  action: string;
+} {
+  switch (jobState) {
+    case "created":
+    case "preflight":
+    case "parsing":
+    case "translating":
+    case "validating":
+    case "typesetting":
+      return {
+        title: "翻訳・組版処理の実行中です",
+        reason:
+          "完了済みの出力成果物はまだありません。処理が完了するとダウンロードカードが表示されます。",
+        action:
+          "次の操作: 上の進行状況バーを確認しながら、完了までこのままお待ちください。",
+      };
+    case "awaiting_review":
+      return {
+        title: "保護範囲の確認待ちで停止しています",
+        reason:
+          "翻訳とPDF組版がまだ開始されていないため、出力成果物は生成されていません。",
+        action:
+          "次の操作: 内容を確認後、上部の「中断箇所からジョブを再開 (Resume)」を押してください。",
+      };
+    case "canceled":
+      return {
+        title: "翻訳が安全停止されました",
+        reason:
+          "PDF出力の完了前に停止されたため、出力成果物はまだ作成されていません。",
+        action:
+          "次の操作: 続きから出力を作成する場合は、上部の「中断箇所からジョブを再開 (Resume)」を押してください。",
+      };
+    case "interrupted":
+      return {
+        title: "処理が中断されています",
+        reason:
+          "中断前にPDF組版まで到達していないため、出力成果物はまだありません。",
+        action:
+          "次の操作: 上部の案内を確認し、準備が整ったら「中断箇所からジョブを再開 (Resume)」を押してください。",
+      };
+    case "failed":
+      return {
+        title: "エラーにより処理が停止しました",
+        reason:
+          "エラー発生によりPDF組版が完了しなかったため、出力成果物は生成されていません。",
+        action:
+          "次の操作: 上部のエラー内容と画面4の診断を確認し、再開または画面1から再実行してください。",
+      };
+    case "completed":
+    case "completed_with_warnings":
+      return {
+        title: "表示できる出力成果物がありません",
+        reason:
+          "ジョブは完了していますが、出力対象のPDFまたは検証レポートが見つかりませんでした。",
+        action:
+          "次の操作: 上部の「PDFを再組版」を実行して成果物を再生成するか、画面1の出力設定を確認してください。",
+      };
+  }
+}
 
 function getStageStatus(
   stagePhase: JobState,
@@ -280,6 +344,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   blocks,
   issues,
   artifacts,
+  isLoadingArtifacts = false,
   isCanceling,
   isResuming,
   isRetypesetting,
@@ -1092,9 +1157,33 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           className="artifact-card-grid"
         >
           {artifacts.length === 0 ? (
-            <span className="text-meta">
-              完了済みの出力成果物はまだありません。
-            </span>
+            isCompleted && isLoadingArtifacts ? (
+              <div
+                data-testid="artifact-loading-state"
+                className="empty-state"
+                role="status"
+                aria-busy="true"
+              >
+                <p className="empty-state-title">出力成果物を確認しています...</p>
+                <p className="empty-state-reason">
+                  完了したジョブの出力ファイル一覧を取得しています。
+                </p>
+                <p className="empty-state-action">
+                  次の操作: 一覧の読み込みが完了するまでこのままお待ちください。
+                </p>
+              </div>
+            ) : (
+              (() => {
+                const emptyCopy = getArtifactEmptyStateCopy(job.state);
+                return (
+                  <div data-testid="artifact-empty-state" className="empty-state">
+                    <p className="empty-state-title">{emptyCopy.title}</p>
+                    <p className="empty-state-reason">{emptyCopy.reason}</p>
+                    <p className="empty-state-action">{emptyCopy.action}</p>
+                  </div>
+                );
+              })()
+            )
           ) : (
             artifacts.map((art) => {
               const labelMap: Record<ArtifactType, string> = {
