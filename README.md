@@ -1,38 +1,62 @@
 # local-academic-pdf-translator-preview
 
-> **名称に関する注記:** 本公開プレビュー版リポジトリの名称は `local-academic-pdf-translator-preview`（基本プロジェクト名: `local-academic-pdf-translator`）です。UI表示、パッケージ名（`paperbridge-local`）、環境変数（`PAPERBRIDGE_*`）、ローカル保存先（`%LOCALAPPDATA%\PaperBridgeLocal`）、認証ヘッダー（`X-PaperBridge-Token`）等に残る `PaperBridge Local` / `PaperBridge` は開発中の内部仮称です。学術論文翻訳・閲覧分野には同名の別プロジェクトが複数存在しますが、本リポジトリとは無関係です（商標・法的安全性の確認は未完了です。[公開向け制約](docs/PUBLIC_LIMITATIONS.md)を参照）。
+Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻訳アプリ**（ソース導入型プレビュー版）です。原本PDFのSHA-256の不変性を検査し、数式・図・表・参照番号の保持、検証失敗の警告、ブラウザー上での確認・手動修正を重視します。PDF.jsを使う4画面のReact UIとローカルFastAPIバックエンドを備え、国産ローカルLLM「PLaMo 3 Translate」を外部サーバーへPDFを送信せずWindows PC上で完結して動かせます。Linux / macOS にも対応しています。
 
-Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻訳アプリ**（ソース導入型プレビュー版）です。原本PDFのSHA-256の不変性を検査し、数式・図・表・参照番号の保持、検証失敗の警告、ブラウザー上での確認・手動修正を重視します。PDF.jsを使う4画面のReact UIとローカルFastAPIバックエンドを備え、国産ローカルLLM「PLaMo 3 Translate」を外部サーバーへPDFを送信せずWindows PC上で完結して動かせます。
+## デモ
 
-## 動画で見る
+**Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了）
 
-* **Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約32秒）: [MP4](docs/assets/paperbridge-windows-setup.mp4)
-* **Linux導入編**（GitHubからZIP取得〜展開〜起動、約34秒）: [MP4](docs/assets/paperbridge-linux-setup.mp4)
-* **Linux紹介編（実機操作）**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約72秒）: [MP4](docs/assets/paperbridge-linux-demo.mp4)
-* **Linux機能紹介編**（アップデート通知・用語集・モデル切替・ページ指定、約46秒）: [MP4](docs/assets/paperbridge-linux-features.mp4)
+![Windows導入編：GitHubからZIP取得〜展開〜インストーラー実行〜完了](docs/assets/paperbridge-windows-setup.gif)
 
 <details>
-<summary>📱 スマホで見る方はこちら（GIF版・このページでそのまま再生）</summary>
+<summary>🎬 高画質の動画（MP4・約32秒）で見る</summary>
 
-**Windows導入編**
-
-![Windows導入編](docs/assets/paperbridge-windows-setup.gif)
-
-**Linux導入編**
-
-![Linux導入編](docs/assets/paperbridge-linux-setup.gif)
-
-**Linux紹介編（実機操作）**
-
-![Linux紹介編（実機操作）](docs/assets/paperbridge-linux-demo.gif)
-
-**Linux機能紹介編**
-
-![Linux機能紹介編](docs/assets/paperbridge-linux-features.gif)
+[Windows導入編（MP4）を開く](docs/assets/paperbridge-windows-setup.mp4)
 
 </details>
 
-> 本 README のデモは **MP4 動画（ポスター画像クリックで再生）が主表示**です。スマートフォン版 GitHub（iOS / Android）などその場で再生したい場合は、各デモ下のトグルから **GIF 版**を開けます。
+<a id="linux-demos"></a>
+<details>
+<summary>🐧 <b>Linuxの方はこちら</b>（導入編・実機操作編・機能紹介編）</summary>
+
+#### 導入編（GitHubからZIP取得〜展開〜起動）
+
+![Linux導入編](docs/assets/paperbridge-linux-setup.gif)
+
+<details>
+<summary>🎬 動画（MP4・約34秒）で見る</summary>
+
+[Linux導入編（MP4）を開く](docs/assets/paperbridge-linux-setup.mp4)
+
+</details>
+
+#### 実機操作編（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳）
+
+![Linux実機操作編](docs/assets/paperbridge-linux-demo.gif)
+
+<details>
+<summary>🎬 動画（MP4・約72秒）で見る</summary>
+
+[Linux実機操作編（MP4）を開く](docs/assets/paperbridge-linux-demo.mp4)
+
+</details>
+
+#### 機能紹介編（アップデート通知・用語集・モデル切替・ページ指定）
+
+![Linux機能紹介編](docs/assets/paperbridge-linux-features.gif)
+
+<details>
+<summary>🎬 動画（MP4・約46秒）で見る</summary>
+
+[Linux機能紹介編（MP4）を開く](docs/assets/paperbridge-linux-features.mp4)
+
+</details>
+
+導入手順は「[Linux / macOS での導入](#linux--macos-での導入)」を参照してください。
+
+</details>
+
+> **名称に関する注記:** 本公開プレビュー版リポジトリの名称は `local-academic-pdf-translator-preview`（基本プロジェクト名: `local-academic-pdf-translator`）です。UI表示、パッケージ名（`paperbridge-local`）、環境変数（`PAPERBRIDGE_*`）、ローカル保存先（`%LOCALAPPDATA%\PaperBridgeLocal`）、認証ヘッダー（`X-PaperBridge-Token`）等に残る `PaperBridge Local` / `PaperBridge` は開発中の内部仮称です。学術論文翻訳・閲覧分野には同名の別プロジェクトが複数存在しますが、本リポジトリとは無関係です（商標・法的安全性の確認は未完了です。[公開向け制約](docs/PUBLIC_LIMITATIONS.md)を参照）。
 
 ---
 
@@ -44,14 +68,12 @@ Windows 環境では自動セットアップによる導入を推奨していま
 
 * **`<> Code` → `Download ZIP`** → すべて展開 → **`初回セットアップ.bat`** → モデル選択（既定は軽量な **0.8B**）・利用条件への同意 → ツール＆モデルの自動構築 → デスクトップからの起動まで、コマンド入力なしで完了します。
 
-[![動画（MP4）で見る：GitHub ZIP取得から初回セットアップ・起動までの導入デモ](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_poster.jpg)](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4)
-
-<p><sub>▶ 画像をクリックすると滑らかな動画版（MP4・約19秒）が開きます</sub></p>
-
 <details>
-<summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
+<summary>旧版の導入デモを見る（参考・約19秒）</summary>
 
-![GitHub ZIP取得から初回セットアップ・起動までの導入デモ](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_setup_walkthrough_demo.gif)
+![GitHub ZIP取得から初回セットアップ・起動までの導入デモ（旧版）](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/11_setup_walkthrough_demo.gif)
+
+[動画（MP4）で見る](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/11_setup_walkthrough_demo.mp4)
 
 </details>
 
@@ -85,7 +107,6 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 起動できない場合は **`起動診断用コンソール.bat`** を使用してください。ログを提出する際はユーザー名・ファイルパス等を確認してマスキングし、認証トークンや個人PDFを公開Issueへ投稿しないでください。
 
 詳細は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
-Windows版の動画: [導入編（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約32秒）](docs/assets/paperbridge-windows-setup.mp4)
 
 ### Linux / macOS での導入
 
@@ -99,7 +120,7 @@ Linux（x64 / arm64）と macOS（Apple Silicon / Intel）にも対応してい�
 データ保存先は `~/.paperbridge_local` です（`PAPERBRIDGE_RUNTIME_DIR` で変更可）。日本語フォントは OS のフォントから自動検出します（Linux では `fonts-noto-cjk` が入っている環境を推奨）。画面4からの自己アップデートも POSIX 版（`scripts/apply_update.sh`）で動作します。
 
 詳細は [Linux / macOS セットアップガイド](docs/SETUP_POSIX.md) を参照してください。
-Linux版の動画: [導入編（GitHubからZIP取得〜展開〜起動、約30秒）](docs/assets/paperbridge-linux-setup.mp4) ／ [アプリ紹介編（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）](docs/assets/paperbridge-linux-demo.mp4)
+Linux版の動画は[冒頭のLinuxトグル](#linux-demos)を参照してください。
 なお macOS は Linux と同じ POSIX 実装で動作しますが、実機での検証は未実施です。
 
 ---
@@ -113,14 +134,12 @@ Linux版の動画: [導入編（GitHubからZIP取得〜展開〜起動、約30�
 3. **画面3（進行・対訳レビュー）:** 翻訳中の進捗率（％）・経過時間・予測残り時間（ETA）をリアルタイム表示し、完了後は見開き対訳の確認や気になる訳文の手動修正（LLM 呼び出し 0 回での高速再組版）を経て、日本語単一 PDF・見開き対訳 PDF・検証レポート JSON を保存できます。
 4. **画面4（用語集・診断）:** 用語集の管理や推論サーバーの診断に加え、導入済みモデルの切替（0.8B / 2B / 8B）と GitHub 最新版へのソフトウェア更新をワンクリックで行えます。
 
-[![動画（MP4）で見る：PDF登録・進捗と残り時間・対訳レビュー・モデル切替と更新](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_poster.jpg)](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/12_app_showcase_demo.mp4)
-
-<p><sub>▶ 画像をクリックすると滑らかな動画版（MP4・約20秒）が開きます</sub></p>
+![現行UIデモ：PDF登録・進捗と残り時間・対訳レビュー・モデル切替と更新](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_app_showcase_demo.gif)
 
 <details>
-<summary>📱 スマホで見ている方はこちら（GIF版・このページでそのまま再生）</summary>
+<summary>🎬 高画質の動画（MP4・約20秒）で見る</summary>
 
-![現行UIデモ：PDF登録・進捗と残り時間・対訳レビュー・モデル切替と更新](https://raw.githubusercontent.com/hann451/local-academic-pdf-translator-preview/docs/qiita-v03-assets/12_app_showcase_demo.gif)
+[動画（MP4）を開く](https://github.com/hann451/local-academic-pdf-translator-preview/blob/docs/qiita-v03-assets/12_app_showcase_demo.mp4)
 
 </details>
 
@@ -268,6 +287,7 @@ uv run uvicorn backend.api.app:app --host 127.0.0.1 --port 8080
 ## ドキュメント
 
 * [Windows環境セットアップ手順](docs/SETUP_WINDOWS.md)
+* [Linux / macOS セットアップガイド](docs/SETUP_POSIX.md)
 * [モデル選択・導入機能の概要](docs/MODEL_SELECTION.md)
 * [全体仕様書](docs/SPEC.md)
 * [アーキテクチャ設計](docs/ARCHITECTURE.md)
