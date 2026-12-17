@@ -4,3 +4,4 @@
 *.vbs text eol=crlf
 *.sh text eol=lf
 *.command text eol=lf
+*.exe binary

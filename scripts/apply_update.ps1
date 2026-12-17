@@ -290,6 +290,11 @@ function Test-IsProtectedRelativePath {
         }
     }
 
+    # Root installer EXE (for Code -> ZIP download) is not part of the installed app; do not copy it on update
+    if ($parts.Length -eq 1 -and ($norm -like "PaperBridgeLocal-Setup-*-win-x64.exe" -or $norm -like "PaperBridgeLocal-Setup-*-win-x64.exe.sha256")) {
+        return $true
+    }
+
     # Protected local configuration / secret / data files
     $leaf = $parts[$parts.Length - 1].ToLowerInvariant()
     if ($leaf -eq ".env" -or $leaf -eq ".env.local" -or $leaf -eq ".env.development" -or $leaf -eq ".env.production") {

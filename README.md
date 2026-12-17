@@ -4,9 +4,9 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ## デモ
 
-**Windows導入編**（GitHub Releasesからインストーラー取得〜実行〜完了）
+**Windows導入編**（GitHubの `<> Code` → `Download ZIP` → 展開 → インストーラー実行〜完了）
 
-![Windows導入編：GitHub Releasesからインストーラー取得〜実行〜完了](docs/assets/paperbridge-windows-setup.gif)
+![Windows導入編：GitHubからZIP取得〜展開〜インストーラー実行〜完了](docs/assets/paperbridge-windows-setup.gif)
 
 <details>
 <summary>🎬 高画質の動画（MP4・約32秒）で見る</summary>
@@ -64,13 +64,19 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ### Windows（インストーラー版・推奨）
 
-[GitHub Releases](https://github.com/hann451/local-academic-pdf-translator-preview/releases/latest) から **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** をダウンロードして実行するだけです。Python、uv、Node.js、llama.cpp などを事前に個別インストールする必要はありません。インストール後、デスクトップの **`PaperBridge Local`** から起動し、初回にモデル選択（既定は軽量な **0.8B**）と利用条件（`PLaMo` ライセンス）への同意を行います。
+1. このページ上部の **`<> Code` → `Download ZIP`** でZIPをダウンロードします。
+2. ZIPを右クリックして **「すべて展開」** で展開します（ZIPの中から直接実行せず、必ず展開してから利用してください）。
+3. 展開したフォルダー直下にある **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** を実行します。Python、uv、Node.js、llama.cpp などを事前に個別インストールする必要はありません。
+4. インストール後、デスクトップの **`PaperBridge Local`** から起動し、初回にモデル選択（既定は軽量な **0.8B**）と利用条件（`PLaMo` ライセンス）への同意を行います。
 
-* インストーラーを使わない場合は、同じ Release の **`PaperBridgeLocal-0.1.0-win-x64-portable.zip`** を展開して利用できます。
-* ダウンロードファイルの検証には、同じ Release の `SHA256SUMS.txt` を使えます。
+通常は上記のEXEを実行してください。同じフォルダーにある `初回セットアップ.bat` は開発者向け・従来方式です（下記）。
+
 * 未署名インストーラーのため、Windows SmartScreen の警告が出る場合があります。その場合は「詳細情報」→「実行」で進めてください。
+* EXEだけを軽く取得したい場合は、[GitHub Releases](https://github.com/hann451/local-academic-pdf-translator-preview/releases/latest) から同じ **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** をダウンロードできます。インストーラーを使わない場合は、同じ Release の **`PaperBridgeLocal-0.1.0-win-x64-portable.zip`** を展開して利用できます。
+* ダウンロードファイルの検証には、EXE横の `PaperBridgeLocal-Setup-0.1.0-win-x64.exe.sha256`（PowerShell: `Get-FileHash .\PaperBridgeLocal-Setup-0.1.0-win-x64.exe -Algorithm SHA256`）を使えます。正式な照合先は Release の `SHA256SUMS.txt` です。
 
-### ソースZIPからの導入（従来方式）
+<details>
+<summary>ソースZIPからの導入（従来方式・開発者向け）</summary>
 
 自動セットアップによる導入も利用できます。`初回セットアップ.bat` が必要な実行環境と依存ライブラリの取得・構築をすべて行います。
 
@@ -90,6 +96,8 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 3. 展開先フォルダーにある **`初回セットアップ.bat`** をダブルクリックします。
 4. 取得内容と利用条件（`PLaMo` ライセンス）を確認し、同意したうえで「同意して開始」を押します（既定は軽量な 0.8B モデルです）。
 5. 完了後、デスクトップの **`PaperBridge Local`** から起動します。
+
+</details>
 
 > **すでに旧バージョンをご利用の場合:** 画面4の「ソフトウェア更新」から更新できます（ただし更新機能修正（PR #9）より前に取得した旧版では Windows 上で更新プロセスが起動しない不具合があったため、初回のみ最新版 ZIP の上書き展開または `git pull origin main` で手動更新してください。取り込み後は進捗ウィンドウ付きのワンクリック更新を利用できます）。
 

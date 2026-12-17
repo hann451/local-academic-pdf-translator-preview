@@ -34,6 +34,8 @@ tools/
 *.log
 *.zip
 *.exe
+# Windows installer placed at repo root for Code -> ZIP download (see README)
+!/PaperBridgeLocal-Setup-*-win-x64.exe
 *.dll
 
 # Private or generated PDFs / artifacts outside test fixtures generation
