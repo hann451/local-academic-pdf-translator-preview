@@ -22,7 +22,7 @@ on:
       - ".github/workflows/windows-installer.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows-installer:
@@ -160,3 +160,13 @@ jobs:
             dist/PaperBridgeLocal-*-win-x64-portable.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Publish installer to GitHub Release (tag builds only)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PaperBridgeLocal-Setup-*.exe
+            dist/PaperBridgeLocal-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
