@@ -17,9 +17,9 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 <a id="linux-demos"></a>
 <details>
-<summary>🐧 <b>Linuxの方はこちら</b>（導入編・実機操作編・機能紹介編）</summary>
+<summary>🐧 <b>Linuxの方はこちら</b>（導入編）</summary>
 
-#### 導入編（GitHubからZIP取得〜展開〜起動）
+#### Linux導入編（GitHubからZIP取得〜展開〜起動）
 
 ![Linux導入編](docs/assets/paperbridge-linux-setup.gif)
 
@@ -30,29 +30,29 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 </details>
 
-#### 実機操作編（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳）
+導入手順は「[Linux / macOS での導入](#linux--macos-での導入)」を参照してください。
 
-![Linux実機操作編](docs/assets/paperbridge-linux-demo.gif)
+</details>
+
+#### 実機操作編（Windows / Linux 共通。CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳）
+
+![実機操作編](docs/assets/paperbridge-linux-demo.gif)
 
 <details>
 <summary>🎬 動画（MP4・約72秒）で見る</summary>
 
-[Linux実機操作編（MP4）を開く](docs/assets/paperbridge-linux-demo.mp4)
+[実機操作編（MP4）を開く](docs/assets/paperbridge-linux-demo.mp4)
 
 </details>
 
-#### 機能紹介編（アップデート通知・用語集・モデル切替・ページ指定）
+#### 機能紹介編（Windows / Linux 共通。アップデート通知・用語集・モデル切替・ページ指定）
 
-![Linux機能紹介編](docs/assets/paperbridge-linux-features.gif)
+![機能紹介編](docs/assets/paperbridge-linux-features.gif)
 
 <details>
 <summary>🎬 動画（MP4・約46秒）で見る</summary>
 
-[Linux機能紹介編（MP4）を開く](docs/assets/paperbridge-linux-features.mp4)
-
-</details>
-
-導入手順は「[Linux / macOS での導入](#linux--macos-での導入)」を参照してください。
+[機能紹介編（MP4）を開く](docs/assets/paperbridge-linux-features.mp4)
 
 </details>
 
