@@ -18,6 +18,7 @@ import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Thread
 from time import monotonic
@@ -69,6 +70,7 @@ from backend.pdf.validation.preflight import (
 from backend.storage.cache import compute_translation_cache_key
 from backend.storage.database import DatabaseRepository
 from backend.models.registry import ModelRegistryManager, ModelValidationError
+from backend.models.server_process import LlamaServerProcessManager
 from backend.translation.adapters.base import (
     TranslationAdapter,
     TranslationConnectionError,
@@ -363,6 +365,11 @@ _STAGE_WEIGHTS_RETYPESET: dict[str, tuple[float, float]] = {
 }
 
 ETA_BLOCK_OVERHEAD_UNITS = 200.0
+# Baseline prior is anchored to the slower measured end so initial estimates never
+# under-predict on low-power hardware without history:
+# - Slow laptop (2B Q4_K_M): ~0.56 pages/min -> ~22-25 s/kunit (4800 units/page)
+# - Desktop Ryzen 5 5600X CPU (0.8B Q4_K_M): ~12-22 pages/min -> ~0.5-1.0 s/kunit
+# Hardware + compute-mode differences span ~25-40x; self-calibration snaps once measured.
 ETA_DEFAULT_SEC_PER_KUNIT = 25.0
 ETA_REFERENCE_MODEL_SIZE_B = 2.0
 ETA_MODEL_SIZE_SCALE_MIN = 0.25
@@ -378,6 +385,18 @@ ETA_OUTLIER_EARLY_LIMIT = 10.0
 ETA_OUTLIER_DOWN_LIMIT = 4.0
 ETA_OUTLIER_UP_LIMIT = 2.2
 ETA_MEASURED_MIN_UNITS = 1500.0
+ETA_SNAP_MIN_POST_SAMPLES = 3
+ETA_SNAP_DIVERGENCE_RATIO = 4.0
+ETA_WARMUP_EXCLUDE_MIN_POST_UNITS = 1000.0
+ETA_DIFF_QUANT_WEIGHT = 0.25
+ETA_QUANT_SCALE_MIN = 0.4
+ETA_QUANT_SCALE_MAX = 2.5
+ETA_DURATION_FALLBACK_TR_SHARE = 0.75
+ETA_DURATION_FALLBACK_WEIGHT = 0.25
+ETA_DURATION_MIN_SEC_PER_PAGE = 1.0
+ETA_DURATION_MAX_SEC_PER_PAGE = 1800.0
+ETA_DURATION_MIN_SPK = 0.1
+ETA_DURATION_MAX_SPK = 200.0
 ETA_TRANSLATION_INITIAL_U = 0.30
 ETA_TRANSLATION_MIN_U = 0.08
 ETA_STAGE_INITIAL_U = 0.35
@@ -466,6 +485,144 @@ def _normalize_model_key(model_name: str | None) -> str:
     return (model_name or "").strip().lower()
 
 
+def _normalize_compute_mode(mode: Any) -> str | None:
+    if not isinstance(mode, str):
+        return None
+    norm = mode.strip().lower()
+    if norm in ("cpu", "vulkan"):
+        return norm
+    return None
+
+
+def _normalize_quantization(quant: Any) -> str | None:
+    if not isinstance(quant, str):
+        return None
+    norm = quant.strip().upper()
+    if not norm or norm in ("UNKNOWN", "NONE", "MOCK"):
+        return None
+    return norm
+
+
+_QUANT_BITS_TABLE: dict[int, float] = {
+    1: 1.5,
+    2: 2.5,
+    3: 3.5,
+    4: 4.5,
+    5: 5.5,
+    6: 6.5,
+    8: 8.0,
+}
+_QUANT_NUM_RE = re.compile(r"^(?:I?Q)(\d+)")
+
+
+def _parse_quant_bits(quant: str | None) -> float | None:
+    norm = _normalize_quantization(quant)
+    if norm is None:
+        return None
+    if norm in ("F32", "FP32"):
+        return 32.0
+    if norm in ("F16", "FP16", "BF16"):
+        return 16.0
+    m = _QUANT_NUM_RE.match(norm)
+    if not m:
+        return None
+    bits = int(m.group(1))
+    return _QUANT_BITS_TABLE.get(bits, float(bits) if bits > 0 else None)
+
+
+def _clamp_quant_scale(ratio: float) -> float:
+    return min(ETA_QUANT_SCALE_MAX, max(ETA_QUANT_SCALE_MIN, ratio))
+
+
+def _parse_iso_datetime(raw: str | None) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _estimate_spk_from_job_duration(past: Job) -> tuple[float, int] | None:
+    """Derive a rough fallback sec/kunit from started_at..completed_at for legacy jobs."""
+    if past.config.only_roundtrip_preservation or past.config.pause_for_review:
+        return None
+    if past.retypeset_revision > 0:
+        return None
+    if past.recovered_from_state:
+        return None
+    cal = past.eta_calibration or {}
+    if cal.get("was_resumed"):
+        return None
+    prov = past.execution_provenance or {}
+    if (
+        prov.get("translation_stage_skipped")
+        or prov.get("reused_from_previous_provenance")
+        or prov.get("resumed")
+    ):
+        return None
+    reused_existing = prov.get("reused_existing_blocks")
+    if (
+        isinstance(reused_existing, int)
+        and not isinstance(reused_existing, bool)
+        and reused_existing > 0
+    ):
+        return None
+    newly_inf = prov.get("newly_inferenced_blocks")
+    cache_hits = prov.get("cache_hit_blocks")
+    if isinstance(newly_inf, int) and not isinstance(newly_inf, bool) and newly_inf == 0:
+        return None
+    if (
+        isinstance(newly_inf, int)
+        and not isinstance(newly_inf, bool)
+        and isinstance(cache_hits, int)
+        and not isinstance(cache_hits, bool)
+        and newly_inf < cache_hits
+    ):
+        return None
+
+    pages = int(past.total_pages or 0)
+    if pages <= 0:
+        return None
+    start_dt = _parse_iso_datetime(past.started_at)
+    end_dt = _parse_iso_datetime(past.completed_at)
+    if start_dt is None or end_dt is None:
+        return None
+    elapsed_sec = (end_dt - start_dt).total_seconds()
+    if not math.isfinite(elapsed_sec) or elapsed_sec <= 0.0:
+        return None
+    if (
+        elapsed_sec < pages * ETA_DURATION_MIN_SEC_PER_PAGE
+        or elapsed_sec > pages * ETA_DURATION_MAX_SEC_PER_PAGE
+    ):
+        return None
+
+    cal = past.eta_calibration or {}
+    raw_upp = cal.get("units_per_page")
+    upp = (
+        float(raw_upp)
+        if isinstance(raw_upp, (int, float))
+        and not isinstance(raw_upp, bool)
+        and math.isfinite(raw_upp)
+        and raw_upp >= 200.0
+        else ETA_DEFAULT_UNITS_PER_PAGE
+    )
+    est_kunits = pages * (upp / 1000.0)
+    if est_kunits <= 0.0:
+        return None
+    est_spk = (elapsed_sec * ETA_DURATION_FALLBACK_TR_SHARE) / est_kunits
+    if (
+        not math.isfinite(est_spk)
+        or est_spk < ETA_DURATION_MIN_SPK
+        or est_spk > ETA_DURATION_MAX_SPK
+    ):
+        return None
+    return (est_spk, pages)
+
+
 def _robust_weighted_estimate(samples: list[tuple[float, float]]) -> float | None:
     """Compute an outlier-resistant weighted mean via weighted-median inlier gating."""
     valid = [
@@ -508,6 +665,7 @@ class _JobProgressTracker:
         *,
         is_retypeset: bool = False,
         min_save_interval_s: float = 0.25,
+        compute_mode: str | None = None,
     ) -> None:
         self.db = db
         self.job = job
@@ -517,6 +675,19 @@ class _JobProgressTracker:
         self.last_save_mono = 0.0
         self.current_phase = ""
         self.phase_start_mono = monotonic()
+
+        is_mock = bool(self.job.config.use_mock_translator or self.job.is_mock_run)
+        self.compute_mode = _normalize_compute_mode(
+            compute_mode if compute_mode is not None else self.job.eta_calibration.get("compute_mode")
+        )
+        self.quantization = _normalize_quantization(
+            self.job.config.quantization or self.job.eta_calibration.get("quantization")
+        )
+        if not is_mock and not is_retypeset:
+            if self.compute_mode is not None:
+                self.job.eta_calibration["compute_mode"] = self.compute_mode
+            if self.quantization is not None:
+                self.job.eta_calibration["quantization"] = self.quantization
 
         self.prior_spk = ETA_DEFAULT_SEC_PER_KUNIT
         self.prior_source = "default"
@@ -529,6 +700,10 @@ class _JobProgressTracker:
         self.measured_obs_sec = 0.0
         self.sampled_units = 0.0
         self.sample_count = 0
+        self._warmup_obs_sec = 0.0
+        self._warmup_units = 0.0
+        self._post_warmup_samples: list[tuple[float, float]] = []
+        self._snapped_to_measured = False
         self.plan_pages = 0
         self.include_translation = True
         self.output_mono = True
@@ -570,13 +745,67 @@ class _JobProgressTracker:
 
         cur_key = _normalize_model_key(self.job.config.model_name)
         cur_size = _parse_model_size_b(self.job.config.model_name, self.job.config.model_id)
+        cur_mode = self.compute_mode
+        cur_quant = self.quantization
+        cur_bpw = _parse_quant_bits(cur_quant)
 
-        same_model_tr: list[tuple[float, float]] = []
-        scaled_model_tr: list[tuple[float, float]] = []
+        # Tiered buckets: mode_tier ("exact" | "unknown") x source_tier ("direct" | "duration")
+        # x match_tier ("same_model_same_quant" | "scaled")
+        tr_buckets: dict[tuple[str, str, str], list[tuple[float, float]]] = {
+            (m, s, k): []
+            for m in ("exact", "unknown")
+            for s in ("direct", "duration")
+            for k in ("same_model_same_quant", "scaled")
+        }
         stage_samples: dict[str, list[tuple[float, float]]] = {
             s: [] for s in _ETA_PER_PAGE_STAGES
         }
 
+        def _append_tr_candidate(
+            *,
+            mode_tier: str,
+            source_tier: str,
+            past: Job,
+            cal: dict[str, Any],
+            raw_spk: float,
+            base_w: float,
+        ) -> None:
+            past_quant = _normalize_quantization(
+                cal.get("quantization") or past.config.quantization
+            )
+            diff_quant = (
+                cur_quant is not None
+                and past_quant is not None
+                and past_quant != cur_quant
+            )
+            if diff_quant:
+                past_bpw = _parse_quant_bits(past_quant)
+                q_scale = (
+                    _clamp_quant_scale(cur_bpw / past_bpw)
+                    if cur_bpw is not None and past_bpw is not None and past_bpw > 0.0
+                    else 1.0
+                )
+                q_w = ETA_DIFF_QUANT_WEIGHT
+            else:
+                q_scale = 1.0
+                q_w = 1.0
+
+            past_key = _normalize_model_key(past.config.model_name)
+            if cur_key and past_key == cur_key:
+                match_tier = "scaled" if diff_quant else "same_model_same_quant"
+                tr_buckets[(mode_tier, source_tier, match_tier)].append(
+                    (float(raw_spk) * q_scale, base_w * q_w)
+                )
+                return
+
+            past_size = _parse_model_size_b(past.config.model_name, past.config.model_id)
+            if cur_size is not None and past_size is not None and past_size > 0.0:
+                m_scale = _clamp_model_size_scale(cur_size / past_size)
+                tr_buckets[(mode_tier, source_tier, "scaled")].append(
+                    (float(raw_spk) * m_scale * q_scale, base_w * q_w)
+                )
+
+        has_any_direct_history = False
         hist_idx = 0
         for past in completed_jobs:
             if past.id == self.job.id:
@@ -598,7 +827,7 @@ class _JobProgressTracker:
                 else raw_spk
             )
             sampled_kunits = cal.get("sampled_kunits")
-            if (
+            has_direct_spk = (
                 isinstance(spk, (int, float))
                 and not isinstance(spk, bool)
                 and isinstance(sampled_kunits, (int, float))
@@ -607,20 +836,49 @@ class _JobProgressTracker:
                 and math.isfinite(sampled_kunits)
                 and spk > 0.0
                 and sampled_kunits >= ETA_HISTORY_MIN_SAMPLED_KUNITS
-            ):
-                sample_w = min(float(sampled_kunits), 50.0) ** 0.5
-                w = recency_w * sample_w
-                past_key = _normalize_model_key(past.config.model_name)
-                if cur_key and past_key == cur_key:
-                    same_model_tr.append((float(spk), w))
+            )
+            if has_direct_spk:
+                has_any_direct_history = True
+
+            past_mode = _normalize_compute_mode(cal.get("compute_mode"))
+            if cur_mode is not None:
+                if past_mode is not None and past_mode != cur_mode:
+                    mode_tier: str | None = None
                 else:
-                    past_size = _parse_model_size_b(
-                        past.config.model_name, past.config.model_id
+                    mode_tier = "exact" if past_mode == cur_mode else "unknown"
+            else:
+                # When current compute_mode is unknown, only use mode-unrecorded history
+                # so CPU and Vulkan measurements are never mixed.
+                mode_tier = "exact" if past_mode is None else None
+
+            if mode_tier is not None:
+                if has_direct_spk:
+                    sample_w = min(float(sampled_kunits), 50.0) ** 0.5
+                    _append_tr_candidate(
+                        mode_tier=mode_tier,
+                        source_tier="direct",
+                        past=past,
+                        cal=cal,
+                        raw_spk=float(spk),
+                        base_w=recency_w * sample_w,
                     )
-                    if cur_size is not None and past_size is not None and past_size > 0.0:
-                        scale = _clamp_model_size_scale(cur_size / past_size)
-                        scaled_spk = float(spk) * scale
-                        scaled_model_tr.append((scaled_spk, w))
+                else:
+                    dur_est = _estimate_spk_from_job_duration(past)
+                    if dur_est is not None:
+                        est_spk, dur_pages = dur_est
+                        dur_w = (
+                            recency_w
+                            * (min(max(dur_pages, 1), 30) ** 0.5)
+                            * ETA_DURATION_FALLBACK_WEIGHT
+                        )
+                        _append_tr_candidate(
+                            mode_tier=mode_tier,
+                            source_tier="duration",
+                            past=past,
+                            cal=cal,
+                            raw_spk=est_spk,
+                            base_w=dur_w,
+                        )
 
             page_w = min(max(int(past.total_pages or 1), 1), 30) ** 0.5
             for stage in _ETA_PER_PAGE_STAGES:
@@ -628,7 +886,21 @@ class _JobProgressTracker:
                 if isinstance(val, (int, float)) and math.isfinite(val) and val > 0.0:
                     stage_samples[stage].append((float(val), recency_w * page_w))
 
-        tr_candidates = same_model_tr if same_model_tr else scaled_model_tr
+        tr_candidates: list[tuple[float, float]] = []
+        for s_tier in ("direct", "duration"):
+            if s_tier == "duration" and has_any_direct_history:
+                continue
+            for m_tier in ("exact", "unknown"):
+                exact_match = tr_buckets[(m_tier, s_tier, "same_model_same_quant")]
+                scaled_match = tr_buckets[(m_tier, s_tier, "scaled")]
+                if exact_match:
+                    tr_candidates = exact_match
+                    break
+                if scaled_match:
+                    tr_candidates = scaled_match
+                    break
+            if tr_candidates:
+                break
         learned_spk = _robust_weighted_estimate(tr_candidates)
         if learned_spk is not None:
             self.prior_spk = max(0.05, round(learned_spk, 4))
@@ -702,6 +974,48 @@ class _JobProgressTracker:
         if self._w_units <= 0:
             return self.prior_spk
         return self._w_sec / self._w_units * 1000.0
+
+    def _maybe_snap_to_measured(self) -> None:
+        """Drop prior weight once post-warmup samples consistently diverge >=4x from prior."""
+        if self._snapped_to_measured:
+            return
+        if len(self._post_warmup_samples) < ETA_SNAP_MIN_POST_SAMPLES:
+            return
+        if self.prior_spk <= 0.0:
+            return
+        post_rates = [
+            (s_obs / (s_u / 1000.0), s_u)
+            for s_obs, s_u in self._post_warmup_samples
+            if s_obs > 0.0 and s_u > 0.0
+        ]
+        robust_spk = _robust_weighted_estimate(post_rates)
+        if robust_spk is None or robust_spk <= 0.0:
+            return
+        ratio = robust_spk / self.prior_spk
+        if ratio < ETA_SNAP_DIVERGENCE_RATIO and ratio > (1.0 / ETA_SNAP_DIVERGENCE_RATIO):
+            return
+        # Require at least 2 independent post-warmup samples to agree near robust_spk
+        # and diverge >=4x from prior so one large-unit outlier cannot trigger a snap.
+        agreeing = sum(
+            1
+            for rate, _ in post_rates
+            if (robust_spk / 3.0) <= rate <= (robust_spk * 3.0)
+            and (
+                rate / self.prior_spk >= ETA_SNAP_DIVERGENCE_RATIO
+                or self.prior_spk / rate >= ETA_SNAP_DIVERGENCE_RATIO
+            )
+        )
+        if agreeing < 2:
+            return
+        w_sec = 0.0
+        w_units = 0.0
+        for s_obs, s_u in self._post_warmup_samples:
+            w_sec = w_sec * ETA_SAMPLE_DECAY + s_obs
+            w_units = w_units * ETA_SAMPLE_DECAY + s_u
+        if w_units > 0.0:
+            self._w_sec = w_sec
+            self._w_units = w_units
+            self._snapped_to_measured = True
 
     def _compute_eta(
         self, stage: str, current: int, total: int, now: float
@@ -864,9 +1178,30 @@ class _JobProgressTracker:
             self.measured_obs_sec += obs
             self.sampled_units += u
             self.sample_count += 1
+            if self.sample_count == 1:
+                self._warmup_obs_sec = obs
+                self._warmup_units = u
+            else:
+                self._post_warmup_samples.append((obs, u))
+                self._maybe_snap_to_measured()
+
+            post_warmup_units = self.sampled_units - self._warmup_units
+            post_warmup_obs = self.measured_obs_sec - self._warmup_obs_sec
+            if (
+                self.sample_count >= 3
+                and post_warmup_obs > 0.0
+                and (
+                    post_warmup_units >= ETA_WARMUP_EXCLUDE_MIN_POST_UNITS
+                    or self.sample_count >= 4
+                )
+            ):
+                measured_spk = post_warmup_obs / post_warmup_units * 1000.0
+            else:
+                measured_spk = self.measured_obs_sec / self.sampled_units * 1000.0
+
             self.job.eta_calibration["sec_per_kunit"] = round(self._spk(), 3)
             self.job.eta_calibration["measured_sec_per_kunit"] = round(
-                self.measured_obs_sec / self.sampled_units * 1000.0, 3
+                measured_spk, 3
             )
             self.job.eta_calibration["sampled_kunits"] = round(
                 self.sampled_units / 1000.0, 3
@@ -898,12 +1233,14 @@ class JobManager:
         db: DatabaseRepository | None = None,
         pdf_adapter: PdfEngineAdapter | None = None,
         translation_adapter: TranslationAdapter | None = None,
+        llama_server_manager: LlamaServerProcessManager | None = None,
     ) -> None:
         self.config = config or AppConfig()
         self.config.ensure_directories()
         self.db = db or DatabaseRepository(self.config.db_path)
         self.pdf_adapter = pdf_adapter or NativePreservingAdapter(self.config)
         self.default_translation_adapter = translation_adapter
+        self.llama_server_manager = llama_server_manager
         self.model_registry = ModelRegistryManager(
             runtime_dir=self.config.runtime_dir,
             catalog_path=self.config.model_catalog_path,
@@ -1958,6 +2295,24 @@ class JobManager:
                 "splits": self.db.list_block_splits(doc.id),
             }
 
+    def _resolve_current_compute_mode(self, job: Job) -> str | None:
+        if job.config.use_mock_translator or job.is_mock_run:
+            return None
+        if self.default_translation_adapter is not None and getattr(
+            self.default_translation_adapter, "is_mock", False
+        ):
+            return None
+        mgr = self.llama_server_manager
+        if mgr is None:
+            mgr = LlamaServerProcessManager(
+                config=self.config,
+                registry=self.model_registry,
+            )
+        try:
+            return mgr.detect_compute_mode()
+        except Exception:
+            return None
+
     def _resolve_translator(self, cfg: TranslationJobConfig) -> TranslationAdapter:
         if self.default_translation_adapter is not None:
             return self.default_translation_adapter
@@ -2142,6 +2497,7 @@ class JobManager:
                     if job.error_message == RECOVERY_ERROR_MESSAGE:
                         job.error_message = None
                 job.recovered_from_state = None
+                job.eta_calibration["was_resumed"] = 1
                 job.cancel_requested = False
                 if job.id in self._cancel_flags:
                     self._cancel_flags[job.id].clear()
@@ -2160,7 +2516,12 @@ class JobManager:
 
             if not job.started_at:
                 job.started_at = utc_now_iso()
-            tracker = _JobProgressTracker(self.db, job, is_retypeset=False)
+            tracker = _JobProgressTracker(
+                self.db,
+                job,
+                is_retypeset=False,
+                compute_mode=self._resolve_current_compute_mode(job),
+            )
 
             # Stage 1 - 3: Preflight verification
             if job.state == JobState.CREATED or (
@@ -3012,6 +3373,7 @@ class JobManager:
                     skip_translation_stage and not job.config.only_roundtrip_preservation
                 ),
                 "reused_from_previous_provenance": reused_from_previous_provenance,
+                "resumed": bool(resume or (job.eta_calibration or {}).get("was_resumed")),
             }
             if active_reg_for_verify is not None and not job.is_mock_run:
                 try:

@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import backend.jobs.manager as manager_mod
+from backend.config import AppConfig
 from backend.domain.models import Document, Job, JobState, TranslationJobConfig
 from backend.jobs.manager import (
     ETA_BLOCK_OVERHEAD_UNITS,
     ETA_DEFAULT_SEC_PER_KUNIT,
     ETA_DEFAULT_UNITS_PER_PAGE,
     ETA_MOCK_SEC_PER_KUNIT,
+    JobManager,
     _JobProgressTracker,
+    _estimate_spk_from_job_duration,
 )
+from backend.models.registry import ModelRegistryManager
+from backend.models.server_process import LlamaServerProcessManager
 from backend.storage.database import DatabaseRepository
 
 pytestmark = pytest.mark.unit
@@ -457,11 +463,19 @@ def _save_past_job(
     *,
     job_id: str,
     model_name: str,
+    quantization: str = "Q4_K_M",
     state: JobState = JobState.COMPLETED,
     is_mock: bool = False,
     total_pages: int = 10,
     updated_at: str = "2026-12-10T00:00:00Z",
-    eta_calibration: dict[str, float] | None = None,
+    started_at: str | None = None,
+    completed_at: str | None = None,
+    only_roundtrip_preservation: bool = False,
+    pause_for_review: bool = False,
+    retypeset_revision: int = 0,
+    recovered_from_state: str | None = None,
+    execution_provenance: dict[str, Any] | None = None,
+    eta_calibration: dict[str, Any] | None = None,
 ) -> Job:
     j = Job(
         id=job_id,
@@ -470,10 +484,18 @@ def _save_past_job(
         is_mock_run=is_mock,
         config=TranslationJobConfig(
             model_name=model_name,
+            quantization=quantization,
             use_mock_translator=is_mock,
+            only_roundtrip_preservation=only_roundtrip_preservation,
+            pause_for_review=pause_for_review,
         ),
         total_pages=total_pages,
         updated_at=updated_at,
+        started_at=started_at,
+        completed_at=completed_at,
+        retypeset_revision=retypeset_revision,
+        recovered_from_state=recovered_from_state,
+        execution_provenance=execution_provenance or {},
         eta_calibration=eta_calibration or {},
     )
     db.save_job(j)
@@ -958,3 +980,531 @@ def test_17_eta_basis_history_requires_used_history_elements(
     rt4.set_plan(total_pages=5, include_translation=False, output_mono=True, output_dual=True)
     rt4.update("typesetting", current=0, total=5, force_save=True)
     assert job4.eta_basis == "history"
+
+
+def test_18_compute_mode_isolation_fallback_and_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A: compute_mode is recorded in eta_calibration and persisted in DB
+    sub_a = tmp_path / "rec"
+    sub_a.mkdir()
+    db_a, job_a = _make_db_and_job(sub_a, job_id="cur-cpu")
+    t_a = _JobProgressTracker(db_a, job_a, min_save_interval_s=0.0, compute_mode="cpu")
+    assert job_a.eta_calibration["compute_mode"] == "cpu"
+    assert job_a.eta_calibration["quantization"] == "Q4_K_M"
+    t_a.update("parsing", current=0, total=10, force_save=True)
+    reloaded = db_a.get_job(job_a.id)
+    assert reloaded is not None
+    assert reloaded.eta_calibration["compute_mode"] == "cpu"
+
+    # B: opposite compute_mode is excluded from translation speed history
+    sub_b = tmp_path / "iso"
+    sub_b.mkdir()
+    db_b, job_b = _make_db_and_job(sub_b, job_id="cur-cpu-no-cpu-hist")
+    _save_past_job(
+        db_b,
+        job_id="hist-vulkan",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        eta_calibration={
+            "compute_mode": "vulkan",
+            "measured_sec_per_kunit": 0.4,
+            "sampled_kunits": 10.0,
+            "parsing": 0.5,
+        },
+    )
+    t_b = _JobProgressTracker(db_b, job_b, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_b.prior_source == "default"
+    assert t_b.prior_spk == pytest.approx(10.0)
+    # Per-page CPU stages can still learn across compute_mode
+    assert t_b.stage_priors["parsing"] == pytest.approx(0.5)
+
+    # C: matching compute_mode takes priority over opposite mode
+    _save_past_job(
+        db_b,
+        job_id="hist-cpu",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        updated_at="2026-12-09T00:00:00Z",
+        eta_calibration={
+            "compute_mode": "cpu",
+            "measured_sec_per_kunit": 1.2,
+            "sampled_kunits": 8.0,
+        },
+    )
+    t_b2 = _JobProgressTracker(db_b, job_b, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_b2.prior_source == "history"
+    assert t_b2.prior_spk == pytest.approx(1.2)
+
+    # D: unknown current compute_mode does NOT mix mode-known (CPU/Vulkan) history,
+    # and uses mode-unrecorded history exclusively when present.
+    job_unk = Job(
+        id="cur-unk",
+        document_id="doc-eta-1",
+        config=TranslationJobConfig(model_name="plamo-3-translate-0.8b-Q4_K_M"),
+        total_pages=10,
+    )
+    db_b.save_job(job_unk)
+    t_unk_no_unrec = _JobProgressTracker(db_b, job_unk, min_save_interval_s=0.0, compute_mode=None)
+    assert t_unk_no_unrec.prior_source == "default"
+    assert t_unk_no_unrec.prior_spk == pytest.approx(10.0)
+
+    _save_past_job(
+        db_b,
+        job_id="hist-unrecorded-mode",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        updated_at="2026-12-01T00:00:00Z",
+        eta_calibration={"measured_sec_per_kunit": 3.5, "sampled_kunits": 6.0},
+    )
+    t_unk2 = _JobProgressTracker(db_b, job_unk, min_save_interval_s=0.0, compute_mode=None)
+    assert t_unk2.prior_source == "history"
+    assert t_unk2.prior_spk == pytest.approx(3.5)
+
+    # E: known current compute_mode falls back to legacy jobs without compute_mode when exact mode absent
+    sub_e = tmp_path / "legacy_fb"
+    sub_e.mkdir()
+    db_e, job_e = _make_db_and_job(sub_e, job_id="cur-vulkan-fb")
+    _save_past_job(
+        db_e,
+        job_id="hist-legacy-nomode",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        eta_calibration={"measured_sec_per_kunit": 1.8, "sampled_kunits": 6.0},
+    )
+    _save_past_job(
+        db_e,
+        job_id="hist-other-cpu",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        eta_calibration={
+            "compute_mode": "cpu",
+            "measured_sec_per_kunit": 9.0,
+            "sampled_kunits": 6.0,
+        },
+    )
+    t_e = _JobProgressTracker(db_e, job_e, min_save_interval_s=0.0, compute_mode="vulkan")
+    assert t_e.prior_source == "history"
+    assert t_e.prior_spk == pytest.approx(1.8)
+
+    # F: LlamaServerProcessManager.detect_compute_mode + JobManager._resolve_current_compute_mode
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir()
+    cfg = AppConfig(
+        runtime_dir=rt_dir,
+        llama_base_url="http://127.0.0.1:18089",
+    )
+    reg_mgr = ModelRegistryManager(
+        runtime_dir=cfg.runtime_dir,
+        catalog_path=cfg.model_catalog_path,
+        managed_models_dir=cfg.effective_models_dir,
+    )
+    srv_mgr = LlamaServerProcessManager(config=cfg, registry=reg_mgr)
+    monkeypatch.setattr(srv_mgr, "_find_listening_pids_on_port", lambda h, p: [])
+    srv_mgr._write_state_file({"port": 18089, "compute_mode": "cpu", "pid": 999999})
+    assert srv_mgr.detect_compute_mode() == "cpu"
+
+    jm = JobManager(config=cfg, llama_server_manager=srv_mgr)
+    real_job = Job(
+        id="j-real",
+        document_id="d1",
+        config=TranslationJobConfig(use_mock_translator=False),
+    )
+    mock_job = Job(
+        id="j-mock",
+        document_id="d1",
+        config=TranslationJobConfig(use_mock_translator=True),
+        is_mock_run=True,
+    )
+    assert jm._resolve_current_compute_mode(real_job) == "cpu"
+    assert jm._resolve_current_compute_mode(mock_job) is None
+
+
+def test_19_quantization_history_key_and_scaling(tmp_path: Path) -> None:
+    # A: same model + same quantization takes precedence over different quantization
+    sub_a = tmp_path / "q_same"
+    sub_a.mkdir()
+    db_a, job_a = _make_db_and_job(
+        sub_a, model_name="plamo-3-translate-2b", job_id="cur-q4"
+    )
+    job_a.config.quantization = "Q4_K_M"
+    db_a.save_job(job_a)
+
+    _save_past_job(
+        db_a,
+        job_id="hist-q8-recent",
+        model_name="plamo-3-translate-2b",
+        quantization="Q8_0",
+        updated_at="2026-12-16T12:00:00Z",
+        eta_calibration={
+            "compute_mode": "cpu",
+            "quantization": "Q8_0",
+            "measured_sec_per_kunit": 4.0,
+            "sampled_kunits": 10.0,
+        },
+    )
+    _save_past_job(
+        db_a,
+        job_id="hist-q4-older",
+        model_name="plamo-3-translate-2b",
+        quantization="Q4_K_M",
+        updated_at="2026-12-15T12:00:00Z",
+        eta_calibration={
+            "compute_mode": "cpu",
+            "quantization": "Q4_K_M",
+            "measured_sec_per_kunit": 1.5,
+            "sampled_kunits": 10.0,
+        },
+    )
+    t_a = _JobProgressTracker(db_a, job_a, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_a.prior_source == "history"
+    assert t_a.prior_spk == pytest.approx(1.5)
+
+    # B: when only a different quantization exists, scale by bit-width ratio (Q4_K_M 4.5 -> Q8_0 8.0)
+    sub_b = tmp_path / "q_scale"
+    sub_b.mkdir()
+    db_b, job_b = _make_db_and_job(
+        sub_b, model_name="plamo-3-translate-2b", job_id="cur-q8"
+    )
+    job_b.config.quantization = "Q8_0"
+    db_b.save_job(job_b)
+    _save_past_job(
+        db_b,
+        job_id="hist-q4-only",
+        model_name="plamo-3-translate-2b",
+        quantization="Q4_K_M",
+        eta_calibration={
+            "compute_mode": "cpu",
+            "quantization": "Q4_K_M",
+            "measured_sec_per_kunit": 1.8,
+            "sampled_kunits": 10.0,
+        },
+    )
+    t_b = _JobProgressTracker(db_b, job_b, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_b.prior_source == "history"
+    assert t_b.prior_spk == pytest.approx(1.8 * (8.0 / 4.5), rel=0.01)
+
+
+def test_20_fast_snap_and_warmup_exclusion_with_outlier_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(manager_mod, "monotonic", clock)
+
+    # A: Desktop Ryzen 5 5600X CPU + 0.8B Q4_K_M (prior=10.0, warmup=5s, steady=0.8 s/kunit)
+    sub_a = tmp_path / "snap_fast"
+    sub_a.mkdir()
+    db_a, job_a = _make_db_and_job(
+        sub_a,
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        output_mono=False,
+        output_dual=False,
+    )
+    t_a = _JobProgressTracker(db_a, job_a, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_a.prior_spk == pytest.approx(10.0)
+    t_a.set_plan(total_pages=10, include_translation=True, output_mono=False, output_dual=False)
+    unit = 600.0
+    rem = 15 * unit
+    t_a.begin_translation(total_units=rem, remaining_units=rem)
+
+    # Sample 1: slow warmup (5.0s for 600 units = 8.33 s/kunit)
+    clock.advance(5.0)
+    rem -= unit
+    t_a.update(
+        "translating",
+        current=1,
+        total=15,
+        remaining_translate_units=rem,
+        sample_units=unit,
+        sample_dt=5.0,
+        force_save=True,
+    )
+
+    # Samples 2..4: steady desktop speed (0.48s for 600 units = 0.8 s/kunit -> >12x faster than prior)
+    for idx in range(3):
+        dt = 0.0008 * unit
+        clock.advance(dt)
+        rem -= unit
+        t_a.update(
+            "translating",
+            current=idx + 2,
+            total=15,
+            remaining_translate_units=rem,
+            sample_units=unit,
+            sample_dt=dt,
+            force_save=True,
+        )
+
+    # Snap drops prior bias by sample 4, and warmup is excluded from measured_sec_per_kunit
+    assert t_a._snapped_to_measured is True
+    assert t_a._spk() <= 1.2
+    assert job_a.eta_calibration["measured_sec_per_kunit"] <= 1.0
+
+    # A single 20x outlier after snap must not spike ETA
+    eta_before = job_a.estimated_remaining_seconds
+    assert eta_before is not None
+    clock.advance(20.0 * 0.48)
+    rem -= unit
+    t_a.update(
+        "translating",
+        current=5,
+        total=15,
+        remaining_translate_units=rem,
+        sample_units=unit,
+        sample_dt=20.0 * 0.48,
+        force_save=True,
+    )
+    assert job_a.estimated_remaining_seconds is not None
+    assert job_a.estimated_remaining_seconds <= eta_before * 1.15
+
+    # B: Single fast outlier amidst normal samples must NOT trigger a false snap
+    sub_b = tmp_path / "no_false_snap"
+    sub_b.mkdir()
+    db_b, job_b = _make_db_and_job(
+        sub_b,
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        output_mono=False,
+        output_dual=False,
+    )
+    t_b = _JobProgressTracker(db_b, job_b, min_save_interval_s=0.0)
+    t_b.set_plan(total_pages=10, include_translation=True, output_mono=False, output_dual=False)
+    t_b.begin_translation(total_units=10000.0, remaining_units=10000.0)
+
+    for i, (u, dt) in enumerate(
+        [(600.0, 6.0), (3000.0, 0.3), (600.0, 6.0), (600.0, 6.0)]
+    ):
+        clock.advance(dt)
+        t_b.update(
+            "translating",
+            current=i + 1,
+            total=10,
+            remaining_translate_units=max(0.0, 10000.0 - (i + 1) * 1000.0),
+            sample_units=u,
+            sample_dt=dt,
+            force_save=True,
+        )
+    assert t_b._snapped_to_measured is False
+
+
+def test_21_started_completed_duration_fallback(tmp_path: Path) -> None:
+    # A: legacy completed job without eta_calibration uses started_at..completed_at + total_pages
+    sub_a = tmp_path / "dur_fb"
+    sub_a.mkdir()
+    db_a, job_a = _make_db_and_job(
+        sub_a, model_name="plamo-3-translate-0.8b-Q4_K_M", job_id="cur-dur-a"
+    )
+    _save_past_job(
+        db_a,
+        job_id="hist-legacy-dur",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        total_pages=10,
+        started_at="2026-12-15T10:00:00Z",
+        completed_at="2026-12-15T10:00:50Z",  # 50s for 10 pages -> 50*0.75/48 = 0.78125 s/kunit
+        eta_calibration={},
+    )
+    t_a = _JobProgressTracker(db_a, job_a, min_save_interval_s=0.0)
+    assert t_a.prior_source == "history"
+    assert t_a.prior_spk == pytest.approx(50.0 * 0.75 / 48.0, rel=0.01)
+
+    # B: anomalous durations, roundtrip, review-paused, retypeset, and cache-only jobs are ignored
+    sub_b = tmp_path / "dur_reject"
+    sub_b.mkdir()
+    db_b, job_b = _make_db_and_job(
+        sub_b, model_name="plamo-3-translate-0.8b-Q4_K_M", job_id="cur-dur-b"
+    )
+    for bad_id, kwargs in [
+        (
+            "bad-too-fast",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:02Z",  # 0.2s/page < 1.0s/page
+            },
+        ),
+        (
+            "bad-too-slow",
+            {
+                "started_at": "2026-12-15T00:00:00Z",
+                "completed_at": "2026-12-16T00:00:00Z",  # 8640s/page > 1800s/page
+            },
+        ),
+        (
+            "bad-roundtrip",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "only_roundtrip_preservation": True,
+            },
+        ),
+        (
+            "bad-review-pause",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "pause_for_review": True,
+            },
+        ),
+        (
+            "bad-retypeset",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "retypeset_revision": 1,
+            },
+        ),
+        (
+            "bad-all-cached",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "execution_provenance": {"newly_inferenced_blocks": 0, "cache_hit_blocks": 20},
+            },
+        ),
+        (
+            "bad-recovered",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "recovered_from_state": "translating",
+            },
+        ),
+        (
+            "bad-reused-blocks",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "execution_provenance": {
+                    "newly_inferenced_blocks": 10,
+                    "reused_existing_blocks": 5,
+                },
+            },
+        ),
+        (
+            "bad-reused-prov",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "execution_provenance": {
+                    "newly_inferenced_blocks": 5,
+                    "reused_from_previous_provenance": True,
+                },
+            },
+        ),
+        (
+            "bad-resumed-prov",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "execution_provenance": {
+                    "newly_inferenced_blocks": 5,
+                    "resumed": True,
+                },
+            },
+        ),
+        (
+            "bad-was-resumed-cal",
+            {
+                "started_at": "2026-12-15T10:00:00Z",
+                "completed_at": "2026-12-15T10:00:50Z",
+                "eta_calibration": {"was_resumed": 1},
+            },
+        ),
+    ]:
+        _save_past_job(
+            db_b,
+            job_id=bad_id,
+            model_name="plamo-3-translate-0.8b-Q4_K_M",
+            total_pages=10,
+            **({"eta_calibration": {}} if "eta_calibration" not in kwargs else {}),
+            **kwargs,
+        )
+    t_b = _JobProgressTracker(db_b, job_b, min_save_interval_s=0.0)
+    assert t_b.prior_source == "default"
+    assert t_b.prior_spk == pytest.approx(10.0)
+
+    # C: direct eta_calibration takes precedence over started_at/completed_at fallback
+    _save_past_job(
+        db_a,
+        job_id="hist-direct-cal",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        updated_at="2026-12-09T00:00:00Z",
+        total_pages=10,
+        started_at="2026-12-09T10:00:00Z",
+        completed_at="2026-12-09T10:05:00Z",
+        eta_calibration={"measured_sec_per_kunit": 1.35, "sampled_kunits": 5.0},
+    )
+    t_c = _JobProgressTracker(db_a, job_a, min_save_interval_s=0.0)
+    assert t_c.prior_source == "history"
+    assert t_c.prior_spk == pytest.approx(1.35)
+
+    # D: started/completed fallback is NEVER used once any direct measured history exists,
+    # even when the direct history is for another compute_mode or scaled model (and older).
+    sub_d = tmp_path / "dur_blocked_by_any_direct"
+    sub_d.mkdir()
+    db_d, job_d = _make_db_and_job(
+        sub_d, model_name="plamo-3-translate-0.8b-Q4_K_M", job_id="cur-dur-d"
+    )
+    _save_past_job(
+        db_d,
+        job_id="hist-newer-duration-only",
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        updated_at="2026-12-16T10:00:00Z",
+        total_pages=10,
+        started_at="2026-12-16T09:00:00Z",
+        completed_at="2026-12-16T09:00:50Z",
+        eta_calibration={},
+    )
+    _save_past_job(
+        db_d,
+        job_id="hist-older-vulkan-direct",
+        model_name="plamo-3-translate-2b-Q4_K_M",
+        updated_at="2026-12-10T10:00:00Z",
+        eta_calibration={
+            "compute_mode": "vulkan",
+            "measured_sec_per_kunit": 0.5,
+            "sampled_kunits": 5.0,
+        },
+    )
+    # Current CPU job has no direct CPU history, and must NOT fall back to started/completed
+    t_d_cpu = _JobProgressTracker(db_d, job_d, min_save_interval_s=0.0, compute_mode="cpu")
+    assert t_d_cpu.prior_source == "default"
+    assert t_d_cpu.prior_spk == pytest.approx(10.0)
+
+    # Also when direct history is un-moded scaled 2b and current is 0.8b (unknown mode),
+    # scaled direct history beats exact-model started/completed duration.
+    _save_past_job(
+        db_d,
+        job_id="hist-unmoded-2b-direct",
+        model_name="plamo-3-translate-2b-Q4_K_M",
+        updated_at="2026-12-08T10:00:00Z",
+        eta_calibration={"measured_sec_per_kunit": 2.5, "sampled_kunits": 5.0},
+    )
+    t_d_unk = _JobProgressTracker(db_d, job_d, min_save_interval_s=0.0, compute_mode=None)
+    assert t_d_unk.prior_source == "history"
+    assert t_d_unk.prior_spk == pytest.approx(2.5 * (0.8 / 2.0))
+
+
+def test_22_resumed_job_records_marker_and_excluded_from_duration_fallback(
+    tmp_path: Path,
+) -> None:
+    db, job = _make_db_and_job(
+        tmp_path,
+        use_mock=True,
+        model_name="plamo-3-translate-0.8b-Q4_K_M",
+        job_id="job-resumed-real-like",
+    )
+    job.state = JobState.INTERRUPTED
+    job.recovered_from_state = "translating"
+    job.started_at = "2026-12-15T10:00:00Z"
+    db.save_job(job)
+
+    # Simulate _run_job_unlocked(resume=True) clearing recovered_from_state and marking was_resumed
+    job.recovered_from_state = None
+    job.eta_calibration["was_resumed"] = 1
+    job.execution_provenance = {"newly_inferenced_blocks": 5, "resumed": True}
+    job.completed_at = "2026-12-15T10:01:00Z"
+    job.state = JobState.COMPLETED
+    job.is_mock_run = False
+    job.config.use_mock_translator = False
+    db.save_job(job)
+
+    assert _estimate_spk_from_job_duration(job) is None
+    _, cur_job = _make_db_and_job(
+        tmp_path, model_name="plamo-3-translate-0.8b-Q4_K_M", job_id="cur-after-resume"
+    )
+    t = _JobProgressTracker(db, cur_job, min_save_interval_s=0.0)
+    assert t.prior_source == "default"

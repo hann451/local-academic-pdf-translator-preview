@@ -546,6 +546,79 @@ describe("Progress Hero, ETA & Polling Storm Prevention", () => {
       />
     );
     expect(screen.getByTestId("job-eta")).toHaveTextContent("残り時間の目安（計測前の概算）");
+
+    rerender(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...baseJob,
+          is_mock_run: false,
+          eta_basis: "prior",
+          estimated_remaining_seconds: 672,
+          eta_low_seconds: 460.8,
+          eta_high_seconds: 883.2,
+          updated_at: "2026-11-22T07:02:40Z",
+        }}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り時間の目安");
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("初回速度を計測中...");
+    expect(screen.getByTestId("job-eta")).not.toHaveTextContent("概算");
+    expect(screen.queryByTestId("job-completion-time")).not.toBeInTheDocument();
+
+    rerender(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...baseJob,
+          is_mock_run: false,
+          eta_basis: "prior",
+          estimated_remaining_seconds: 672,
+          eta_low_seconds: 460.8,
+          eta_high_seconds: 883.2,
+          updated_at: "2026-11-22T07:02:50Z",
+        }}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        isPollDisconnected={true}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り時間の目安");
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("初回速度を計測中...");
+    expect(screen.getByTestId("job-eta")).not.toHaveTextContent("概算");
+    expect(screen.getByTestId("job-eta")).not.toHaveTextContent("最終値");
   });
 
   it("scrolls window to top with instant behavior on screen transitions without moving focus", async () => {

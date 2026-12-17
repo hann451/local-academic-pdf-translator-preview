@@ -266,6 +266,37 @@ class LlamaServerProcessManager:
         self._switch_lock = threading.Lock()
         self._managed_procs: dict[int, subprocess.Popen[Any]] = {}
 
+    def detect_compute_mode(self) -> Literal["vulkan", "cpu"] | None:
+        """Best-effort detection of the active local llama-server compute mode ('cpu' or 'vulkan')."""
+        parsed = _parse_local_endpoint(self.config.llama_base_url)
+        if parsed is None:
+            return None
+        host, port = parsed
+
+        try:
+            for pid in self._find_listening_pids_on_port(host, port):
+                info = self._inspect_process(pid)
+                if info is None or not _is_llama_server_process(info):
+                    continue
+                cmd_port = _extract_port_from_command_line(info.command_line)
+                if cmd_port is not None and cmd_port != port:
+                    continue
+                return (
+                    "cpu"
+                    if _command_line_is_cpu(info.command_line, info.executable_path)
+                    else "vulkan"
+                )
+        except Exception:
+            pass
+
+        state = self._read_state_file()
+        if isinstance(state, dict):
+            state_port = state.get("port")
+            raw_mode = state.get("compute_mode")
+            if (state_port is None or state_port == port) and raw_mode in ("cpu", "vulkan"):
+                return raw_mode
+        return None
+
     def _read_state_file(self) -> dict[str, Any] | None:
         if not self.state_path.is_file():
             return None

@@ -705,7 +705,7 @@ class Job(BaseModel):
     eta_low_seconds: float | None = None
     eta_high_seconds: float | None = None
     eta_basis: str | None = None
-    eta_calibration: dict[str, float] = Field(default_factory=dict)
+    eta_calibration: dict[str, Any] = Field(default_factory=dict)
     recovered_from_state: str | None = None
 
     def can_transition_to(self, next_state: JobState) -> bool:

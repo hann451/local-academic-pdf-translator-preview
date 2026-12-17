@@ -565,10 +565,22 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
     Number.isFinite(startMs) && Number.isFinite(endMs)
       ? Math.max(0, (endMs - startMs) / 1000)
       : null;
-  const etaView = useEtaView(job, isJobRunning, isPollDisconnected, nowMs);
+  const isPriorUnmeasured =
+    isJobRunning &&
+    !job.is_mock_run &&
+    !job.config.only_roundtrip_preservation &&
+    job.eta_basis === "prior";
+  const etaView = useEtaView(
+    job,
+    isJobRunning && !isPriorUnmeasured,
+    isPollDisconnected,
+    nowMs
+  );
   const etaText =
     job.state === "completed" || job.state === "completed_with_warnings"
       ? "完了"
+      : isPriorUnmeasured
+      ? "初回速度を計測中..."
       : isJobRunning
       ? etaView !== null
         ? formatEtaRangeJa(etaView.lowSec, etaView.highSec)
@@ -714,6 +726,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
               <span className="hero-kpi-label">
                 {isCompleted
                   ? "ステータス"
+                  : isPriorUnmeasured || !isJobRunning
+                  ? "残り時間の目安"
                   : isPollDisconnected
                   ? "残り時間の目安（最終値）"
                   : job.eta_basis === "prior"

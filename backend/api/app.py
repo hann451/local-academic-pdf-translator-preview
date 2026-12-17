@@ -567,6 +567,8 @@ def create_app(
         config=cfg,
         registry=mgr.model_registry,
     )
+    if mgr.llama_server_manager is None:
+        mgr.llama_server_manager = srv_mgr
     updater = system_updater or SystemUpdater(
         config=cfg,
         llama_server_manager=srv_mgr,

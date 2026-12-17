@@ -728,6 +728,8 @@ def test_resume_frozen_validating_or_typesetting_with_incomplete_blocks_enters_t
     assert resumed.execution_provenance["translation_stage_skipped"] is False
     assert resumed.execution_provenance["newly_inferenced_blocks"] == 1
     assert resumed.execution_provenance["reused_existing_blocks"] == 1
+    assert resumed.execution_provenance["resumed"] is True
+    assert resumed.eta_calibration["was_resumed"] == 1
     assert not mgr.is_job_active(job.id)
     assert not mgr.has_active_document_operation(doc.id)
 
