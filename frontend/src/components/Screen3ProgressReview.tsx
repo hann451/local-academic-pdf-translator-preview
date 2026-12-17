@@ -653,6 +653,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   ? "残り時間の目安（最終値）"
                   : job.eta_basis === "prior"
                   ? "残り時間の目安（計測前の概算）"
+                  : job.eta_basis === "history"
+                  ? "残り時間の目安（過去実績ベースの概算）"
                   : "残り時間の目安"}
               </span>
               <strong className={`hero-eta-value${isCompleted ? " is-done" : ""}`}>

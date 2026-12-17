@@ -488,6 +488,64 @@ describe("Progress Hero, ETA & Polling Storm Prevention", () => {
     // Without reset: stepEtaTrack halves delta from ~1800 -> ~1350s (low ~1125s = 18.75m, high ~1575s = 26.25m) -> 残り約 15〜30分
     // (If reset had occurred, raw 750..1050s would show 残り約 10〜20分)
     expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 15〜30分");
+
+    rerender(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...baseJob,
+          eta_basis: "history",
+          updated_at: "2026-11-22T07:02:20Z",
+        }}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り時間の目安（過去実績ベースの概算）");
+
+    rerender(
+      <Screen3ProgressReview
+        document={BASE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...baseJob,
+          eta_basis: "prior",
+          updated_at: "2026-11-22T07:02:30Z",
+        }}
+        blocks={[PENDING_BLK]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn(async () => {})}
+        onResumeJob={vi.fn(async () => {})}
+        onSaveManualEdit={vi.fn(async () => PENDING_BLK)}
+        onRetranslateBlock={vi.fn(async () => {})}
+        onRetypesetJob={vi.fn(async () => {})}
+        onDownloadArtifact={vi.fn(async () => {})}
+      />
+    );
+    expect(screen.getByTestId("job-eta")).toHaveTextContent("残り時間の目安（計測前の概算）");
   });
 
   it("scrolls window to top with instant behavior on screen transitions without moving focus", async () => {

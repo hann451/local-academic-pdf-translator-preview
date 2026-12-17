@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
 import shutil
 import threading
 import uuid
@@ -363,10 +364,19 @@ _STAGE_WEIGHTS_RETYPESET: dict[str, tuple[float, float]] = {
 
 ETA_BLOCK_OVERHEAD_UNITS = 200.0
 ETA_DEFAULT_SEC_PER_KUNIT = 25.0
+ETA_REFERENCE_MODEL_SIZE_B = 2.0
+ETA_MODEL_SIZE_SCALE_MIN = 0.25
+ETA_MODEL_SIZE_SCALE_MAX = 4.0
 ETA_MOCK_SEC_PER_KUNIT = 0.02
 ETA_DEFAULT_UNITS_PER_PAGE = 4800.0
-ETA_PRIOR_WEIGHT_UNITS = 3000.0
-ETA_SAMPLE_DECAY = 0.97
+ETA_PRIOR_WEIGHT_UNITS = 800.0
+ETA_SAMPLE_DECAY = 0.90
+ETA_HISTORY_MIN_SAMPLED_KUNITS = 1.5
+ETA_HISTORY_MAX_JOBS = 50
+ETA_HISTORY_RECENCY_DECAY = 0.80
+ETA_OUTLIER_EARLY_LIMIT = 10.0
+ETA_OUTLIER_DOWN_LIMIT = 4.0
+ETA_OUTLIER_UP_LIMIT = 2.2
 ETA_MEASURED_MIN_UNITS = 1500.0
 ETA_TRANSLATION_INITIAL_U = 0.30
 ETA_TRANSLATION_MIN_U = 0.08
@@ -406,6 +416,84 @@ _ETA_RETYPESET_SEQ = (
 )
 
 
+_MODEL_ACTIVE_SIZE_B_RE = re.compile(
+    r"(?:^|[^a-z0-9])[aA](\d+(?:\.\d+)?)\s*[bB](?=$|[^a-z0-9])"
+)
+_MODEL_SIZE_B_RE = re.compile(r"(?:^|[^a-z0-9.])(\d+(?:\.\d+)?)\s*[bB](?=$|[^a-z0-9])")
+
+
+def _extract_size_b(pattern: re.Pattern[str], candidate: str | None) -> float | None:
+    if not candidate:
+        return None
+    match = pattern.search(candidate)
+    if not match:
+        return None
+    try:
+        size_b = float(match.group(1))
+    except ValueError:
+        return None
+    if size_b > 0.0 and math.isfinite(size_b):
+        return size_b
+    return None
+
+
+def _parse_model_size_b(model_name: str | None, model_id: str | None = None) -> float | None:
+    """Extract parameter count in billions, prioritizing MoE active params (e.g. -a3b)."""
+    for pattern in (_MODEL_ACTIVE_SIZE_B_RE, _MODEL_SIZE_B_RE):
+        for candidate in (model_name, model_id):
+            size_b = _extract_size_b(pattern, candidate)
+            if size_b is not None:
+                return size_b
+    return None
+
+
+def _clamp_model_size_scale(ratio: float) -> float:
+    return min(ETA_MODEL_SIZE_SCALE_MAX, max(ETA_MODEL_SIZE_SCALE_MIN, ratio))
+
+
+def _default_prior_spk_for_model(
+    model_name: str | None, model_id: str | None = None
+) -> float:
+    """Return baseline sec/kunit linearly scaled from the 2B reference (clamped 0.25x-4x)."""
+    size_b = _parse_model_size_b(model_name, model_id)
+    if size_b is None:
+        return ETA_DEFAULT_SEC_PER_KUNIT
+    scale = _clamp_model_size_scale(size_b / ETA_REFERENCE_MODEL_SIZE_B)
+    return round(ETA_DEFAULT_SEC_PER_KUNIT * scale, 4)
+
+
+def _normalize_model_key(model_name: str | None) -> str:
+    return (model_name or "").strip().lower()
+
+
+def _robust_weighted_estimate(samples: list[tuple[float, float]]) -> float | None:
+    """Compute an outlier-resistant weighted mean via weighted-median inlier gating."""
+    valid = [
+        (float(v), float(w))
+        for v, w in samples
+        if math.isfinite(v) and math.isfinite(w) and v > 0.0 and w > 0.0
+    ]
+    if not valid:
+        return None
+    valid.sort(key=lambda item: item[0])
+    total_w = sum(w for _, w in valid)
+    half_w = 0.5 * total_w
+    acc_w = 0.0
+    median_v = valid[-1][0]
+    for v, w in valid:
+        acc_w += w
+        if acc_w >= half_w:
+            median_v = v
+            break
+    lo = median_v / 3.0
+    hi = median_v * 3.0
+    inliers = [(v, w) for v, w in valid if lo <= v <= hi]
+    inlier_w = sum(w for _, w in inliers)
+    if inlier_w <= 0.0:
+        return median_v
+    return sum(v * w for v, w in inliers) / inlier_w
+
+
 def _eta_units_for_block(block: Block, cfg: TranslationJobConfig) -> float:
     return float(len(_resolve_block_llm_input(block, cfg)[0])) + ETA_BLOCK_OVERHEAD_UNITS
 
@@ -430,11 +518,15 @@ class _JobProgressTracker:
         self.current_phase = ""
         self.phase_start_mono = monotonic()
 
-        is_mock = bool(job.config.use_mock_translator or job.is_mock_run)
-        self.prior_spk = ETA_MOCK_SEC_PER_KUNIT if is_mock else ETA_DEFAULT_SEC_PER_KUNIT
-        self.prior_source = "mock" if is_mock else "default"
+        self.prior_spk = ETA_DEFAULT_SEC_PER_KUNIT
+        self.prior_source = "default"
+        self.has_translation_history = False
+        self.learned_stages: set[str] = set()
+        self.stage_priors: dict[str, float] = dict(ETA_STAGE_PRIOR_SEC_PER_PAGE)
+        self._resolve_priors_from_history()
         self._w_units = ETA_PRIOR_WEIGHT_UNITS
         self._w_sec = self.prior_spk * ETA_PRIOR_WEIGHT_UNITS / 1000.0
+        self.measured_obs_sec = 0.0
         self.sampled_units = 0.0
         self.sample_count = 0
         self.plan_pages = 0
@@ -452,6 +544,124 @@ class _JobProgressTracker:
             self.job.eta_low_seconds = None
             self.job.eta_high_seconds = None
             self.job.eta_basis = None
+
+    def _resolve_priors_from_history(self) -> None:
+        is_mock = bool(self.job.config.use_mock_translator or self.job.is_mock_run)
+        if is_mock:
+            self.prior_spk = ETA_MOCK_SEC_PER_KUNIT
+            self.prior_source = "mock"
+            return
+
+        model_base_spk = _default_prior_spk_for_model(
+            self.job.config.model_name, self.job.config.model_id
+        )
+        self.prior_spk = model_base_spk
+        self.prior_source = "default"
+
+        list_jobs_fn = getattr(self.db, "list_jobs", None)
+        if not callable(list_jobs_fn):
+            return
+        completed_jobs = list_jobs_fn(
+            states=[JobState.COMPLETED.value, JobState.COMPLETED_WITH_WARNINGS.value],
+            limit=ETA_HISTORY_MAX_JOBS,
+        )
+        if not completed_jobs:
+            return
+
+        cur_key = _normalize_model_key(self.job.config.model_name)
+        cur_size = _parse_model_size_b(self.job.config.model_name, self.job.config.model_id)
+
+        same_model_tr: list[tuple[float, float]] = []
+        scaled_model_tr: list[tuple[float, float]] = []
+        stage_samples: dict[str, list[tuple[float, float]]] = {
+            s: [] for s in _ETA_PER_PAGE_STAGES
+        }
+
+        hist_idx = 0
+        for past in completed_jobs:
+            if past.id == self.job.id:
+                continue
+            if past.is_mock_run or past.config.use_mock_translator:
+                continue
+            cal = past.eta_calibration or {}
+            recency_w = ETA_HISTORY_RECENCY_DECAY ** hist_idx
+            hist_idx += 1
+
+            raw_measured = cal.get("measured_sec_per_kunit")
+            raw_spk = cal.get("sec_per_kunit")
+            spk = (
+                raw_measured
+                if isinstance(raw_measured, (int, float))
+                and not isinstance(raw_measured, bool)
+                and math.isfinite(raw_measured)
+                and raw_measured > 0.0
+                else raw_spk
+            )
+            sampled_kunits = cal.get("sampled_kunits")
+            if (
+                isinstance(spk, (int, float))
+                and not isinstance(spk, bool)
+                and isinstance(sampled_kunits, (int, float))
+                and not isinstance(sampled_kunits, bool)
+                and math.isfinite(spk)
+                and math.isfinite(sampled_kunits)
+                and spk > 0.0
+                and sampled_kunits >= ETA_HISTORY_MIN_SAMPLED_KUNITS
+            ):
+                sample_w = min(float(sampled_kunits), 50.0) ** 0.5
+                w = recency_w * sample_w
+                past_key = _normalize_model_key(past.config.model_name)
+                if cur_key and past_key == cur_key:
+                    same_model_tr.append((float(spk), w))
+                else:
+                    past_size = _parse_model_size_b(
+                        past.config.model_name, past.config.model_id
+                    )
+                    if cur_size is not None and past_size is not None and past_size > 0.0:
+                        scale = _clamp_model_size_scale(cur_size / past_size)
+                        scaled_spk = float(spk) * scale
+                        scaled_model_tr.append((scaled_spk, w))
+
+            page_w = min(max(int(past.total_pages or 1), 1), 30) ** 0.5
+            for stage in _ETA_PER_PAGE_STAGES:
+                val = cal.get(stage)
+                if isinstance(val, (int, float)) and math.isfinite(val) and val > 0.0:
+                    stage_samples[stage].append((float(val), recency_w * page_w))
+
+        tr_candidates = same_model_tr if same_model_tr else scaled_model_tr
+        learned_spk = _robust_weighted_estimate(tr_candidates)
+        if learned_spk is not None:
+            self.prior_spk = max(0.05, round(learned_spk, 4))
+            self.has_translation_history = True
+
+        # Apply direct phase calibration when available; otherwise conservatively discount
+        # default stage priors on faster machines without inflating them on larger models.
+        tr_discount: float | None = None
+        if self.has_translation_history and model_base_spk > 0.0:
+            ratio = self.prior_spk / model_base_spk
+            if ratio < 1.0:
+                tr_discount = max(0.4, math.sqrt(ratio))
+
+        learned_any_retypeset_stage = False
+        for stage in _ETA_PER_PAGE_STAGES:
+            learned_stage = _robust_weighted_estimate(stage_samples[stage])
+            if learned_stage is not None:
+                self.stage_priors[stage] = max(
+                    0.02,
+                    min(ETA_STAGE_PRIOR_SEC_PER_PAGE[stage] * 5.0, round(learned_stage, 4)),
+                )
+                self.learned_stages.add(stage)
+                if stage in _ETA_RETYPESET_SEQ:
+                    learned_any_retypeset_stage = True
+            elif tr_discount is not None:
+                self.stage_priors[stage] = round(
+                    ETA_STAGE_PRIOR_SEC_PER_PAGE[stage] * tr_discount, 4
+                )
+
+        if self.is_retypeset:
+            self.prior_source = "history" if learned_any_retypeset_stage else "default"
+        else:
+            self.prior_source = "history" if self.has_translation_history else "default"
 
     def set_plan(
         self,
@@ -504,8 +714,13 @@ class _JobProgressTracker:
             return None
 
         parts: list[tuple[float, float]] = []
+        used_tr_history = False
+        used_stage_history = False
 
         def _tr(units: float) -> tuple[float, float]:
+            nonlocal used_tr_history
+            if self.has_translation_history:
+                used_tr_history = True
             sec = max(0.0, units) / 1000.0 * self._spk()
             if self.sampled_units >= ETA_MEASURED_MIN_UNITS:
                 raw_u = ETA_TRANSLATION_INITIAL_U * math.sqrt(
@@ -526,7 +741,7 @@ class _JobProgressTracker:
         elif stage in _ETA_PER_PAGE_STAGES:
             t_pages = total if total > 0 else pages
             c = max(0, min(current, t_pages))
-            p = ETA_STAGE_PRIOR_SEC_PER_PAGE[stage]
+            p = self.stage_priors[stage]
             if c >= 1:
                 elapsed = max(0.0, now - self.phase_start_mono)
                 k = ETA_STAGE_PSEUDO_PAGES
@@ -536,6 +751,8 @@ class _JobProgressTracker:
             else:
                 rate = p
                 u = ETA_STAGE_INITIAL_U
+                if stage in self.learned_stages:
+                    used_stage_history = True
             parts.append((max(0, t_pages - c) * rate, u))
 
         idx = seq.index(stage)
@@ -550,27 +767,36 @@ class _JobProgressTracker:
                     parts.append(_tr(units))
             elif s == "exporting":
                 if self.output_dual:
+                    if s in self.learned_stages:
+                        used_stage_history = True
                     parts.append(
-                        (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                        (pages * self.stage_priors[s], ETA_STAGE_INITIAL_U)
                     )
             elif s == "visual_verify":
                 if self.output_mono:
+                    if s in self.learned_stages:
+                        used_stage_history = True
                     parts.append(
-                        (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                        (pages * self.stage_priors[s], ETA_STAGE_INITIAL_U)
                     )
             else:
+                if s in self.learned_stages:
+                    used_stage_history = True
                 parts.append(
-                    (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                    (pages * self.stage_priors[s], ETA_STAGE_INITIAL_U)
                 )
 
         point = sum(sec for sec, _ in parts)
         low = sum(sec * (1.0 - u) for sec, u in parts)
         high = sum(sec * (1.0 + u) for sec, u in parts)
-        basis = (
-            "measured"
-            if (self.sampled_units >= ETA_MEASURED_MIN_UNITS or current_per_page_measured)
-            else "prior"
-        )
+        if self.sampled_units >= ETA_MEASURED_MIN_UNITS or current_per_page_measured:
+            basis = "measured"
+        elif self.is_retypeset:
+            basis = "history" if used_stage_history else "prior"
+        elif used_tr_history:
+            basis = "history"
+        else:
+            basis = "prior"
         return (
             max(0.0, round(point, 1)),
             max(0.0, round(low, 1)),
@@ -630,13 +856,18 @@ class _JobProgressTracker:
         ):
             u = float(sample_units)
             expected = self._spk() * u / 1000.0
-            lim = 4.0 if self.sample_count >= 3 else 10.0
-            obs = min(max(float(sample_dt), expected / lim), expected * lim)
+            down_lim = ETA_OUTLIER_DOWN_LIMIT if self.sample_count >= 3 else ETA_OUTLIER_EARLY_LIMIT
+            up_lim = ETA_OUTLIER_UP_LIMIT if self.sample_count >= 3 else ETA_OUTLIER_EARLY_LIMIT
+            obs = min(max(float(sample_dt), expected / down_lim), expected * up_lim)
             self._w_sec = self._w_sec * ETA_SAMPLE_DECAY + obs
             self._w_units = self._w_units * ETA_SAMPLE_DECAY + u
+            self.measured_obs_sec += obs
             self.sampled_units += u
             self.sample_count += 1
             self.job.eta_calibration["sec_per_kunit"] = round(self._spk(), 3)
+            self.job.eta_calibration["measured_sec_per_kunit"] = round(
+                self.measured_obs_sec / self.sampled_units * 1000.0, 3
+            )
             self.job.eta_calibration["sampled_kunits"] = round(
                 self.sampled_units / 1000.0, 3
             )

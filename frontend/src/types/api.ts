@@ -385,7 +385,7 @@ export interface Job {
   estimated_remaining_seconds?: number | null;
   eta_low_seconds?: number | null;
   eta_high_seconds?: number | null;
-  eta_basis?: "prior" | "measured" | null;
+  eta_basis?: "prior" | "history" | "measured" | null;
   eta_calibration?: Record<string, number>;
   recovered_from_state?: string | null;
 }
