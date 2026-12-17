@@ -146,6 +146,7 @@ const ACTIVE_JOB_STATES = new Set<JobState>([
 
 export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   const [activeScreen, setActiveScreen] = useState<ScreenId>("screen1");
+  const prevActiveScreenRef = useRef<ScreenId>(activeScreen);
   const [pendingNavScreen, setPendingNavScreen] = useState<ScreenId | null>(null);
   const [pendingUnsavedSource, setPendingUnsavedSource] = useState<"screen2" | "screen3" | null>(
     null
@@ -871,6 +872,14 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       document.title = DEFAULT_DOCUMENT_TITLE;
     };
   }, []);
+
+  // Scroll window to top immediately on screen transitions without moving focus.
+  useEffect(() => {
+    if (prevActiveScreenRef.current === activeScreen) return;
+    prevActiveScreenRef.current = activeScreen;
+    if (typeof window.scrollTo !== "function") return;
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  }, [activeScreen]);
 
   const syncScreen2Data = useCallback(
     async (docId: string, options?: { forceDiscardUnsaved?: boolean }) => {

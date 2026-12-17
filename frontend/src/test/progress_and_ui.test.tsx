@@ -489,4 +489,129 @@ describe("Progress Hero, ETA & Polling Storm Prevention", () => {
     // (If reset had occurred, raw 750..1050s would show 残り約 10〜20分)
     expect(screen.getByTestId("job-eta")).toHaveTextContent("残り約 15〜30分");
   });
+
+  it("scrolls window to top with instant behavior on screen transitions without moving focus", async () => {
+    const scrollToSpy = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    try {
+      const activeJob: Job = {
+        id: "job-scroll-1",
+        document_id: BASE_DOC.id,
+        state: "translating",
+        current_stage: "translating",
+        stage_detail: "翻訳中 1/2",
+        progress_percent: 25,
+        estimated_remaining_seconds: 120,
+        config: BASE_CFG,
+        total_pages: 10,
+        processed_pages: 2,
+        total_blocks: 2,
+        processed_blocks: 1,
+        retry_count: 0,
+        warning_count: 0,
+        error_message: null,
+        original_sha256: "abc123",
+        original_hash_verified: true,
+        is_mock_run: true,
+        cancel_requested: false,
+        glossary_version_used: null,
+        retypeset_revision: 0,
+        based_on_edit_revision: 0,
+        based_on_protection_revision: 0,
+        applied_block_revisions: {},
+        execution_provenance: {},
+        created_at: "2026-11-22T07:00:00Z",
+        updated_at: "2026-11-22T07:01:00Z",
+        completed_at: null,
+      };
+
+      mockApi.uploadPdfDocument.mockResolvedValue(BASE_DOC);
+      mockApi.fetchDocument.mockResolvedValue(BASE_DOC);
+      mockApi.startTranslationJob.mockResolvedValue(activeJob);
+      mockApi.fetchJob.mockResolvedValue(activeJob);
+      mockApi.fetchJobArtifacts.mockResolvedValue([]);
+
+      render(<App runJobsInBackground={true} />);
+
+      // Initial mount on screen1 should not trigger scrollTo
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      const fileInput = screen.getByTestId("pdf-file-input") as HTMLInputElement;
+      const file = new File(["%PDF"], "sample.pdf", { type: "application/pdf" });
+      await act(async () => {
+        fireEvent.change(fileInput, { target: { files: [file] } });
+      });
+
+      await waitFor(() => expect(screen.getByTestId("start-job-btn")).toBeEnabled());
+      const startBtn = screen.getByTestId("start-job-btn");
+      startBtn.focus();
+
+      await act(async () => {
+        fireEvent.click(startBtn);
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("screen3-progress-review")).toBeInTheDocument()
+      );
+      expect(scrollToSpy).toHaveBeenCalledTimes(1);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({
+        top: 0,
+        left: 0,
+        behavior: "instant",
+      });
+
+      // Screen 3 -> Screen 4
+      const nav4Btn = screen.getByTestId("nav-screen4-btn");
+      nav4Btn.focus();
+      await act(async () => {
+        fireEvent.click(nav4Btn);
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("screen4-glossary-diagnostics")).toBeInTheDocument()
+      );
+      expect(scrollToSpy).toHaveBeenCalledTimes(2);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({
+        top: 0,
+        left: 0,
+        behavior: "instant",
+      });
+      // Focus should remain on nav4Btn (not moved by scroll effect)
+      expect(document.activeElement).toBe(nav4Btn);
+
+      // Clicking the already-active screen tab should not re-trigger scrollTo
+      await act(async () => {
+        fireEvent.click(nav4Btn);
+      });
+      expect(scrollToSpy).toHaveBeenCalledTimes(2);
+
+      // Screen 4 -> Screen 2
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("nav-screen2-btn"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("screen2-protection-editor")).toBeInTheDocument()
+      );
+      expect(scrollToSpy).toHaveBeenCalledTimes(3);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({
+        top: 0,
+        left: 0,
+        behavior: "instant",
+      });
+
+      // Screen 2 -> Screen 1
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("nav-screen1-btn"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("screen1-home")).toBeInTheDocument()
+      );
+      expect(scrollToSpy).toHaveBeenCalledTimes(4);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({
+        top: 0,
+        left: 0,
+        behavior: "instant",
+      });
+    } finally {
+      scrollToSpy.mockRestore();
+    }
+  });
 });

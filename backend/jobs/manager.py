@@ -368,6 +368,10 @@ ETA_DEFAULT_UNITS_PER_PAGE = 4800.0
 ETA_PRIOR_WEIGHT_UNITS = 3000.0
 ETA_SAMPLE_DECAY = 0.97
 ETA_MEASURED_MIN_UNITS = 1500.0
+ETA_TRANSLATION_INITIAL_U = 0.30
+ETA_TRANSLATION_MIN_U = 0.08
+ETA_STAGE_INITIAL_U = 0.35
+ETA_STAGE_MEASURED_U = 0.20
 ETA_STAGE_PRIOR_SEC_PER_PAGE: dict[str, float] = {
     "parsing": 3.0,
     "validating": 0.2,
@@ -504,10 +508,15 @@ class _JobProgressTracker:
         def _tr(units: float) -> tuple[float, float]:
             sec = max(0.0, units) / 1000.0 * self._spk()
             if self.sampled_units >= ETA_MEASURED_MIN_UNITS:
-                raw_u = 0.45 * math.sqrt(ETA_MEASURED_MIN_UNITS / self.sampled_units)
-                u_tr = min(0.45, max(0.12, raw_u))
+                raw_u = ETA_TRANSLATION_INITIAL_U * math.sqrt(
+                    ETA_MEASURED_MIN_UNITS / self.sampled_units
+                )
+                u_tr = min(
+                    ETA_TRANSLATION_INITIAL_U,
+                    max(ETA_TRANSLATION_MIN_U, raw_u),
+                )
             else:
-                u_tr = 0.45
+                u_tr = ETA_TRANSLATION_INITIAL_U
             return (sec, u_tr)
 
         current_per_page_measured = False
@@ -522,11 +531,11 @@ class _JobProgressTracker:
                 elapsed = max(0.0, now - self.phase_start_mono)
                 k = ETA_STAGE_PSEUDO_PAGES
                 rate = (p * k + elapsed) / (k + c)
-                u = 0.2
+                u = ETA_STAGE_MEASURED_U
                 current_per_page_measured = True
             else:
                 rate = p
-                u = 0.5
+                u = ETA_STAGE_INITIAL_U
             parts.append((max(0, t_pages - c) * rate, u))
 
         idx = seq.index(stage)
@@ -541,12 +550,18 @@ class _JobProgressTracker:
                     parts.append(_tr(units))
             elif s == "exporting":
                 if self.output_dual:
-                    parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+                    parts.append(
+                        (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                    )
             elif s == "visual_verify":
                 if self.output_mono:
-                    parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+                    parts.append(
+                        (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                    )
             else:
-                parts.append((pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], 0.5))
+                parts.append(
+                    (pages * ETA_STAGE_PRIOR_SEC_PER_PAGE[s], ETA_STAGE_INITIAL_U)
+                )
 
         point = sum(sec for sec, _ in parts)
         low = sum(sec * (1.0 - u) for sec, u in parts)

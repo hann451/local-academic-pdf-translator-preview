@@ -362,3 +362,80 @@ def test_8_legacy_job_json_without_new_fields_loads_with_defaults(
     assert loaded.eta_basis is None
     assert loaded.eta_calibration == {}
     assert loaded.recovered_from_state is None
+
+
+def test_9_uncertainty_bounds_narrow_initially_and_converge_with_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(manager_mod, "monotonic", clock)
+    db, job = _make_db_and_job(tmp_path)
+    tracker = _JobProgressTracker(db, job, min_save_interval_s=0.0)
+    tracker.set_plan(
+        total_pages=10,
+        include_translation=True,
+        output_mono=True,
+        output_dual=True,
+    )
+
+    # Prior at parsing c=0: translation u=0.30 (1200s), other stages u=0.35 (192s)
+    tracker.update("parsing", current=0, total=10, force_save=True)
+    assert job.eta_basis == "prior"
+    assert job.estimated_remaining_seconds == pytest.approx(1392.0)
+    assert job.eta_low_seconds == pytest.approx(964.8)
+    assert job.eta_high_seconds == pytest.approx(1819.2)
+    assert job.eta_high_seconds / job.eta_low_seconds < 2.0
+
+    # Measured per-page parsing (c=1) lowers current stage u from 0.35 to 0.20
+    clock.advance(3.0)
+    tracker.update("parsing", current=1, total=10, force_save=True)
+    assert job.eta_basis == "measured"
+    assert job.eta_low_seconds is not None and job.eta_high_seconds is not None
+    assert job.eta_low_seconds <= job.estimated_remaining_seconds <= job.eta_high_seconds
+
+    # During translating, relative interval width narrows monotonically as samples grow and hits 0.08 floor
+    db2, job2 = _make_db_and_job(tmp_path, output_mono=False, output_dual=False)
+    job2.id = "job-eta-2"
+    db2.save_job(job2)
+    t2 = _JobProgressTracker(db2, job2, min_save_interval_s=0.0)
+    t2.set_plan(total_pages=10, include_translation=True, output_mono=False, output_dual=False)
+    total_units = 48000.0
+    rem = total_units
+    t2.begin_translation(total_units=total_units, remaining_units=rem)
+    t2.update("translating", current=0, total=40, remaining_translate_units=rem, force_save=True)
+
+    widths: list[float] = []
+    for sample in (0.0, 2000.0, 4000.0, 18000.0):
+        if sample > 0:
+            dt = 0.025 * sample
+            clock.advance(dt)
+            rem -= sample
+            t2.update(
+                "translating",
+                current=1,
+                total=40,
+                remaining_translate_units=rem,
+                sample_units=sample,
+                sample_dt=dt,
+                force_save=True,
+            )
+        assert job2.eta_low_seconds is not None
+        assert job2.estimated_remaining_seconds is not None
+        assert job2.eta_high_seconds is not None
+        assert job2.eta_low_seconds <= job2.estimated_remaining_seconds <= job2.eta_high_seconds
+        widths.append(
+            (job2.eta_high_seconds - job2.eta_low_seconds)
+            / job2.estimated_remaining_seconds
+        )
+
+    # Initial u_tr=0.30, then 2000 -> ~0.260, 6000 -> 0.150, 24000 -> 0.08 floor
+    assert widths[1] < widths[0]
+    assert widths[2] < widths[1]
+    assert widths[3] < widths[2]
+    # At 24000 sampled units, translation u_tr reaches floor 0.08 (16% full width plus small non-tr stages)
+    tr_sec = 24000.0 / 1000.0 * 25.0
+    other_sec = 10 * (0.2 + 6.0 + 4.0)
+    expected_low = round(tr_sec * (1.0 - 0.08) + other_sec * (1.0 - 0.35), 1)
+    expected_high = round(tr_sec * (1.0 + 0.08) + other_sec * (1.0 + 0.35), 1)
+    assert job2.eta_low_seconds == pytest.approx(expected_low)
+    assert job2.eta_high_seconds == pytest.approx(expected_high)

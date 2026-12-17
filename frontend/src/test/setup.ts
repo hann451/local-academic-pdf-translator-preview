@@ -15,3 +15,7 @@ if (typeof URL.createObjectURL !== "function") {
 if (typeof URL.revokeObjectURL !== "function") {
   URL.revokeObjectURL = () => {};
 }
+if (typeof window !== "undefined") {
+  // jsdom's built-in window.scrollTo throws "Not implemented"; replace with a no-op for tests.
+  window.scrollTo = () => {};
+}
