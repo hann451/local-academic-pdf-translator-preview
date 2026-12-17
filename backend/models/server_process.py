@@ -22,7 +22,7 @@ from typing import Any, Callable, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from backend.config import AppConfig
+from backend.config import AppConfig, generate_llama_api_key
 from backend.diagnostics import (
     _allowed_listen_addresses_for_host,
     _parse_local_endpoint,
@@ -934,6 +934,12 @@ class LlamaServerProcessManager:
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             )
         popen_kwargs: dict[str, Any] = {}
+        proc_env = os.environ.copy()
+        api_key = (getattr(self.config, "llama_api_key", "") or "").strip()
+        if api_key:
+            proc_env["LLAMA_API_KEY"] = api_key
+        else:
+            proc_env.pop("LLAMA_API_KEY", None)
         if os.name == "nt":
             popen_kwargs["creationflags"] = creationflags
         else:
@@ -944,6 +950,7 @@ class LlamaServerProcessManager:
             proc = subprocess.Popen(
                 [str(exe_path), *args],
                 cwd=str(exe_path.parent),
+                env=proc_env,
                 stdin=subprocess.DEVNULL,
                 stdout=out_f,
                 stderr=err_f,
@@ -963,9 +970,11 @@ class LlamaServerProcessManager:
 
     def _probe_health_ok(self, host: str, port: int) -> bool:
         health_url = f"http://{_probe_host_for_endpoint(host)}:{port}/health"
+        api_key = (getattr(self.config, "llama_api_key", "") or "").strip()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         try:
             with httpx.Client(timeout=1.5) as client:
-                resp = client.get(health_url)
+                resp = client.get(health_url, headers=headers)
                 if resp.status_code != 200:
                     return False
                 try:
@@ -1334,6 +1343,10 @@ class LlamaServerProcessManager:
                 raise LlamaServerConflictError(
                     "ModelSwitchConflict: 翻訳ジョブ実行中のため推論サーバー起動を中止しました。"
                 )
+
+            # Ensure a per-session llama-server API key is set before spawning
+            if not (getattr(self.config, "llama_api_key", "") or "").strip():
+                self.config.llama_api_key = generate_llama_api_key()
 
             errors: list[str] = []
             launched_pid: int | None = None

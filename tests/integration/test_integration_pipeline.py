@@ -345,7 +345,7 @@ def test_security_blocks_external_translation_host_and_untrusted_origin(
         )
 
     app = create_app(config=isolated_config, session_token="secret-test-token")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # Disallowed origin rejected with 403
     bad_origin_resp = client.get(

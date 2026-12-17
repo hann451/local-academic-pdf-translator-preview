@@ -101,7 +101,7 @@ def test_diagnostics_and_real_requests_target_configured_llama_port(
     )
     cfg.ensure_directories()
     app = create_app(config=cfg, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     reg = client.post(

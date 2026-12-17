@@ -12,6 +12,7 @@ Security enforcement:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -87,6 +88,87 @@ _ALLOWED_ARTIFACT_TYPES = {
     "roundtrip_pdf",
     "validation_report_json",
 }
+
+
+class LocalhostHostValidationMiddleware:
+    """ASGI middleware enforcing exact loopback Host:<port> matching for HTTP and WebSocket.
+
+    Placed outside CORSMiddleware so DNS-rebinding requests never receive CORS
+    headers or reach application handlers.
+    """
+
+    def __init__(self, app: Any, *, port: int) -> None:
+        self.app = app
+        self.port = int(port)
+        self.allowed_hosts = frozenset(
+            {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        )
+
+    def _is_valid_host_headers(self, headers: list[tuple[bytes, bytes]]) -> bool:
+        host_values = [v for k, v in headers if k.lower() == b"host"]
+        if len(host_values) != 1:
+            return False
+        try:
+            raw = host_values[0].decode("ascii")
+        except UnicodeDecodeError:
+            return False
+        if not raw or any(ch.isspace() for ch in raw):
+            return False
+        lowered = raw.lower()
+        hostname_part, sep, _port_part = lowered.rpartition(":")
+        if not sep or hostname_part.endswith(".") or lowered.endswith("."):
+            return False
+        return lowered in self.allowed_hosts
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = list(scope.get("headers") or ())
+        if self._is_valid_host_headers(headers):
+            await self.app(scope, receive, send)
+            return
+
+        body = json.dumps({"detail": "Host header is not allowed by local loopback policy."}).encode("utf-8")
+        if scope_type == "http":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+            return
+
+        extensions = scope.get("extensions") or {}
+        if "websocket.http.response" in extensions:
+            await send(
+                {
+                    "type": "websocket.http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "websocket.http.response.body",
+                    "body": body,
+                    "more_body": False,
+                }
+            )
+            return
+        await send({"type": "websocket.close", "code": 1008})
 
 
 class CreateProtectionRegionRequest(BaseModel):
@@ -538,6 +620,8 @@ def create_app(
         allow_headers=["Content-Type", "X-PaperBridge-Token", "Range"],
         expose_headers=["Content-Disposition", "Content-Range", "Accept-Ranges", "Content-Length"],
     )
+    # Added AFTER CORSMiddleware so it wraps OUTSIDE CORS and rejects bad Host headers first.
+    app.add_middleware(LocalhostHostValidationMiddleware, port=cfg.port)
 
     def verify_origin_only(request: Request) -> None:
         # Forbid passing tokens in URL query string
@@ -547,12 +631,39 @@ def create_app(
                     status_code=400,
                     detail="Security policy violation: never pass auth token in URL query string.",
                 )
-        origin = request.headers.get("origin")
-        if origin and origin not in cfg.allowed_origins:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1:
             raise HTTPException(
                 status_code=403,
-                detail=f"Origin '{origin}' is not allowed by local loopback policy.",
+                detail="Multiple Origin headers are not allowed by local loopback policy.",
+                headers={"Cache-Control": "no-store"},
             )
+        if origins:
+            origin = origins[0].strip()
+            if not origin or origin.lower() == "null" or origin not in cfg.allowed_origins:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Origin '{origin}' is not allowed by local loopback policy.",
+                    headers={"Cache-Control": "no-store"},
+                )
+
+    def verify_session_bootstrap_request(request: Request) -> None:
+        verify_origin_only(request)
+        sec_fetch_sites = request.headers.getlist("sec-fetch-site")
+        if len(sec_fetch_sites) > 1:
+            raise HTTPException(
+                status_code=403,
+                detail="Multiple Sec-Fetch-Site headers are not allowed.",
+                headers={"Cache-Control": "no-store"},
+            )
+        if sec_fetch_sites:
+            sfs = sec_fetch_sites[0].strip().lower()
+            if sfs != "same-origin":
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Sec-Fetch-Site '{sfs}' is not allowed for session bootstrap.",
+                    headers={"Cache-Control": "no-store"},
+                )
 
     def verify_security_headers(request: Request) -> None:
         verify_origin_only(request)
@@ -567,14 +678,20 @@ def create_app(
     # --- Auth Session Lifecycle Endpoints (Section 4) ---
     @app.get("/api/auth/session")
     def get_auth_session(
+        response: Response,
         reissue: bool = False,
-        _origin: None = Depends(verify_origin_only),
+        _guard: None = Depends(verify_session_bootstrap_request),
     ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         if app.state.session_token is None:
             if reissue:
                 app.state.session_token = secrets.token_urlsafe(32)
             else:
-                raise HTTPException(status_code=401, detail="Session token has been revoked.")
+                raise HTTPException(
+                    status_code=401,
+                    detail="Session token has been revoked.",
+                    headers={"Cache-Control": "no-store"},
+                )
         return {
             "token": app.state.session_token,
             "header_name": "X-PaperBridge-Token",
@@ -1748,6 +1865,14 @@ def create_app(
         _sec: None = Depends(verify_security_headers),
     ) -> dict[str, str]:
         """Purge temporary working directory (Section 16)."""
+        if mgr.has_any_active_job():
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "翻訳ジョブ実行中は一時作業データを削除できません。"
+                    "進行中のジョブを完了または停止してから再試行してください。"
+                ),
+            )
         work_dir = cfg.runtime_dir / "working"
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)

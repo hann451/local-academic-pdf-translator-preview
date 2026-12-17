@@ -452,15 +452,24 @@ function Invoke-ZipUpdate {
         [string]$KnownSha
     )
     Write-UpdateLog "ZIP 展開環境を検出しました。一時ディレクトリへ最新版を取得して保護対象を除き上書きします..."
+    $resolvedSha = if (-not [string]::IsNullOrWhiteSpace($KnownSha)) { $KnownSha.Trim() } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedSha) -and ($resolvedSha -notmatch '^[0-9a-fA-F]{40}$')) {
+        throw "指定された TargetCommitSha の形式が不正です: $resolvedSha"
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedSha) -and [string]::IsNullOrWhiteSpace($OverrideUrl) -and [string]::IsNullOrWhiteSpace($ZipOverridePath)) {
+        $resolvedSha = Resolve-RemoteHeadShaBestEffort -Slug $Slug -TargetBranch $TargetBranch
+    }
     $zipUrl = if (-not [string]::IsNullOrWhiteSpace($OverrideUrl)) {
         $OverrideUrl
+    } elseif (-not [string]::IsNullOrWhiteSpace($resolvedSha)) {
+        "https://github.com/$Slug/archive/$resolvedSha.zip"
     } else {
         "https://github.com/$Slug/archive/refs/heads/$TargetBranch.zip"
     }
 
     if ($DryRun) {
         Write-UpdateLog "[DRY_RUN] ZIP URL=$zipUrl LocalZipPath=$ZipOverridePath TargetRoot=$TargetRoot"
-        return $KnownSha
+        return $resolvedSha
     }
 
     $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ("pb_update_" + [guid]::NewGuid().ToString("N").Substring(0, 10))
@@ -535,7 +544,7 @@ function Invoke-ZipUpdate {
         Write-UpdateLog "ZIP 上書き完了: 更新ファイル $copiedCount 件 / 保護スキップ $skippedCount 件。"
 
         Report-UpdateProgress -Percent 84 -Stage "recording_version" -Message "バージョン情報を記録しています..."
-        $recordedSha = $KnownSha
+        $recordedSha = $resolvedSha
         if ([string]::IsNullOrWhiteSpace($recordedSha) -and [string]::IsNullOrWhiteSpace($ZipOverridePath)) {
             $recordedSha = Resolve-RemoteHeadShaBestEffort -Slug $Slug -TargetBranch $TargetBranch
         }

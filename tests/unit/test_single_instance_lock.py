@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import os
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows lacks POSIX fcntl
+    fcntl = None  # type: ignore[assignment]
 import socket
 import subprocess
 import sys
@@ -249,6 +253,7 @@ def test_uvicorn_second_instance_stops_before_port_bind_and_preserves_job(
     verify_lock.release()
 
 
+@pytest.mark.skipif(fcntl is None or os.name == "nt", reason="POSIX fcntl is not available on Windows")
 def test_posix_non_conflict_os_errors_wrap_in_single_instance_lock_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

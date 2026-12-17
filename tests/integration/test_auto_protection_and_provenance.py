@@ -44,7 +44,7 @@ def _make_pdf(path: Path) -> Path:
 
 @pytest.fixture()
 def api(isolated_config: AppConfig, tmp_path: Path):
-    client = TestClient(create_app(config=isolated_config))
+    client = TestClient(create_app(config=isolated_config), base_url="http://127.0.0.1:8080")
     token = client.get("/api/auth/session", headers={"Origin": "http://127.0.0.1:5173"}).json()[
         "token"
     ]

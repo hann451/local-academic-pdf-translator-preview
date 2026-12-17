@@ -287,7 +287,7 @@ def test_resume_completed_jobs_is_noop_and_does_not_spawn_worker(
     assert spawned_threads == []
 
     app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     for bg in ("false", "true"):
         resp = client.post(
             f"/api/jobs/{job.id}/resume?background={bg}",
@@ -329,7 +329,7 @@ def test_resume_translating_while_active_is_noop_200_and_does_not_restart(
         assert pdf_adapter.typeset_calls == 0
 
         app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8080")
         for bg in ("false", "true"):
             resp = client.post(
                 f"/api/jobs/{job.id}/resume?background={bg}",
@@ -368,7 +368,7 @@ def test_resume_same_document_other_operation_returns_409_conflict(
         seed_blocks=_seed_two_blocks("doc-test-1"),
     )
     app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     for active_op in (("parse_document", None), ("translation_job", "job-other-999")):
         with mgr._active_lock:
@@ -496,7 +496,7 @@ def test_resume_awaiting_review_advances_to_completion(
     )
 
     app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     resp = client.post(
         f"/api/jobs/{job.id}/resume",
         headers={"X-PaperBridge-Token": "tok-1"},
@@ -592,7 +592,7 @@ def test_parallel_resume_background_api_spawns_only_one_worker(
         translation_adapter=adapter,
     )
     app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     worker_runs = 0
     worker_lock = threading.Lock()
@@ -844,7 +844,7 @@ def test_resume_while_retypeset_active_for_same_job_is_noop_200(
         assert noop_direct.id == job.id
 
         app = create_app(config=mgr.config, job_manager=mgr, session_token="tok-1")
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8080")
         for bg in ("false", "true"):
             resp = client.post(
                 f"/api/jobs/{job.id}/resume?background={bg}",

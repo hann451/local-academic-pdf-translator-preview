@@ -682,6 +682,8 @@ $savedEnv = @{
     PAPERBRIDGE_HOST               = $env:PAPERBRIDGE_HOST
     PAPERBRIDGE_PORT               = $env:PAPERBRIDGE_PORT
     PAPERBRIDGE_LLAMA_BASE_URL     = $env:PAPERBRIDGE_LLAMA_BASE_URL
+    PAPERBRIDGE_LLAMA_API_KEY      = $env:PAPERBRIDGE_LLAMA_API_KEY
+    LLAMA_API_KEY                  = $env:LLAMA_API_KEY
     PAPERBRIDGE_LLAMA_SERVER_EXE   = $env:PAPERBRIDGE_LLAMA_SERVER_EXE
     PAPERBRIDGE_LLAMA_CPU_SERVER_EXE = $env:PAPERBRIDGE_LLAMA_CPU_SERVER_EXE
     PYTHONUTF8                     = $env:PYTHONUTF8
@@ -783,6 +785,20 @@ try {
     }
 
     # 4. Launch llama-server (with automatic CPU fallback if Vulkan fails)
+    # Generate a per-session API key passed via LLAMA_API_KEY env var (avoiding CLI arg exposure)
+    $llamaApiKey = if (-not [string]::IsNullOrWhiteSpace($env:PAPERBRIDGE_LLAMA_API_KEY)) {
+        $env:PAPERBRIDGE_LLAMA_API_KEY.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:LLAMA_API_KEY)) {
+        $env:LLAMA_API_KEY.Trim()
+    } else {
+        $keyBytes = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($keyBytes) } finally { $rng.Dispose() }
+        [Convert]::ToBase64String($keyBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    }
+    $env:LLAMA_API_KEY = $llamaApiKey
+    $env:PAPERBRIDGE_LLAMA_API_KEY = $llamaApiKey
+
     $llamaOut = Join-Path $LogsDir "llama-server.out.log"
     $llamaErr = Join-Path $LogsDir "llama-server.err.log"
     $llamaHealthUrl = "http://127.0.0.1:$($LlamaPort)/health"

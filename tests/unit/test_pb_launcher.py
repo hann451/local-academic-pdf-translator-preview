@@ -6,6 +6,7 @@ import importlib
 import io
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -490,11 +491,17 @@ def test_run_launcher_emits_stage_progression_and_closes_window(
             pass
 
     spawned_pids = iter([101, 202])
+    spawned_calls: list[dict[str, Any]] = []
+
+    def fake_spawn(*args_call, **kwargs_call):
+        spawned_calls.append({"args": args_call, "kwargs": kwargs_call})
+        return FakeProc(next(spawned_pids))
+
     monkeypatch.setattr(launcher_core, "SingleInstanceLock", FakeLock)
     monkeypatch.setattr(launcher_core, "ModelRegistryManager", FakeRegistry)
     monkeypatch.setattr(launcher_core, "LlamaServerProcessManager", FakeSrvMgr)
     monkeypatch.setattr(launcher_core, "build_llama_server_launch_args", lambda **_kw: ["--port", "8000"])
-    monkeypatch.setattr(launcher_core, "_spawn_hidden_server", lambda *_a, **_kw: FakeProc(next(spawned_pids)))
+    monkeypatch.setattr(launcher_core, "_spawn_hidden_server", fake_spawn)
     monkeypatch.setattr(launcher_core, "_stop_process_gracefully", lambda *_a, **_kw: None)
 
     recorded_stages: list[tuple[str, int, str]] = []
@@ -566,6 +573,14 @@ def test_run_launcher_emits_stage_progression_and_closes_window(
     assert final_json["percent"] == 100
     assert final_json["stage"] == "ready"
     assert final_json["status"] == "ready"
+
+    assert len(spawned_calls) == 2
+    llama_cmd = spawned_calls[0]["args"][0]
+    llama_env = spawned_calls[0]["kwargs"]["env"]
+    backend_env = spawned_calls[1]["kwargs"]["env"]
+    assert "--api-key" not in llama_cmd
+    assert len(llama_env["LLAMA_API_KEY"]) >= 24
+    assert backend_env["PAPERBRIDGE_LLAMA_API_KEY"] == llama_env["LLAMA_API_KEY"]
 
 
 def test_run_launcher_error_closes_progress_window_before_error_dialog(

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type {
   Block,
   CatalogModel,
@@ -155,6 +155,7 @@ vi.mock("../components/PdfPageCanvas", () => ({
   ),
 }));
 
+import { ApiHttpError } from "../api/client";
 import { App } from "../App";
 import { ModelSelectionPanel } from "../components/ModelSelectionPanel";
 import { Screen3ProgressReview } from "../components/Screen3ProgressReview";
@@ -451,6 +452,63 @@ describe("AlertDialog for Screen 4 destructive actions", () => {
     });
     expect(onPurgeTempData).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(purgeBtn);
+  });
+
+  it("disables purge-temp-btn while translation job is active and renders 409 error inside AlertDialog", async () => {
+    const onPurgeTempData = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiHttpError(409, "翻訳ジョブ実行中は一時作業データを削除できません。"));
+
+    const { rerender } = render(
+      <Screen4GlossaryDiagnostics
+        glossaries={[]}
+        diagnostics={null}
+        hasProbedLlama={false}
+        isLoadingDiagnostics={false}
+        diagnosticsError={null}
+        hasActiveTranslationJob={true}
+        onRefreshDiagnostics={vi.fn()}
+        onCreateGlossary={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        onDeleteGlossary={vi.fn()}
+        onPurgeTempData={onPurgeTempData}
+        onRotateToken={vi.fn()}
+      />
+    );
+
+    const purgeBtnDisabled = screen.getByTestId("purge-temp-btn") as HTMLButtonElement;
+    expect(purgeBtnDisabled.disabled).toBe(true);
+    fireEvent.click(purgeBtnDisabled);
+    expect(screen.queryByTestId("purge-temp-dialog")).toBeNull();
+
+    rerender(
+      <Screen4GlossaryDiagnostics
+        glossaries={[]}
+        diagnostics={null}
+        hasProbedLlama={false}
+        isLoadingDiagnostics={false}
+        diagnosticsError={null}
+        hasActiveTranslationJob={false}
+        onRefreshDiagnostics={vi.fn()}
+        onCreateGlossary={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        onDeleteGlossary={vi.fn()}
+        onPurgeTempData={onPurgeTempData}
+        onRotateToken={vi.fn()}
+      />
+    );
+
+    const purgeBtnEnabled = screen.getByTestId("purge-temp-btn") as HTMLButtonElement;
+    expect(purgeBtnEnabled.disabled).toBe(false);
+    fireEvent.click(purgeBtnEnabled);
+    expect(screen.getByTestId("purge-temp-dialog")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("purge-temp-confirm-btn"));
+
+    await waitFor(() => {
+      const dialog = screen.getByTestId("purge-temp-dialog");
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("実行中の翻訳ジョブがあるため削除できません");
+    });
+    expect(screen.getByTestId("purge-temp-dialog")).toBeInTheDocument();
   });
 });
 

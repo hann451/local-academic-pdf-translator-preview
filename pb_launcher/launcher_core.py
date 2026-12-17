@@ -41,7 +41,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from backend.api.instance_lock import SingleInstanceLock, SingleInstanceLockError  # noqa: E402
-from backend.config import AppConfig, sanitize_no_proxy_env  # noqa: E402
+from backend.config import AppConfig, generate_llama_api_key, sanitize_no_proxy_env  # noqa: E402
 from backend.models.registry import ModelRegistryManager  # noqa: E402
 from backend.models.server_process import (  # noqa: E402
     LlamaServerProcessManager,
@@ -671,6 +671,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
         )
         vulkan_exe, cpu_exe = srv_mgr._resolve_server_executables()
         launched_mode = "setup"
+        llama_api_key = (
+            os.environ.get("PAPERBRIDGE_LLAMA_API_KEY")
+            or os.environ.get("LLAMA_API_KEY")
+            or ""
+        ).strip() or generate_llama_api_key()
+        cfg.llama_api_key = llama_api_key
 
         # Start llama-server (Vulkan -> CPU fallback) when an active usable model exists
         if not ui_only_setup_mode and active_reg is not None:
@@ -702,10 +708,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     message="推論サーバー (Vulkan GPU) を起動しています...",
                     detail=f"{display_name} の起動を開始しています",
                 )
+                llama_env = os.environ.copy()
+                llama_env["LLAMA_API_KEY"] = llama_api_key
                 llama_proc = _spawn_hidden_server(
                     [str(vulkan_exe), *v_args],
                     cwd=vulkan_exe.parent,
-                    env=os.environ.copy(),
+                    env=llama_env,
                     out_log=llama_out,
                     err_log=llama_err,
                     job_obj=job_obj,
@@ -773,10 +781,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     message="推論サーバー (CPU 専用) を起動しています...",
                     detail=f"{display_name} の起動を開始しています",
                 )
+                llama_env_cpu = os.environ.copy()
+                llama_env_cpu["LLAMA_API_KEY"] = llama_api_key
                 llama_proc = _spawn_hidden_server(
                     [str(cpu_exe), *c_args],
                     cwd=cpu_exe.parent,
-                    env=os.environ.copy(),
+                    env=llama_env_cpu,
                     out_log=llama_out,
                     err_log=llama_err,
                     job_obj=job_obj,
@@ -860,6 +870,7 @@ def _run_launcher(args: argparse.Namespace) -> int:
         backend_env["PAPERBRIDGE_HOST"] = LOOPBACK_HOST
         backend_env["PAPERBRIDGE_PORT"] = str(backend_port)
         backend_env["PAPERBRIDGE_LLAMA_BASE_URL"] = f"http://{LOOPBACK_HOST}:{llama_port}/v1"
+        backend_env["PAPERBRIDGE_LLAMA_API_KEY"] = llama_api_key
         if vulkan_exe is not None:
             backend_env["PAPERBRIDGE_LLAMA_SERVER_EXE"] = str(vulkan_exe)
         if cpu_exe is not None:

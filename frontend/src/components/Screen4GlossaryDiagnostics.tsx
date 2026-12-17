@@ -3,6 +3,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ApiHttpError } from "../api/client";
 import type {
   Glossary,
   GlossaryEntry,
@@ -60,6 +61,7 @@ export interface Screen4Props {
   onDeleteGlossary: (glossaryId: string) => Promise<void>;
   onPurgeTempData: () => Promise<string>;
   onRotateToken: () => Promise<void>;
+  hasActiveTranslationJob?: boolean;
   updateCheckResult?: SystemUpdateCheckResponse | null;
   isCheckingUpdate?: boolean;
   isApplyingUpdate?: boolean;
@@ -117,6 +119,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   onDeleteGlossary,
   onPurgeTempData,
   onRotateToken,
+  hasActiveTranslationJob = false,
   updateCheckResult = null,
   isCheckingUpdate = false,
   isApplyingUpdate = false,
@@ -388,6 +391,9 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
         id: selectedGlossaryId,
         name: glossaryName.trim() || "選択中の用語集",
       });
+    } else if (kind === "purge-temp") {
+      if (isTranslationJobActive) return;
+      setPendingDeleteGlossary(null);
     } else {
       setPendingDeleteGlossary(null);
     }
@@ -438,7 +444,13 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
       setActiveConfirmDialog(null);
       setPendingDeleteGlossary(null);
     } catch (err) {
-      setConfirmDialogError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiHttpError && err.status === 409) {
+        setConfirmDialogError(
+          `実行中の翻訳ジョブがあるため削除できません： ${err.detail}`
+        );
+      } else {
+        setConfirmDialogError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       confirmDialogLockRef.current = false;
       setConfirmDialogBusy(false);
@@ -563,7 +575,10 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
   );
   const currentVersionDisplay =
     updateCheckResult?.current_version || diagnostics?.app_version || "未取得";
-  const hasActiveJobForUpdate = Boolean(modelsOverview?.has_active_translation_job);
+  const isTranslationJobActive = Boolean(
+    hasActiveTranslationJob || modelsOverview?.has_active_translation_job
+  );
+  const hasActiveJobForUpdate = isTranslationJobActive;
   const displayedUpdateError = localUpdateError || updateError;
 
   const handleCheckUpdateClick = async () => {
@@ -1809,6 +1824,12 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                 type="button"
                 className="btn btn-secondary"
                 data-testid="purge-temp-btn"
+                disabled={isTranslationJobActive}
+                title={
+                  isTranslationJobActive
+                    ? "翻訳ジョブ実行中は一時作業データを削除できません"
+                    : undefined
+                }
                 onClick={() => openConfirmDialog("purge-temp")}
               >
                 一時作業データを削除 (Purge Working Data)

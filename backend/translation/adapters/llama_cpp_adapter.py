@@ -42,10 +42,14 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
         stop_tokens: list[str] | None = None,
         timeout_sec: float = 120.0,
         http_client: httpx.Client | None = None,
+        api_key: str | None = None,
     ) -> None:
         self.config = config or AppConfig()
         self.base_url = (base_url or self.config.llama_base_url).rstrip("/")
         self.model_alias = model_alias or self.config.llama_model_alias
+        self.api_key = (
+            api_key if api_key is not None else getattr(self.config, "llama_api_key", "")
+        ).strip()
         self.quantization = quantization
         if prompt_version:
             self.prompt_version = prompt_version
@@ -59,6 +63,11 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
                 f"External translation endpoint '{self.base_url}' is blocked by default security policy. "
                 "Only 127.0.0.1 / localhost is allowed unless PAPERBRIDGE_ALLOW_EXTERNAL_TRANSLATION_HOST=true."
             )
+
+    def _auth_headers(self) -> dict[str, str]:
+        if self.api_key:
+            return {"Authorization": f"Bearer {self.api_key}"}
+        return {}
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
@@ -84,9 +93,10 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
 
         client = self._get_client()
         should_close = self._client is None
+        headers = self._auth_headers()
         try:
             models_url = f"{self.base_url}/models"
-            resp = client.get(models_url)
+            resp = client.get(models_url, headers=headers)
             if resp.status_code == 503:
                 return {
                     "status": "model_load_failed",
@@ -94,6 +104,17 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
                     "model_name": None,
                     "quantization": self.quantization,
                     "detail": "llama-server は応答しましたがモデルがロード中または読み込み失敗（HTTP 503）です。",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "status": "model_load_failed",
+                    "is_mock": False,
+                    "model_name": None,
+                    "quantization": self.quantization,
+                    "detail": (
+                        f"llama-server の API キー認証に失敗しました（HTTP {resp.status_code}）。"
+                        "PAPERBRIDGE_LLAMA_API_KEY / LLAMA_API_KEY を確認してください。"
+                    ),
                 }
             if resp.status_code != 200:
                 return {
@@ -122,7 +143,7 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
             build_info: str | None = None
             try:
                 root_url = self.base_url.removesuffix("/v1")
-                props_resp = client.get(f"{root_url}/props")
+                props_resp = client.get(f"{root_url}/props", headers=headers)
                 if props_resp.status_code == 200:
                     pdata = props_resp.json()
                     if isinstance(pdata, dict):
@@ -206,8 +227,9 @@ class LlamaCppPlamoAdapter(TranslationAdapter):
 
         client = self._get_client()
         should_close = self._client is None
+        headers = self._auth_headers()
         try:
-            resp = client.post(f"{self.base_url}/completions", json=payload)
+            resp = client.post(f"{self.base_url}/completions", json=payload, headers=headers)
             resp.raise_for_status()
             body = resp.json()
         except (httpx.HTTPError, httpx.NetworkError) as exc:

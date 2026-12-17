@@ -237,7 +237,7 @@ def test_block_split_end_to_end_translation_mono_and_dual_pdf(
     spy = RecordingSpyAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="split-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "split-tok"}
 
     # 1. Upload & parse unsplit baseline -> reproduces coupled single block
@@ -474,7 +474,7 @@ def test_block_split_end_to_end_translation_mono_and_dual_pdf(
     # 6. Simulate fresh app restart -> split spec, child blocks & manual region persist identically
     mgr_restarted = JobManager(config=isolated_config, translation_adapter=spy)
     app_restarted = create_app(config=isolated_config, job_manager=mgr_restarted, session_token="restart-tok")
-    client2 = TestClient(app_restarted)
+    client2 = TestClient(app_restarted, base_url="http://127.0.0.1:8080")
     h2 = {"X-PaperBridge-Token": "restart-tok"}
 
     splits_reloaded = client2.get(f"/api/documents/{doc_id}/block-splits", headers=h2).json()
@@ -504,7 +504,7 @@ def test_three_way_split_fraction_and_radical_vector_preservation(
     spy = RecordingSpyAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="vec-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "vec-tok"}
 
     with open(pdf_path, "rb") as fh:
@@ -586,7 +586,7 @@ def test_split_stale_preview_409_and_invalidation_of_prior_translations(
     spy = RecordingSpyAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="stale-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "stale-tok"}
 
     with open(pdf_path, "rb") as fh:
@@ -728,7 +728,7 @@ def test_document_operation_locking_409_and_split_rollback_safety(
     spy = RecordingSpyAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="lock-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "lock-tok"}
 
     with open(pdf_path, "rb") as fh:
@@ -867,7 +867,7 @@ def test_backward_compatibility_and_pending_ambiguous_split(
     """Verify legacy documents without block_splits work untouched and ambiguous/changed splits stay pending."""
     pdf_path, drag_bbox = _create_synthetic_eq6_pdf(tmp_path / "compat.pdf", with_top_prose=False)
     app = create_app(config=isolated_config, session_token="compat-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "compat-tok"}
 
     with open(pdf_path, "rb") as fh:
@@ -959,7 +959,7 @@ def test_preexisting_protection_region_and_partial_retypeset_stale_behavior(
     spy = RecordingSpyAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="prio-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "prio-tok"}
 
     with open(pdf_path, "rb") as fh:

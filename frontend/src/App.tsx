@@ -1134,7 +1134,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
 
   const formatProtectionError = (err: unknown): string => {
     if (err instanceof ApiHttpError && err.status === 409) {
-      return `他処理との競合または状態更新により実行できませんでした（409 Conflict: ${err.detail}）。最新状態を再取得してからお試しください。`;
+      return `他処理との競合または状態更新により実行できませんでした（${err.detail}）。最新状態を再取得してからお試しください。`;
     }
     return err instanceof Error ? err.message : String(err);
   };
@@ -1710,8 +1710,17 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
   };
 
   const handlePurgeTempData = async (): Promise<string> => {
-    const res = await purgeRuntimeTempData();
-    return res.directory;
+    try {
+      const res = await purgeRuntimeTempData();
+      return res.directory;
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        throw new Error(
+          `実行中の翻訳ジョブがあるため削除できません： ${err.detail}`
+        );
+      }
+      throw err;
+    }
   };
 
   const handleRotateToken = async (): Promise<void> => {
@@ -1756,7 +1765,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       setUpdateReconnectTimedOut(false);
       const msg =
         err instanceof ApiHttpError && err.status === 409
-          ? `実行中の処理があるため更新できません (409 Conflict): ${err.detail}`
+          ? `実行中の処理があるため更新できません： ${err.detail}`
           : err instanceof Error
           ? err.message
           : String(err);
@@ -2129,6 +2138,10 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
             onDeleteGlossary={handleDeleteGlossary}
             onPurgeTempData={handlePurgeTempData}
             onRotateToken={handleRotateToken}
+            hasActiveTranslationJob={Boolean(
+              modelsOverview?.has_active_translation_job ||
+                (currentJob && ACTIVE_JOB_STATES.has(currentJob.state))
+            )}
             updateCheckResult={updateCheckResult}
             isCheckingUpdate={isCheckingUpdate}
             isApplyingUpdate={isApplyingUpdate}

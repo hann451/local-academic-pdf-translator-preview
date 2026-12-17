@@ -440,7 +440,7 @@ def test_phase3_real_plamo_ui_api_retypeset_and_static_serving_e2e(
     spy_real = SpyRealPlamoAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy_real)
     app = create_app(config=isolated_config, job_manager=mgr)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # 1. Bootstrap auth session & verify live real llama-server diagnostics
     sess = client.get("/api/auth/session", headers={"Origin": "http://127.0.0.1:5173"}).json()

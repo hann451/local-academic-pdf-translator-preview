@@ -43,7 +43,7 @@ def test_models_api_browse_register_select_delete_and_mismatch_probe(
     cfg = AppConfig(runtime_dir=tmp_path / "runtime", model_catalog_path=cat_path)
     cfg.ensure_directories()
     app = create_app(config=cfg, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     ext_dir = tmp_path / "外部 モデル (日本語 パス)"
     ext_dir.mkdir(parents=True)
@@ -203,7 +203,7 @@ def test_model_download_success_cancel_cleanup_and_sha_failure(
         http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(transport_handler)),
     )
     app = create_app(config=cfg, job_manager=mgr, model_download_manager=dl_mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # 1. Start background download & cancel mid-stream -> .downloading removed & prior 2B preserved
     slow_mode["enabled"] = True
@@ -284,7 +284,7 @@ def test_active_job_locks_switching_and_real_preflight_blocks_server_mismatch(
     cfg.ensure_directories()
     app = create_app(config=cfg, session_token="test-tok")
     mgr: JobManager = app.state.job_manager
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     f08 = tmp_path / "plamo-3-translate-0.8b-Q4_K_M.gguf"
     f08.write_bytes(bytes_08b)
@@ -419,7 +419,7 @@ def test_four_stage_verification_progression_across_api_and_jobs(
         http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(transport_handler)),
     )
     app = create_app(config=cfg, job_manager=mgr, model_download_manager=dl_mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     server_health: dict[str, Any] = {"status": "server_unreachable"}
     monkeypatch.setattr("backend.api.app.LlamaCppPlamoAdapter.check_health", lambda self: dict(server_health))
@@ -664,7 +664,7 @@ def test_server_restart_and_switch_endpoints_and_guards(
     app = create_app(config=cfg, session_token="test-tok")
     mgr: JobManager = app.state.job_manager
     srv_mgr = app.state.llama_server_manager
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     f08 = tmp_path / "plamo-3-translate-0.8b-Q4_K_M.gguf"
     f08.write_bytes(bytes_08b)
@@ -802,7 +802,7 @@ def test_managed_models_dir_browse_and_update_endpoints(
     cfg = AppConfig(runtime_dir=tmp_path / "rt_dir", model_catalog_path=cat_path)
     cfg.ensure_directories()
     app = create_app(config=cfg, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # 1. Auth required
     assert client.post("/api/models/browse-managed-dir").status_code == 401

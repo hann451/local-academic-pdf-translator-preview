@@ -237,8 +237,13 @@ EOF
   # exec inside the subshell so $! is the llama-server PID itself (a plain
   # `cd && cmd &` would leave $! pointing at a wrapper subshell and the
   # cleanup trap would miss the real server process).
-  ( cd "$(dirname "${exe}")" && exec nohup "${exe}" "${args[@]}" ) \
-    >> "${LOG_DIR}/llama-server.out.log" 2>> "${LOG_DIR}/llama-server.err.log" &
+  # Pass LLAMA_API_KEY via environment so the secret is not exposed in process args.
+  (
+    if [ -n "${LLAMA_API_KEY_VALUE:-}" ]; then
+      export LLAMA_API_KEY="${LLAMA_API_KEY_VALUE}"
+    fi
+    cd "$(dirname "${exe}")" && exec nohup "${exe}" "${args[@]}"
+  ) >> "${LOG_DIR}/llama-server.out.log" 2>> "${LOG_DIR}/llama-server.err.log" &
   LLAMA_PID=$!
   LLAMA_BOOTING_PID="${LLAMA_PID}"
   local waited=0
@@ -263,9 +268,13 @@ EOF
 }
 
 # ------------------------------------------------------------ llama-server ---
+LLAMA_API_KEY_VALUE="${PAPERBRIDGE_LLAMA_API_KEY:-${LLAMA_API_KEY:-}}"
 if llama_healthy; then
   log "既に起動している llama-server (port ${LLAMA_PORT}) を利用します。"
 else
+  if [ -z "${LLAMA_API_KEY_VALUE}" ]; then
+    LLAMA_API_KEY_VALUE="$("${VENV_PY}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  fi
   CHOSEN_EXE=""
   USE_CPU=0
   if [ "${FORCE_CPU}" -eq 1 ]; then
@@ -306,6 +315,7 @@ log "バックエンドを起動中 (port ${BACKEND_PORT})..."
 PAPERBRIDGE_PORT="${BACKEND_PORT}" \
 PAPERBRIDGE_RUNTIME_DIR="${RUNTIME_DIR}" \
 PAPERBRIDGE_LLAMA_BASE_URL="http://127.0.0.1:${LLAMA_PORT}/v1" \
+PAPERBRIDGE_LLAMA_API_KEY="${LLAMA_API_KEY_VALUE}" \
 PAPERBRIDGE_LLAMA_SERVER_EXE="${VULKAN_EXE}" \
 PAPERBRIDGE_LLAMA_CPU_SERVER_EXE="${CPU_EXE}" \
 nohup "${VENV_PY}" -m uvicorn backend.api.app:app \

@@ -399,7 +399,7 @@ describe("Software Update Card on Screen 4 & Default 0.8B Selection", () => {
       fireEvent.click(screen.getByTestId("apply-update-btn"));
       fireEvent.click(screen.getByTestId("update-confirm-ok-btn"));
       await waitFor(() => {
-        expect(screen.getByTestId("update-error-banner")).toHaveTextContent("409 Conflict");
+        expect(screen.getByTestId("update-error-banner")).toHaveTextContent("実行中の処理があるため更新できません");
       });
       expect(screen.queryByTestId("system-update-loading-overlay")).not.toBeInTheDocument();
 

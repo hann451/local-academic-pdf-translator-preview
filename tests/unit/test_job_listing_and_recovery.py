@@ -220,7 +220,7 @@ def test_list_jobs_endpoint_ordering_limit_filter_validation_and_malformed_row(
         session_token="tok-1",
         recover_orphaned_jobs_on_startup=False,
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "tok-1"}
 
     # 6. limit=2 returns descending updated_at with document_filename and is_active=False

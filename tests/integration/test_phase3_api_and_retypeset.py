@@ -92,7 +92,7 @@ def test_auth_session_lifecycle_origin_and_query_token_rejection(
     isolated_config: AppConfig,
 ) -> None:
     app = create_app(config=isolated_config)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # 1. Calling protected API without token must be rejected with 401
     no_tok = client.get("/api/diagnostics")
@@ -169,7 +169,7 @@ def test_pdf_streaming_range_and_path_traversal_protection(
     isolated_config: AppConfig,
 ) -> None:
     app = create_app(config=isolated_config, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     pdf_path = generated_pdfs["two_col_figures_tables_2p"]
@@ -217,7 +217,7 @@ def test_parse_blocks_protection_source_and_six_block_kinds(
     `protection_source` ('auto' vs 'manual' vs 'none').
     """
     app = create_app(config=isolated_config, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     # Upload 2-page two-column PDF (contains heading, paragraph, figure, table, reference)
@@ -298,7 +298,7 @@ def test_zero_llm_retypeset_reflects_manual_edit_and_preserves_artifacts_on_fail
     spy = SpyTranslationAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     src_pdf = generated_pdfs["single_col_math"]
@@ -442,7 +442,7 @@ def test_glossary_crud_and_1200_entries_scaling(
     Full Glossary CRUD + 1,200 entries creation/retrieval/update/deletion.
     """
     app = create_app(config=isolated_config, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     # Create glossary with 1,200 entries
@@ -505,7 +505,7 @@ def test_static_frontend_dist_serving_and_local_pdfjs_worker(
     assert (dist_dir / "index.html").exists(), "Run `npm run build` in frontend/ first"
 
     app = create_app(config=isolated_config, frontend_dist_dir=dist_dir)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     root_resp = client.get("/")
     assert root_resp.status_code == 200
@@ -572,7 +572,7 @@ def test_http_retypeset_preserves_existing_issues_adds_new_and_is_idempotent(
     spy = SpyTranslationAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     doc = mgr.register_document(pdf_path, original_filename=pdf_path.name)
@@ -833,7 +833,7 @@ def test_http_retypeset_clears_resolved_issues_on_manual_edit_and_keeps_unresolv
     spy = SpyTranslationAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     doc = mgr.register_document(pdf_path, original_filename=pdf_path.name)
@@ -1015,7 +1015,7 @@ def test_http_retypeset_protection_change_and_unrelated_block_guard(
     spy = SpyTranslationAdapter()
     mgr = JobManager(config=isolated_config, translation_adapter=spy)
     app = create_app(config=isolated_config, job_manager=mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     doc = mgr.register_document(pdf_path, original_filename=pdf_path.name)
@@ -1138,7 +1138,7 @@ def test_save_artifact_as_native_dialog_success_cancel_guards_and_auth(
     """
     mgr = JobManager(config=isolated_config, translation_adapter=MockPlamoAdapter())
     app = create_app(config=isolated_config, job_manager=mgr, session_token="test-tok")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     headers = {"X-PaperBridge-Token": "test-tok"}
 
     src_pdf = generated_pdfs["single_col_math"]

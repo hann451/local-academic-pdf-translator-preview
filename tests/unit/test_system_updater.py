@@ -358,7 +358,7 @@ def test_update_api_endpoints_auth_mock_check_409_conflict_and_apply(tmp_path: P
 
     app = create_app(config=cfg, session_token="test-tok", system_updater=updater)
     mgr: JobManager = app.state.job_manager
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
 
     # 1. Auth required
     assert client.get("/api/system/update/check").status_code == 401
@@ -437,7 +437,7 @@ def test_packaged_mode_disables_self_update_apply_and_guides_to_releases(
     assert spawned == []
 
     app = create_app(config=cfg, session_token="test-tok", system_updater=updater)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8080")
     resp = client.post("/api/system/update/apply", headers=_auth_headers())
     assert resp.status_code == 400
     assert "GitHub Releases" in resp.json()["detail"]

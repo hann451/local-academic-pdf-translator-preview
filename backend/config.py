@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import sys
 import unicodedata
 import uuid
@@ -24,6 +25,23 @@ _BRACKETED_IPV6_RE = re.compile(r"^\[([^\]]+)\]$")
 _BRACKETED_IPV6_PORT_RE = re.compile(r"^\[([^\]]+)\]:(\d+)$")
 _logger = logging.getLogger(__name__)
 DEFAULT_INFERENCE_TIMEOUT_SEC: float = 1800.0
+_DEFAULT_ALLOWED_ORIGINS_MARKER = "__PAPERBRIDGE_DEFAULT_ALLOWED_ORIGINS__"
+
+
+def generate_llama_api_key() -> str:
+    """Generate a high-entropy random API key for local llama-server isolation."""
+    return secrets.token_urlsafe(32)
+
+
+def build_default_allowed_origins(port: int) -> list[str]:
+    """Build loopback-only CORS / Origin allowlist from the configured backend port."""
+    origins = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        f"http://127.0.0.1:{int(port)}",
+        f"http://localhost:{int(port)}",
+    ]
+    return list(dict.fromkeys(origins))
 
 
 def load_inference_timeout_sec(raw: str | None = None) -> float:
@@ -376,6 +394,13 @@ class AppConfig:
             "PAPERBRIDGE_LLAMA_MODEL_ALIAS", "plamo-3-translate"
         )
     )
+    llama_api_key: str = field(
+        default_factory=lambda: (
+            os.environ.get("PAPERBRIDGE_LLAMA_API_KEY")
+            or os.environ.get("LLAMA_API_KEY")
+            or ""
+        ).strip()
+    )
     llama_server_exe: Path | None = field(
         default_factory=lambda: (
             Path(p)
@@ -456,15 +481,12 @@ class AppConfig:
     )
     inference_timeout_sec: float = field(default_factory=load_inference_timeout_sec)
     allowed_origins: list[str] = field(
-        default_factory=lambda: [
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:8080",
-            "http://localhost:8080",
-        ]
+        default_factory=lambda: [_DEFAULT_ALLOWED_ORIGINS_MARKER]
     )
 
     def __post_init__(self) -> None:
+        if self.allowed_origins == [_DEFAULT_ALLOWED_ORIGINS_MARKER]:
+            self.allowed_origins = build_default_allowed_origins(self.port)
         if os.name == "nt":
             parts = list(self.runtime_dir.parts)
             cleaned_parts = [parts[0]] + [p.rstrip(" .") or "_" for p in parts[1:]]
