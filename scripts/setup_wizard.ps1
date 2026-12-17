@@ -1140,7 +1140,7 @@ try {
         if ($shouldCreateShortcut) {
             $msg += "デスクトップの「$selectedShortcutName」アイコンをダブルクリックして起動できます。"
         } else {
-            $msg += "「起動する.bat」をダブルクリックして起動できます。"
+            $msg += "「legacy\起動する.bat」をダブルクリックして起動できます。"
         }
         $msg += "`n保存先: $UserDataDir"
         $msg += "`n`n今すぐ PaperBridge Local を起動しますか？"

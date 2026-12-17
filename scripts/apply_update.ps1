@@ -616,7 +616,7 @@ function Start-RelaunchedApplication {
     }
 
     $launcherPs1 = Join-Path $TargetRoot "scripts\launcher.ps1"
-    $startBat = Join-Path $TargetRoot "起動する.bat"
+    $startBat = Join-Path $TargetRoot "legacy\起動する.bat"
     if (Test-Path -LiteralPath $launcherPs1 -PathType Leaf) {
         $argList = @(
             "-NoProfile",
@@ -636,7 +636,7 @@ function Start-RelaunchedApplication {
         Write-UpdateLog "アプリを再起動します: $startBat"
         Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", "`"$startBat`"") -WorkingDirectory $TargetRoot -WindowStyle Hidden | Out-Null
     } else {
-        Write-UpdateLog "再起動対象スクリプト (scripts/launcher.ps1 / 起動する.bat) が見つかりませんでした。" "WARN"
+        Write-UpdateLog "再起動対象スクリプト (scripts/launcher.ps1 / legacy\起動する.bat) が見つかりませんでした。" "WARN"
     }
 }
 
