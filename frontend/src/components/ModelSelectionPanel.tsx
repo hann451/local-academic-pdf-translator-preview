@@ -529,9 +529,60 @@ export const ModelSelectionPanel: React.FC<ModelSelectionPanelProps> = ({
   };
 
   if (!overview) {
+    if (error) {
+      return (
+        <div data-testid="model-selection-panel">
+          <div role="alert" data-testid="model-panel-error" className="alert alert-error">
+            <div>
+              <strong>モデル操作エラー:</strong> {error}
+            </div>
+            <div style={{ marginTop: "var(--space-2)" }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                data-testid="retry-models-btn"
+                disabled={isLoading || isSwitchingServer}
+                aria-busy={isLoading || undefined}
+                onClick={() => void onRefreshModels(false)}
+              >
+                {isLoading ? (
+                  <>
+                    <ButtonSpinner />
+                    <span>再読み込み中...</span>
+                  </>
+                ) : (
+                  "再試行"
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    if (isLoading) {
+      return (
+        <div data-testid="model-selection-panel">
+          <div
+            data-testid="model-catalog-skeleton"
+            role="status"
+            aria-busy="true"
+            aria-label="モデルカタログを読み込み中"
+            style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}
+          >
+            <span className="sr-only">モデルカタログと登録状態を読み込み中...</span>
+            {Array.from({ length: 2 }).map((_, idx) => (
+              <div key={idx} className="skeleton-card" aria-hidden="true">
+                <span className="skeleton-line skeleton-line-lg" style={{ width: "48%" }} />
+                <span className="skeleton-line" style={{ width: "76%" }} />
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
     return (
-      <div data-testid="model-selection-panel" className="alert alert-info">
-        モデルカタログと登録状態を読み込み中...
+      <div data-testid="model-selection-panel" className="subpanel-subtle text-meta">
+        モデルカタログはまだ読み込まれていません。
       </div>
     );
   }
