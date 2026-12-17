@@ -4,6 +4,12 @@
 
 Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻訳アプリ**（ソース導入型プレビュー版）です。原本PDFのSHA-256の不変性を検査し、数式・図・表・参照番号の保持、検証失敗の警告、ブラウザー上での確認・手動修正を重視します。PDF.jsを使う4画面のReact UIとローカルFastAPIバックエンドを備え、国産ローカルLLM「PLaMo 3 Translate」を外部サーバーへPDFを送信せずWindows PC上で完結して動かせます。
 
+## 動画で見る
+
+* **Windows導入編**（ZIP展開〜インストーラー実行〜完了、約59秒）: [paperbridge-windows-setup.mp4](docs/assets/paperbridge-windows-setup.mp4)
+* **Linux導入編**（GitHubからZIP取得〜展開〜起動、約30秒）: [paperbridge-linux-setup.mp4](docs/assets/paperbridge-linux-setup.mp4)
+* **実機操作編**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）: [paperbridge-linux-demo.mp4](docs/assets/paperbridge-linux-demo.mp4)
+
 > 本 README のデモは **MP4 動画（ポスター画像クリックで再生）が主表示**です。スマートフォン版 GitHub（iOS / Android）などその場で再生したい場合は、各デモ下のトグルから **GIF 版**を開けます。
 
 ---
