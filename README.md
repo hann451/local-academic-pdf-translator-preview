@@ -69,7 +69,7 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 3. 展開したフォルダー直下にある **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** を実行します。Python、uv、Node.js、llama.cpp などを事前に個別インストールする必要はありません。
 4. インストール後、デスクトップの **`PaperBridge Local`** から起動し、初回にモデル選択（既定は軽量な **0.8B**）と利用条件（`PLaMo` ライセンス）への同意を行います。
 
-通常は上記のEXEを実行してください。従来方式の入口は `legacy` フォルダーに移しました（開発者向け、下記）（下記）。
+通常は上記のEXEを実行してください。従来方式の入口は `legacy` フォルダーに移しました（開発者向け、下記）。
 
 * 未署名インストーラーのため、Windows SmartScreen の警告が出る場合があります。その場合は「詳細情報」→「実行」で進めてください。
 * EXEだけを軽く取得したい場合は、[GitHub Releases](https://github.com/hann451/local-academic-pdf-translator-preview/releases/latest) から同じ **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** をダウンロードできます。インストーラーを使わない場合は、同じ Release の **`PaperBridgeLocal-0.1.0-win-x64-portable.zip`** を展開して利用できます。
