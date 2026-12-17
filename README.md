@@ -6,9 +6,26 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ## 動画で見る
 
-* **Windows導入編**（ZIP展開〜インストーラー実行〜完了、約59秒）: [paperbridge-windows-setup.mp4](docs/assets/paperbridge-windows-setup.mp4)
-* **Linux導入編**（GitHubからZIP取得〜展開〜起動、約30秒）: [paperbridge-linux-setup.mp4](docs/assets/paperbridge-linux-setup.mp4)
-* **実機操作編**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）: [paperbridge-linux-demo.mp4](docs/assets/paperbridge-linux-demo.mp4)
+* **Windows導入編**（ZIP展開〜インストーラー実行〜完了、約35秒）: [MP4](docs/assets/paperbridge-windows-setup.mp4)
+* **Linux導入編**（GitHubからZIP取得〜展開〜起動、約34秒）: [MP4](docs/assets/paperbridge-linux-setup.mp4)
+* **実機操作編**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）: [MP4](docs/assets/paperbridge-linux-demo.mp4)
+
+<details>
+<summary>📱 スマホで見る方はこちら（GIF版・このページでそのまま再生）</summary>
+
+**Windows導入編**
+
+![Windows導入編](docs/assets/paperbridge-windows-setup.gif)
+
+**Linux導入編**
+
+![Linux導入編](docs/assets/paperbridge-linux-setup.gif)
+
+**実機操作編**
+
+![実機操作編](docs/assets/paperbridge-linux-demo.gif)
+
+</details>
 
 > 本 README のデモは **MP4 動画（ポスター画像クリックで再生）が主表示**です。スマートフォン版 GitHub（iOS / Android）などその場で再生したい場合は、各デモ下のトグルから **GIF 版**を開けます。
 
@@ -63,7 +80,7 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 起動できない場合は **`起動診断用コンソール.bat`** を使用してください。ログを提出する際はユーザー名・ファイルパス等を確認してマスキングし、認証トークンや個人PDFを公開Issueへ投稿しないでください。
 
 詳細は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
-Windows版の動画: [導入編（ZIP展開〜インストーラー実行〜完了、約59秒）](docs/assets/paperbridge-windows-setup.mp4)
+Windows版の動画: [導入編（ZIP展開〜インストーラー実行〜完了、約35秒）](docs/assets/paperbridge-windows-setup.mp4)
 
 ### Linux / macOS での導入
 
