@@ -4,9 +4,9 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ## デモ
 
-**Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了）
+**Windows導入編**（GitHub Releasesからインストーラー取得〜実行〜完了）
 
-![Windows導入編：GitHubからZIP取得〜展開〜インストーラー実行〜完了](docs/assets/paperbridge-windows-setup.gif)
+![Windows導入編：GitHub Releasesからインストーラー取得〜実行〜完了](docs/assets/paperbridge-windows-setup.gif)
 
 <details>
 <summary>🎬 高画質の動画（MP4・約32秒）で見る</summary>
@@ -62,9 +62,17 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ## かんたん導入方法
 
-Windows 環境では自動セットアップによる導入を推奨しています。Python、uv、Node.js、llama.cpp などを利用者が事前に個別インストールする必要はありません。`初回セットアップ.bat` が必要な実行環境と依存ライブラリの取得・構築をすべて行います。
+### Windows（インストーラー版・推奨）
 
-### ZIP ダウンロード 〜 初回自動セットアップ手順
+[GitHub Releases](https://github.com/hann451/local-academic-pdf-translator-preview/releases/latest) から **`PaperBridgeLocal-Setup-0.1.0-win-x64.exe`** をダウンロードして実行するだけです。Python、uv、Node.js、llama.cpp などを事前に個別インストールする必要はありません。インストール後、デスクトップの **`PaperBridge Local`** から起動し、初回にモデル選択（既定は軽量な **0.8B**）と利用条件（`PLaMo` ライセンス）への同意を行います。
+
+* インストーラーを使わない場合は、同じ Release の **`PaperBridgeLocal-0.1.0-win-x64-portable.zip`** を展開して利用できます。
+* ダウンロードファイルの検証には、同じ Release の `SHA256SUMS.txt` を使えます。
+* 未署名インストーラーのため、Windows SmartScreen の警告が出る場合があります。その場合は「詳細情報」→「実行」で進めてください。
+
+### ソースZIPからの導入（従来方式）
+
+自動セットアップによる導入も利用できます。`初回セットアップ.bat` が必要な実行環境と依存ライブラリの取得・構築をすべて行います。
 
 * **`<> Code` → `Download ZIP`** → すべて展開 → **`初回セットアップ.bat`** → モデル選択（既定は軽量な **0.8B**）・利用条件への同意 → ツール＆モデルの自動構築 → デスクトップからの起動まで、コマンド入力なしで完了します。
 
