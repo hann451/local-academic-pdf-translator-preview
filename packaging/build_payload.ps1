@@ -294,7 +294,7 @@ Copy-DirectoryFiltered -Source (Join-Path $RepoRoot "backend") -Destination (Joi
 $launcherSrc = Join-Path $RepoRoot "pb_launcher"
 $launcherOut = Join-Path $OutputDir "pb_launcher"
 New-Item -ItemType Directory -Path $launcherOut -Force | Out-Null
-foreach ($pkgFile in @("__init__.py", "_backend_runner.py", "job_object.py", "launcher_core.py", "launcher.pyw")) {
+foreach ($pkgFile in @("__init__.py", "_backend_runner.py", "job_object.py", "launcher_core.py", "launcher.pyw", "startup_progress.py")) {
     Copy-Item -LiteralPath (Join-Path $launcherSrc $pkgFile) -Destination (Join-Path $launcherOut $pkgFile) -Force
 }
 
@@ -377,6 +377,7 @@ $requiredPaths = @(
     (Join-Path $OutputDir "tools\llama.cpp\b12167-vulkan-x64\llama-server.exe"),
     (Join-Path $OutputDir "tools\llama.cpp\b12167-cpu-x64\llama-server.exe"),
     (Join-Path $OutputDir "pb_launcher\launcher_core.py"),
+    (Join-Path $OutputDir "pb_launcher\startup_progress.py"),
     (Join-Path $OutputDir "pb_launcher\launcher.pyw"),
     (Join-Path $OutputDir "scripts\model_setup.ps1"),
     (Join-Path $OutputDir "THIRD_PARTY_NOTICES.md"),
@@ -395,7 +396,7 @@ $prevPyBc = $env:PYTHONDONTWRITEBYTECODE
 try {
     $env:PAPERBRIDGE_RUNTIME_DIR = $tmpSmokeRt
     $env:PYTHONDONTWRITEBYTECODE = "1"
-    Invoke-Checked -Label "payload Python import smoke check" -Exe $payloadPyExe -ArgList @("-B", "-c", "import ast, pathlib, fastapi, uvicorn, fitz, backend.api.app, pb_launcher.launcher_core, pb_launcher.job_object, pb_launcher._backend_runner; ast.parse(pathlib.Path('pb_launcher/launcher.pyw').read_text(encoding='utf-8')); print('PAYLOAD_IMPORT_OK')") -WorkingDir $OutputDir
+    Invoke-Checked -Label "payload Python import smoke check" -Exe $payloadPyExe -ArgList @("-B", "-c", "import ast, pathlib, fastapi, uvicorn, fitz, backend.api.app, pb_launcher.launcher_core, pb_launcher.job_object, pb_launcher.startup_progress, pb_launcher._backend_runner; ast.parse(pathlib.Path('pb_launcher/launcher.pyw').read_text(encoding='utf-8')); print('PAYLOAD_IMPORT_OK')") -WorkingDir $OutputDir
 } finally {
     if ($null -eq $prevRt) { Remove-Item Env:PAPERBRIDGE_RUNTIME_DIR -ErrorAction SilentlyContinue } else { $env:PAPERBRIDGE_RUNTIME_DIR = $prevRt }
     if ($null -eq $prevPyBc) { Remove-Item Env:PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue } else { $env:PYTHONDONTWRITEBYTECODE = $prevPyBc }

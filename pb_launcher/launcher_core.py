@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,10 @@ from backend.models.server_process import (  # noqa: E402
     build_llama_server_launch_args,
 )
 from pb_launcher.job_object import WindowsJobObject  # noqa: E402
+from pb_launcher.startup_progress import (  # noqa: E402
+    StartupProgressController,
+    read_recent_starting_progress,
+)
 
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8080
@@ -126,13 +131,21 @@ def _is_port_in_use(port: int) -> bool:
         return sock.connect_ex((LOOPBACK_HOST, int(port))) == 0
 
 
-def _http_get_ok(url: str, timeout: float = 1.5) -> bool:
+def _http_get_status(url: str, timeout: float = 1.5) -> tuple[bool, int | None]:
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= int(resp.status) < 300
+            code = int(resp.status)
+            return (200 <= code < 300), code
+    except urllib.error.HTTPError as exc:
+        return False, int(exc.code)
     except Exception:
-        return False
+        return False, None
+
+
+def _http_get_ok(url: str, timeout: float = 1.5) -> bool:
+    ok, _ = _http_get_status(url, timeout=timeout)
+    return ok
 
 
 def _wait_for_http_or_exit(
@@ -140,14 +153,25 @@ def _wait_for_http_or_exit(
     url: str,
     timeout_sec: float,
     err_log_path: Path,
+    on_tick: Callable[[float, int | None], None] | None = None,
 ) -> tuple[bool, bool, int | None, str]:
-    deadline = time.monotonic() + timeout_sec
+    start = time.monotonic()
+    deadline = start + timeout_sec
+    last_tick = -1.0
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
             return False, True, int(rc), _read_log_tail(err_log_path)
-        if _http_get_ok(url, timeout=1.5):
+        ok, status_code = _http_get_status(url, timeout=1.5)
+        if ok:
             return True, False, None, ""
+        now = time.monotonic()
+        if on_tick is not None and (last_tick < 0 or (now - last_tick) >= 0.3):
+            last_tick = now
+            try:
+                on_tick(now - start, status_code)
+            except Exception:
+                pass
         time.sleep(0.3)
     return False, False, None, _read_log_tail(err_log_path)
 
@@ -250,9 +274,15 @@ def _wait_app_window_close(
     app_url: str,
     edge_profile_dir: Path,
     backend_proc: subprocess.Popen[Any],
+    on_window_launched: Callable[[], None] | None = None,
 ) -> None:
     edge_proc = _open_app_window_only(app_url, edge_profile_dir)
     if edge_proc is None:
+        if on_window_launched is not None:
+            try:
+                on_window_launched()
+            except Exception:
+                pass
         _msgbox(
             "PaperBridge Local 実行中",
             f"ブラウザで PaperBridge Local を開きました ({app_url})。\n\n"
@@ -262,6 +292,11 @@ def _wait_app_window_close(
         return
 
     time.sleep(0.9)
+    if on_window_launched is not None:
+        try:
+            on_window_launched()
+        except Exception:
+            pass
     while True:
         if backend_proc.poll() is not None:
             logger.warning("バックエンドが終了したため待機を終了します。")
@@ -464,6 +499,20 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     _open_app_window_only(app_url, edge_profile_dir)
                     return 0
                 time.sleep(0.4)
+            sp = read_recent_starting_progress(runtime_dir)
+            if sp is not None:
+                logger.info(
+                    "起動中インスタンスへの重複クリックを検知しました (%s%%: %s)。",
+                    sp.get("percent"),
+                    sp.get("message"),
+                )
+                _msgbox(
+                    "PaperBridge Local - 起動中です",
+                    f"PaperBridge Local は現在起動中です（{sp.get('percent')}%：{sp.get('message')}）。\n\n"
+                    "起動完了までそのままお待ちください。完了すると自動的にアプリ画面が開きます。",
+                    _MB_OK | _MB_ICONINFORMATION,
+                )
+                return 1
             _msgbox(
                 "PaperBridge Local - 多重起動の防止",
                 f"PaperBridge Local は既にこのデータ保存先 ({runtime_dir}) で起動中、"
@@ -480,21 +529,47 @@ def _run_launcher(args: argparse.Namespace) -> int:
         catalog_path=cfg.model_catalog_path,
         managed_models_dir=cfg.effective_models_dir,
     )
+    progress = StartupProgressController(
+        runtime_dir=runtime_dir,
+        log_path=logs_dir / "launcher.log",
+        show_window=not args.no_browser,
+    )
+
+    def _fail_and_show(title: str, message: str) -> int:
+        progress.fail(title, message)
+        _show_error(title, message, no_browser=args.no_browser)
+        return 1
 
     try:
         logger.info("=== PaperBridge Local パッケージ版起動開始 (AppRoot=%s, RuntimeDir=%s) ===", APP_ROOT, runtime_dir)
         cfg.ensure_directories()
+        progress.start(
+            percent=5,
+            stage="init",
+            message="起動環境を準備しています...",
+            detail="初期化中（完了すると自動でアプリ画面が開きます）",
+        )
 
+        progress.update(
+            percent=12,
+            stage="check_env",
+            message="実行環境と必須ツールを確認しています...",
+            detail="frontend / llama.cpp を確認中",
+        )
         frontend_index = APP_ROOT / "frontend" / "dist" / "index.html"
         if not frontend_index.is_file():
-            _show_error(
+            return _fail_and_show(
                 "構成エラー",
                 f"ビルド済みフロントエンドが見つかりません:\n{frontend_index}",
-                no_browser=args.no_browser,
             )
-            return 1
 
         # First-run model provisioning + license consent flow
+        progress.update(
+            percent=18,
+            stage="verify_model",
+            message="翻訳モデルを確認・検証しています...",
+            detail="登録済みモデルと設定を確認中",
+        )
         active_reg, active_cat = registry.get_active_model()
         need_model_setup = args.setup_model or active_reg is None or not active_reg.is_usable
         ui_only_setup_mode = False
@@ -505,6 +580,13 @@ def _run_launcher(args: argparse.Namespace) -> int:
                 ui_only_setup_mode = True
             else:
                 logger.info("モデル未設定または設定指定のため model_setup.ps1 を起動します。")
+                progress.close_window()
+                progress.update(
+                    percent=22,
+                    stage="model_setup",
+                    message="翻訳モデルの初期設定を待機しています...",
+                    detail="モデル設定画面での操作を待機中",
+                )
                 rc_setup = _launch_model_setup_ui(runtime_dir)
                 # Refresh config & registry after model_setup.ps1 (user may have changed models_dir)
                 cfg = AppConfig(host=LOOPBACK_HOST, port=backend_port)
@@ -516,6 +598,7 @@ def _run_launcher(args: argparse.Namespace) -> int:
                 active_reg, active_cat = registry.get_active_model()
                 if active_reg is None or not active_reg.is_usable:
                     if args.setup_model and rc_setup != 0:
+                        progress.cancel("モデル設定がキャンセルされました")
                         return 0
                     ans = _msgbox(
                         "翻訳モデルが未設定です",
@@ -526,24 +609,60 @@ def _run_launcher(args: argparse.Namespace) -> int:
                         _MB_YESNO | _MB_ICONQUESTION,
                     )
                     if ans != _IDYES:
+                        progress.cancel("翻訳モデル未設定のため起動を中止しました")
                         return 0
                     ui_only_setup_mode = True
+                progress.reopen_window(
+                    percent=34,
+                    stage="model_ready",
+                    message="翻訳モデルの確認が完了しました",
+                    detail="起動処理を続行しています",
+                )
+
+        if ui_only_setup_mode:
+            display_name = "Web UI セットアップモード"
+            progress.update(
+                percent=34,
+                stage="model_ready",
+                message="Web UI セットアップモードで起動します",
+                detail="ブラウザ上で翻訳モデルを設定できます",
+            )
+        else:
+            display_name = (
+                (active_reg.display_name if active_reg else "")
+                or (active_cat.display_name if active_cat else "")
+                or (active_reg.catalog_model_id if active_reg else "")
+                or "翻訳モデル"
+            )
+            progress.update(
+                percent=34,
+                stage="model_ready",
+                message="翻訳モデルの確認が完了しました",
+                detail=display_name,
+            )
 
         # Port availability checks (127.0.0.1 fixed)
+        port_detail = (
+            f"アプリポート {backend_port}"
+            if ui_only_setup_mode
+            else f"推論ポート {llama_port} / アプリポート {backend_port}"
+        )
+        progress.update(
+            percent=38,
+            stage="check_ports",
+            message="ローカルポートを確認しています...",
+            detail=port_detail,
+        )
         if _is_port_in_use(backend_port):
-            _show_error(
+            return _fail_and_show(
                 "ポート競合エラー",
                 f"アプリ用ポート {LOOPBACK_HOST}:{backend_port} は既に他のプロセスが使用中です。",
-                no_browser=args.no_browser,
             )
-            return 1
         if not ui_only_setup_mode and _is_port_in_use(llama_port):
-            _show_error(
+            return _fail_and_show(
                 "ポート競合エラー",
                 f"推論サーバー用ポート {LOOPBACK_HOST}:{llama_port} は既に他のプロセスが使用中です。",
-                no_browser=args.no_browser,
             )
-            return 1
 
         srv_mgr = LlamaServerProcessManager(
             config=cfg,
@@ -551,16 +670,15 @@ def _run_launcher(args: argparse.Namespace) -> int:
             project_root=APP_ROOT,
         )
         vulkan_exe, cpu_exe = srv_mgr._resolve_server_executables()
+        launched_mode = "setup"
 
         # Start llama-server (Vulkan -> CPU fallback) when an active usable model exists
         if not ui_only_setup_mode and active_reg is not None:
             if vulkan_exe is None and cpu_exe is None:
-                _show_error(
+                return _fail_and_show(
                     "推論バイナリ不足",
                     "llama-server.exe (Vulkan / CPU) が見つかりませんでした。",
-                    no_browser=args.no_browser,
                 )
-                return 1
 
             llama_out = logs_dir / "llama-server.out.log"
             llama_err = logs_dir / "llama-server.err.log"
@@ -578,6 +696,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     use_cpu=False,
                 )
                 logger.info("llama-server (Vulkan) を起動します: %s", vulkan_exe)
+                progress.update(
+                    percent=42,
+                    stage="starting_llama",
+                    message="推論サーバー (Vulkan GPU) を起動しています...",
+                    detail=f"{display_name} の起動を開始しています",
+                )
                 llama_proc = _spawn_hidden_server(
                     [str(vulkan_exe), *v_args],
                     cwd=vulkan_exe.parent,
@@ -586,8 +710,33 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     err_log=llama_err,
                     job_obj=job_obj,
                 )
+                vulkan_loading = {"seen": False}
+
+                def _on_vulkan_tick(elapsed_sec: float, status_code: int | None) -> None:
+                    if status_code == 503:
+                        vulkan_loading["seen"] = True
+                    pct = min(68, 44 + int(elapsed_sec * 2.2))
+                    if vulkan_loading["seen"]:
+                        progress.update(
+                            percent=pct,
+                            stage="loading_model",
+                            message="モデルを読み込んでいます...",
+                            detail=f"{display_name} を読み込み中... ({elapsed_sec:.0f}秒経過)",
+                        )
+                    else:
+                        progress.update(
+                            percent=pct,
+                            stage="starting_llama",
+                            message="推論サーバー (Vulkan GPU) を起動しています...",
+                            detail=f"{display_name} を準備中... ({elapsed_sec:.0f}秒経過)",
+                        )
+
                 ready, exited, code, err_tail = _wait_for_http_or_exit(
-                    llama_proc, llama_health_url, timeout_sec=45.0, err_log_path=llama_err
+                    llama_proc,
+                    llama_health_url,
+                    timeout_sec=45.0,
+                    err_log_path=llama_err,
+                    on_tick=_on_vulkan_tick,
                 )
                 if ready:
                     launched_exe = vulkan_exe
@@ -596,15 +745,20 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     logger.warning("Vulkan 推論サーバー起動失敗 (exited=%s, code=%s)。CPU へフォールバックします。\n%s", exited, code, err_tail)
                     _stop_process_gracefully(llama_proc, "llama-server (Vulkan)")
                     llama_proc = None
+                    if cpu_exe is not None:
+                        progress.update(
+                            percent=48,
+                            stage="starting_llama_cpu",
+                            message="CPU モードへ切り替えて再起動しています...",
+                            detail="GPU 起動に非対応のため CPU 版推論サーバーを使用します",
+                        )
 
             if llama_proc is None:
                 if cpu_exe is None:
-                    _show_error(
+                    return _fail_and_show(
                         "推論サーバー起動エラー",
                         f"Vulkan 推論サーバーを起動できず、CPU バイナリも見つかりませんでした。\n\nログ: {llama_err}",
-                        no_browser=args.no_browser,
                     )
-                    return 1
                 c_args = build_llama_server_launch_args(
                     model_path=model_path,
                     catalog_model=active_cat,
@@ -613,6 +767,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     use_cpu=True,
                 )
                 logger.info("llama-server (CPU) を起動します: %s", cpu_exe)
+                progress.update(
+                    percent=50,
+                    stage="starting_llama_cpu",
+                    message="推論サーバー (CPU 専用) を起動しています...",
+                    detail=f"{display_name} の起動を開始しています",
+                )
                 llama_proc = _spawn_hidden_server(
                     [str(cpu_exe), *c_args],
                     cwd=cpu_exe.parent,
@@ -621,19 +781,50 @@ def _run_launcher(args: argparse.Namespace) -> int:
                     err_log=llama_err,
                     job_obj=job_obj,
                 )
+                cpu_loading = {"seen": False}
+
+                def _on_cpu_tick(elapsed_sec: float, status_code: int | None) -> None:
+                    if status_code == 503:
+                        cpu_loading["seen"] = True
+                    pct = min(68, 52 + int(elapsed_sec * 1.5))
+                    if cpu_loading["seen"]:
+                        progress.update(
+                            percent=pct,
+                            stage="loading_model",
+                            message="モデルを読み込んでいます...",
+                            detail=f"{display_name} (CPU) を読み込み中... ({elapsed_sec:.0f}秒経過)",
+                        )
+                    else:
+                        progress.update(
+                            percent=pct,
+                            stage="starting_llama_cpu",
+                            message="推論サーバー (CPU 専用) を起動しています...",
+                            detail=f"{display_name} を準備中... ({elapsed_sec:.0f}秒経過)",
+                        )
+
                 ready, exited, code, err_tail = _wait_for_http_or_exit(
-                    llama_proc, llama_health_url, timeout_sec=60.0, err_log_path=llama_err
+                    llama_proc,
+                    llama_health_url,
+                    timeout_sec=60.0,
+                    err_log_path=llama_err,
+                    on_tick=_on_cpu_tick,
                 )
                 if not ready:
-                    _show_error(
+                    return _fail_and_show(
                         "推論サーバー起動エラー",
                         f"CPU 推論サーバーが起動しませんでした (exited={exited}, code={code})。\n\n"
                         f"ログ末尾:\n{err_tail}\n\n詳細: {llama_err}",
-                        no_browser=args.no_browser,
                     )
-                    return 1
                 launched_exe = cpu_exe
                 launched_mode = "cpu"
+
+            mode_label = "CPU専用" if launched_mode == "cpu" else "Vulkan GPU"
+            progress.update(
+                percent=72,
+                stage="llama_ready",
+                message="推論サーバー・モデルの準備が完了しました",
+                detail=f"{display_name} ({mode_label})",
+            )
 
             if launched_exe is not None:
                 alias = (
@@ -681,6 +872,12 @@ def _run_launcher(args: argparse.Namespace) -> int:
         backend_err = logs_dir / "backend.err.log"
         py_exe = _python_console_executable()
         logger.info("バックエンドを起動します (%s): %s", app_url, py_exe)
+        progress.update(
+            percent=76,
+            stage="starting_backend",
+            message="バックエンドサーバーを起動しています...",
+            detail=f"FastAPI サーバーを起動中 (ポート {backend_port})",
+        )
         backend_proc = _spawn_hidden_server(
             [str(py_exe), "-B", "-m", "pb_launcher._backend_runner", "--port", str(backend_port)],
             cwd=APP_ROOT,
@@ -691,21 +888,36 @@ def _run_launcher(args: argparse.Namespace) -> int:
             use_stdin_pipe=True,
         )
 
+        def _on_backend_tick(elapsed_sec: float, _status_code: int | None) -> None:
+            pct = min(92, 78 + int(elapsed_sec * 3.0))
+            progress.update(
+                percent=pct,
+                stage="waiting_backend",
+                message="バックエンドを起動しています...",
+                detail=f"Web UI とデータベースを初期化中... ({elapsed_sec:.0f}秒経過)",
+            )
+
         ready, exited, code, err_tail = _wait_for_http_or_exit(
-            backend_proc, session_health_url, timeout_sec=45.0, err_log_path=backend_err
+            backend_proc,
+            session_health_url,
+            timeout_sec=45.0,
+            err_log_path=backend_err,
+            on_tick=_on_backend_tick,
         )
         if not ready:
-            _show_error(
+            return _fail_and_show(
                 "バックエンド起動エラー",
                 f"バックエンドサーバーが起動しませんでした (exited={exited}, code={code})。\n\n"
                 f"ログ末尾:\n{err_tail}\n\n詳細: {backend_err}",
-                no_browser=args.no_browser,
             )
-            return 1
 
         logger.info("バックエンド準備完了: %s", app_url)
 
         if args.no_browser:
+            progress.complete(
+                message="起動が完了しました (NoBrowser)",
+                detail=f"{display_name} ({launched_mode})",
+            )
             print(f"READY_BACKEND_URL={app_url}", flush=True)
             print(f"READY_LLAMA_URL=http://{LOOPBACK_HOST}:{llama_port}", flush=True)
             try:
@@ -715,9 +927,31 @@ def _run_launcher(args: argparse.Namespace) -> int:
                 pass
             return 0
 
+        progress.update(
+            percent=95,
+            stage="opening_window",
+            message="アプリ画面を開いています...",
+            detail="専用ブラウザウィンドウを起動しています",
+        )
+
+        def _on_first_window_launched() -> None:
+            progress.complete(
+                message="起動が完了しました！",
+                detail=f"{display_name} ({launched_mode})",
+            )
+            time.sleep(0.4)
+            progress.close_window()
+
         # Open Edge app window and guard against closing while jobs are unfinished
+        first_window = True
         while True:
-            _wait_app_window_close(app_url, edge_profile_dir, backend_proc)
+            _wait_app_window_close(
+                app_url,
+                edge_profile_dir,
+                backend_proc,
+                on_window_launched=_on_first_window_launched if first_window else None,
+            )
+            first_window = False
             if backend_proc.poll() is not None:
                 break
             job_rc, job_msg = _check_unfinished_jobs(runtime_dir)
@@ -736,6 +970,11 @@ def _run_launcher(args: argparse.Namespace) -> int:
         return 0
 
     finally:
+        exc_val = sys.exc_info()[1]
+        if exc_val is not None and progress.last_status == "starting":
+            progress.fail("PaperBridge Local 起動エラー", str(exc_val))
+        else:
+            progress.close_window()
         logger.info("終了処理を開始します...")
         _stop_process_gracefully(backend_proc, "backend (uvicorn)", timeout_sec=6.0)
         _stop_process_gracefully(llama_proc, "llama-server", timeout_sec=6.0)
