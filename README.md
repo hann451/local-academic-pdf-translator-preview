@@ -8,7 +8,8 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 * **Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約32秒）: [MP4](docs/assets/paperbridge-windows-setup.mp4)
 * **Linux導入編**（GitHubからZIP取得〜展開〜起動、約34秒）: [MP4](docs/assets/paperbridge-linux-setup.mp4)
-* **Linux紹介編（実機操作）**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）: [MP4](docs/assets/paperbridge-linux-demo.mp4)
+* **Linux紹介編（実機操作）**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約78秒）: [MP4](docs/assets/paperbridge-linux-demo.mp4)
+* **Linux機能紹介編**（アップデート通知・用語集・モデル切替・ページ指定、約46秒）: [MP4](docs/assets/paperbridge-linux-features.mp4)
 
 <details>
 <summary>📱 スマホで見る方はこちら（GIF版・このページでそのまま再生）</summary>
@@ -24,6 +25,10 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 **Linux紹介編（実機操作）**
 
 ![Linux紹介編（実機操作）](docs/assets/paperbridge-linux-demo.gif)
+
+**Linux機能紹介編**
+
+![Linux機能紹介編](docs/assets/paperbridge-linux-features.gif)
 
 </details>
 
