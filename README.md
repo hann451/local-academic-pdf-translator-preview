@@ -6,7 +6,7 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 ## 動画で見る
 
-* **Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約52秒）: [MP4](docs/assets/paperbridge-windows-setup.mp4)
+* **Windows導入編**（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約32秒）: [MP4](docs/assets/paperbridge-windows-setup.mp4)
 * **Linux導入編**（GitHubからZIP取得〜展開〜起動、約34秒）: [MP4](docs/assets/paperbridge-linux-setup.mp4)
 * **Linux紹介編（実機操作）**（CC BY公開論文 Ogawa & Munetomo, Sensors 2020 の実翻訳、約59秒）: [MP4](docs/assets/paperbridge-linux-demo.mp4)
 
@@ -80,7 +80,7 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 起動できない場合は **`起動診断用コンソール.bat`** を使用してください。ログを提出する際はユーザー名・ファイルパス等を確認してマスキングし、認証トークンや個人PDFを公開Issueへ投稿しないでください。
 
 詳細は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
-Windows版の動画: [導入編（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約49秒）](docs/assets/paperbridge-windows-setup.mp4)
+Windows版の動画: [導入編（GitHubからZIP取得〜展開〜インストーラー実行〜完了、約32秒）](docs/assets/paperbridge-windows-setup.mp4)
 
 ### Linux / macOS での導入
 
