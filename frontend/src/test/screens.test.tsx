@@ -788,12 +788,23 @@ describe("Screen 3: 13-Stage Progress, Cancel Distinction, Manual Edit & Retypes
     expect(screen.getByTestId("inspector-model-translation")).toHaveTextContent(
       "100ステップにおいて {v1} が与えられたとする [1, 2]。"
     );
-    expect(screen.getByTestId("manual-validation-errors")).toHaveTextContent(
-      "PLACEHOLDER_MISSING"
+    const validationErrors = screen.getByTestId("manual-validation-errors");
+    expect(validationErrors).toHaveTextContent(
+      "数式・保護プレースホルダ {v1} が欠落しています。"
     );
-    expect(screen.getByTestId("manual-validation-warnings")).toHaveTextContent(
-      "CITATION_REF_MISSING"
+    expect(validationErrors).not.toHaveTextContent("PLACEHOLDER_MISSING");
+    expect(
+      validationErrors.querySelector('li[data-code="PLACEHOLDER_MISSING"]')
+    ).toBeInTheDocument();
+
+    const validationWarnings = screen.getByTestId("manual-validation-warnings");
+    expect(validationWarnings).toHaveTextContent(
+      "引用番号 [1, 2] が訳文に見当たりません。"
     );
+    expect(validationWarnings).not.toHaveTextContent("CITATION_REF_MISSING");
+    expect(
+      validationWarnings.querySelector('li[data-code="CITATION_REF_MISSING"]')
+    ).toBeInTheDocument();
 
     // 4. Attempt to jump to issue on Page 2 while dirty -> unsaved warning appears
     fireEvent.click(screen.getByTestId("jump-to-issue-iss-page2"));
@@ -1092,6 +1103,55 @@ describe("Screen 3: 13-Stage Progress, Cancel Distinction, Manual Edit & Retypes
       "attention_math.ja.pdf",
       { chooseLocation: false }
     );
+  });
+
+  it("hides live validation errors on unedited empty blocks and shows message without code when cleared after editing", () => {
+    const emptyBlock: Block = {
+      ...SAMPLE_BLOCKS[0],
+      id: "doc-abc123456789:page-1:block-empty",
+      translation_text: null,
+      manual_translation_text: null,
+      status: "pending",
+    };
+
+    render(
+      <Screen3ProgressReview
+        document={SAMPLE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{ ...sampleJob, state: "completed", cancel_requested: false }}
+        blocks={[emptyBlock]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn()}
+        onResumeJob={vi.fn()}
+        onSaveManualEdit={vi.fn()}
+        onRetranslateBlock={vi.fn()}
+        onRetypesetJob={vi.fn()}
+        onDownloadArtifact={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByTestId("manual-validation-errors")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("manual-validation-warnings")).not.toBeInTheDocument();
+    expect(screen.getByTestId("save-manual-edit-btn")).toBeDisabled();
+
+    const textarea = screen.getByTestId("manual-translation-textarea");
+    fireEvent.change(textarea, { target: { value: "仮の手動訳文" } });
+    fireEvent.change(textarea, { target: { value: "" } });
+
+    const errorsBox = screen.getByTestId("manual-validation-errors");
+    expect(errorsBox).toHaveTextContent("訳文が空です");
+    expect(errorsBox).not.toHaveTextContent("EMPTY_TRANSLATION");
+    expect(
+      errorsBox.querySelector('li[data-code="EMPTY_TRANSLATION"]')
+    ).toBeInTheDocument();
   });
 });
 

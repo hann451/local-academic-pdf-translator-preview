@@ -409,9 +409,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
   };
 
   const liveValidation = useMemo(() => {
-    if (!selectedBlock) return { errors: [], warnings: [] };
+    if (!selectedBlock || !isDirty) return { errors: [], warnings: [] };
     return validateManualEditClientSide(selectedBlock, draftManualText);
-  }, [selectedBlock, draftManualText]);
+  }, [selectedBlock, isDirty, draftManualText]);
 
   const handleSaveManual = async () => {
     if (!selectedBlock || saveManualLockRef.current || isSavingBlock) return;
@@ -1623,8 +1623,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   <strong>保存前検査エラー ({liveValidation.errors.length}件):</strong>
                   <ul style={{ margin: "var(--space-1) 0 0 18px", padding: 0 }}>
                     {liveValidation.errors.map((e, idx) => (
-                      <li key={idx}>
-                        <code>{e.code}</code>: {e.message}
+                      <li key={idx} data-code={e.code}>
+                        {e.message}
                       </li>
                     ))}
                   </ul>
@@ -1640,8 +1640,8 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                   <strong>保存前検査警告 ({liveValidation.warnings.length}件):</strong>
                   <ul style={{ margin: "var(--space-1) 0 0 18px", padding: 0 }}>
                     {liveValidation.warnings.map((w, idx) => (
-                      <li key={idx}>
-                        <code>{w.code}</code>: {w.message}
+                      <li key={idx} data-code={w.code}>
+                        {w.message}
                       </li>
                     ))}
                   </ul>
