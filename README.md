@@ -57,6 +57,7 @@ Windows 環境では自動セットアップによる導入を推奨していま
 * 起動できない場合は **`起動診断用コンソール.bat`** を使用してください。ログを提出する際はユーザー名・ファイルパス等を確認してマスキングし、認証トークンや個人PDFを公開Issueへ投稿しないでください。
 
 詳細は [Windowsセットアップガイド](docs/SETUP_WINDOWS.md) を参照してください。
+Windows版の動画: [導入編（ZIP展開〜インストーラー実行〜完了、約59秒）](docs/assets/paperbridge-windows-setup.mp4)
 
 ### Linux / macOS での導入
 
