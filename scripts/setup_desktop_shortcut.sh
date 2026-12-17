@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # PaperBridge Local — create a Linux desktop shortcut (.desktop file).
-# macOS is not supported by this script; start the app via 起動する.sh.
+# macOS is not supported by this script; start the app via Linux・macOS用/起動する.sh.
 set -euo pipefail
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "このスクリプトは Linux 専用です。macOS では 起動する.sh から起動してください。" >&2
+  echo "このスクリプトは Linux 専用です。macOS では Linux・macOS用/起動する.sh から起動してください。" >&2
   exit 1
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-LAUNCHER="${PROJECT_ROOT}/起動する.sh"
+LAUNCHER="${PROJECT_ROOT}/Linux・macOS用/起動する.sh"
 chmod +x "${LAUNCHER}" 2>/dev/null || true
 
 DESKTOP_DIR=""

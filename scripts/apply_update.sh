@@ -229,6 +229,10 @@ def is_protected_relative_path(rel_path: str) -> bool:
         if sub2 in PROTECTED_NESTED_DIRS:
             return True
     leaf = parts[-1].lower()
+    if len(parts) == 1 and leaf.startswith("paperbridgelocal-setup-") and (
+        leaf.endswith("-win-x64.exe") or leaf.endswith("-win-x64.exe.sha256")
+    ):
+        return True
     if leaf in PROTECTED_ENV_EXACT:
         return True
     if leaf.startswith(".env.") and leaf != ".env.example":
@@ -414,6 +418,24 @@ PYEOF
       echo "frontend rebuild failed (continuing)"
     fi
   fi
+fi
+
+# ------------------------------------------- entry-point migration (2026-12) --
+# Linux/macOS entry points moved into "Linux・macOS用/". Remove stale root
+# copies left by ZIP updates and repoint .desktop shortcuts (git updates
+# delete the old files, which would otherwise break existing shortcuts).
+if [ -f "${PROJECT_ROOT}/Linux・macOS用/起動する.sh" ]; then
+  for _old in "起動する.sh" "初回セットアップ.sh" "CPUモードで起動.sh" \
+      "デスクトップにショートカットを作成.sh" "起動する.command" "初回セットアップ.command"; do
+    rm -f "${PROJECT_ROOT}/${_old}"
+  done
+  for _desk in "${HOME}/Desktop"/*.desktop \
+      "${HOME}/.local/share/applications/paperbridge-local.desktop"; do
+    [ -f "${_desk}" ] || continue
+    if grep -q "Exec=\"${PROJECT_ROOT}/起動する.sh\"" "${_desk}" 2>/dev/null; then
+      sed -i.bak "s|Exec=\"${PROJECT_ROOT}/起動する.sh\"|Exec=\"${PROJECT_ROOT}/Linux・macOS用/起動する.sh\"|" "${_desk}" && rm -f "${_desk}.bak"
+    fi
+  done
 fi
 
 # ------------------------------------------------------------- relaunch -----

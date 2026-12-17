@@ -7,5 +7,5 @@ while [ -L "${SRC}" ]; do
   SRC="$(readlink "${SRC}")"
   [[ "${SRC}" != /* ]] && SRC="${DIR}/${SRC}"
 done
-ROOT_DIR="$(cd -P "$(dirname "${SRC}")" && pwd)"
+ROOT_DIR="$(cd -P "$(dirname "${SRC}")/.." && pwd)"
 exec bash "${ROOT_DIR}/scripts/launcher.sh" --cpu "$@"

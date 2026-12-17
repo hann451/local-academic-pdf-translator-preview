@@ -311,7 +311,7 @@ if [ "${PLATFORM}" = "darwin" ]; then
   # attribute; clear it from the double-click entry points and scripts so
   # the first Finder launch is not blocked by Gatekeeper.
   xattr -dr com.apple.quarantine \
-    "${PROJECT_ROOT}"/*.command "${PROJECT_ROOT}"/*.sh "${SCRIPT_DIR}"/*.sh \
+    "${PROJECT_ROOT}/Linux・macOS用"/*.command "${PROJECT_ROOT}/Linux・macOS用"/*.sh "${SCRIPT_DIR}"/*.sh \
     2>/dev/null || true
 fi
 
@@ -343,4 +343,4 @@ case "${FONT_JSON}" in
     ;;
 esac
 
-log "セットアップが完了しました。起動は ./起動する.sh （または scripts/launcher.sh）です。"
+log "セットアップが完了しました。起動は ./Linux・macOS用/起動する.sh （または scripts/launcher.sh）です。"

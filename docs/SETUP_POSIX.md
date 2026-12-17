@@ -15,12 +15,12 @@
 
 1. このリポジトリの ZIP をダウンロードして展開し、フォルダーを開きます。
 2. 初回セットアップを実行します。
-   - **macOS**: `初回セットアップ.command` をダブルクリックします（初回のみ「開発元を確認できません」と出たら、右クリック→「開く」を選ぶか、システム設定→プライバシーとセキュリティで「このまま開く」を許可してください）。
-   - **Linux / ターミナル操作**: フォルダーでターミナルを開き `./初回セットアップ.sh` を実行します。
+   - **macOS**: `Linux・macOS用/初回セットアップ.command` をダブルクリックします（初回のみ「開発元を確認できません」と出たら、右クリック→「開く」を選ぶか、システム設定→プライバシーとセキュリティで「このまま開く」を許可してください）。
+   - **Linux / ターミナル操作**: フォルダーでターミナルを開き `./Linux・macOS用/初回セットアップ.sh` を実行します。
    - ツール一式と翻訳モデル（約 0.6 GB）が自動で入ります。途中でモデルのライセンス確認が出たら、内容を確認して `y` を入力してください（10〜20 分ほどかかります。画面が止まって見えてもダウンロード中です）。
 3. 起動します。
-   - **macOS**: `起動する.command` をダブルクリックします。
-   - **Linux / ターミナル操作**: `./起動する.sh` を実行します。
+   - **macOS**: `Linux・macOS用/起動する.command` をダブルクリックします。
+   - **Linux / ターミナル操作**: `./Linux・macOS用/起動する.sh` を実行します。
    - ブラウザーで `http://127.0.0.1:8080` が自動で開きます。
 4. 終了するときは、起動したターミナルの画面で `Ctrl+C` を押します。**使用中はターミナルのウィンドウを閉じないでください**（閉じるとアプリも終了します）。
 
@@ -83,37 +83,37 @@ cd local-academic-pdf-translator-preview-main
 ```
 
 > [!TIP]
-> ZIP の展開ツールによっては `.sh` ファイルの実行権限（`+x`）が落ちていることがあります。`./初回セットアップ.sh` で `Permission denied` が出る場合は、実行権限を付与するか `bash` 経由で実行してください。
+> ZIP の展開ツールによっては `.sh` ファイルの実行権限（`+x`）が落ちていることがあります。`./Linux・macOS用/初回セットアップ.sh` で `Permission denied` が出る場合は、実行権限を付与するか `bash` 経由で実行してください。
 >
 > ```bash
-> chmod +x 初回セットアップ.sh 起動する.sh CPUモードで起動.sh デスクトップにショートカットを作成.sh
+> chmod +x Linux・macOS用/*.sh
 > ```
 
-### 2.2 `./初回セットアップ.sh` の実行とオプション
+### 2.2 `./Linux・macOS用/初回セットアップ.sh` の実行とオプション
 
-プロジェクトルートで `./初回セットアップ.sh`（内部で `scripts/setup_wizard.sh` を呼び出します）を実行します。
+プロジェクトルートで `./Linux・macOS用/初回セットアップ.sh`（内部で `scripts/setup_wizard.sh` を呼び出します）を実行します。
 
 ```bash
-./初回セットアップ.sh
+./Linux・macOS用/初回セットアップ.sh
 ```
 
 既定では、必要なツール群の取得・ビルド後に、軽量な **PLaMo 3 Translate 0.8B（約 0.57 GB）** のダウンロード確認へ進みます。高精度な `2b` モデルを最初から入れたい場合や、モデル導入を後回しにしたい場合はオプションを指定します。
 
 ```bash
 # 例1: 2B モデル（約 1.81 GB）を選択して導入する
-./初回セットアップ.sh --model 2b
+./Linux・macOS用/初回セットアップ.sh --model 2b
 
 # 例2: ライセンス条文を確認済みで、非対話的に 2B モデルを導入する
-./初回セットアップ.sh --model 2b --accept-license
+./Linux・macOS用/初回セットアップ.sh --model 2b --accept-license
 
 # 例3: ツールとフロントエンドのみ構築し、モデル導入はスキップする
-./初回セットアップ.sh --skip-model
+./Linux・macOS用/初回セットアップ.sh --skip-model
 
 # 例4: 導入済みツールやフロントエンドを強制的に再取得・再構築する
-./初回セットアップ.sh --force-tools
+./Linux・macOS用/初回セットアップ.sh --force-tools
 ```
 
-**利用可能なオプション（`./初回セットアップ.sh` / `scripts/setup_wizard.sh`）**
+**利用可能なオプション（`./Linux・macOS用/初回セットアップ.sh` / `scripts/setup_wizard.sh`）**
 
 | オプション | 既定値 | 意味 |
 |---|---|---|
@@ -153,7 +153,7 @@ cd local-academic-pdf-translator-preview-main
 
 ## 3. 自動取得されるツールと配置場所（システム環境を変更しない設計）
 
-`./初回セットアップ.sh` は、次の固定バージョンツールをすべてプロジェクトディレクトリ内へ分離配置します。**システム全体の Python・Node.js・`/usr/local`・シェル設定ファイル（`~/.bashrc` / `~/.zshrc`）・`PATH` は一切変更しません。**
+`./Linux・macOS用/初回セットアップ.sh` は、次の固定バージョンツールをすべてプロジェクトディレクトリ内へ分離配置します。**システム全体の Python・Node.js・`/usr/local`・シェル設定ファイル（`~/.bashrc` / `~/.zshrc`）・`PATH` は一切変更しません。**
 
 | ツール | 固定バージョン | 配置場所（プロジェクトルート基準） | 備考 |
 |---|---|---|---|
@@ -183,25 +183,25 @@ cd local-academic-pdf-translator-preview-main
 
 | ファイル | 呼び出し先 | 用途 |
 |---|---|---|
-| `初回セットアップ.sh` | `scripts/setup_wizard.sh` | 実行環境・フロントエンド・`llama.cpp`・翻訳モデルの初回導入 |
-| `起動する.sh` | `scripts/launcher.sh` | 通常起動（GPU 版優先。`llama-server` とバックエンドを起動し、ブラウザーを開く） |
-| `CPUモードで起動.sh` | `scripts/launcher.sh --cpu` | GPU を使わず CPU モード（`-ngl 0`）で起動 |
-| `デスクトップにショートカットを作成.sh` | `scripts/setup_desktop_shortcut.sh` | Linux デスクトップおよびアプリメニュー用の `.desktop` ファイルを作成（Linux 専用） |
+| `Linux・macOS用/初回セットアップ.sh` | `scripts/setup_wizard.sh` | 実行環境・フロントエンド・`llama.cpp`・翻訳モデルの初回導入 |
+| `Linux・macOS用/起動する.sh` | `scripts/launcher.sh` | 通常起動（GPU 版優先。`llama-server` とバックエンドを起動し、ブラウザーを開く） |
+| `Linux・macOS用/CPUモードで起動.sh` | `scripts/launcher.sh --cpu` | GPU を使わず CPU モード（`-ngl 0`）で起動 |
+| `Linux・macOS用/デスクトップにショートカットを作成.sh` | `scripts/setup_desktop_shortcut.sh` | Linux デスクトップおよびアプリメニュー用の `.desktop` ファイルを作成（Linux 専用） |
 
 ### 4.1 起動手順とオプション
 
 通常起動は次のコマンドを実行します。
 
 ```bash
-./起動する.sh
+./Linux・macOS用/起動する.sh
 ```
 
 GPU が利用できない環境や GPU 起動に不具合がある場合は、CPU モードで起動します。
 
 ```bash
-./CPUモードで起動.sh
+./Linux・macOS用/CPUモードで起動.sh
 # または以下でも同等
-./起動する.sh --cpu
+./Linux・macOS用/起動する.sh --cpu
 ```
 
 **起動時の動作と仕様**
@@ -210,22 +210,22 @@ GPU が利用できない環境や GPU 起動に不具合がある場合は、CP
 2. **`llama-server` の起動:**
    - すでに `http://127.0.0.1:8000/health`（または `--llama-port` で指定したポート）で応答する `llama-server` が稼働中の場合は、それをそのまま再利用します。
    - Linux の通常起動では Vulkan GPU 版を先に起動し、失敗した場合は CPU 専用版（`-ngl 0`）へ自動でフォールバックして再試行します。
-   - macOS は GPU/Metal 対応の単一バイナリを使用するため、GPU 起動で問題が生じた場合は `./CPUモードで起動.sh`（または `./起動する.sh --cpu`）を明示指定して `-ngl 0` で起動してください。
+   - macOS は GPU/Metal 対応の単一バイナリを使用するため、GPU 起動で問題が生じた場合は `./Linux・macOS用/CPUモードで起動.sh`（または `./Linux・macOS用/起動する.sh --cpu`）を明示指定して `-ngl 0` で起動してください。
 3. **バックエンド起動とブラウザー表示:**
    - FastAPI（`uvicorn`）が `http://127.0.0.1:8080/` で待ち受けを開始すると、macOS では `open`、Linux では `xdg-open` を使って既定のブラウザーで **`http://127.0.0.1:8080/`** を自動で開きます。
 
-**`./起動する.sh` / `scripts/launcher.sh` のオプション**
+**`./Linux・macOS用/起動する.sh` / `scripts/launcher.sh` のオプション**
 
 | オプション | 既定値 | 説明 |
 |---|---|---|
-| `--cpu` | 無効 | GPU オフロードを無効化（`-ngl 0`）し、CPU モードで `llama-server` を起動します（`./CPUモードで起動.sh` と同等）。 |
+| `--cpu` | 無効 | GPU オフロードを無効化（`-ngl 0`）し、CPU モードで `llama-server` を起動します（`./Linux・macOS用/CPUモードで起動.sh` と同等）。 |
 | `--no-browser` | 無効 | 起動完了後にブラウザーを自動で開きません。SSH 接続先・ヘッドレス環境や、手動で URL を開きたい場合に使います。 |
 | `--port <ポート番号>` | `8080`（または `PAPERBRIDGE_PORT`） | バックエンド（UI / API）の待受ポートを指定します。**注:** ブラウザー操作は `allowed_origins` 制約により原則 `8080` のまま利用してください（第 9 節参照）。 |
 | `--llama-port <ポート番号>` | `8000` | `llama-server` の待受ポートを指定します。バックエンドの `PAPERBRIDGE_LLAMA_BASE_URL` にも同じポートが自動で渡されます。 |
 
 ```bash
 # 例: ブラウザーを開かずに CPU モードで起動する
-./起動する.sh --cpu --no-browser
+./Linux・macOS用/起動する.sh --cpu --no-browser
 ```
 
 ### 4.2 終了方法
@@ -242,17 +242,17 @@ GPU が利用できない環境や GPU 起動に不具合がある場合は、CP
 Linux デスクトップ環境では、ランチャーをアイコンやアプリメニューから起動できるように `.desktop` エントリを作成できます。
 
 ```bash
-./デスクトップにショートカットを作成.sh
+./Linux・macOS用/デスクトップにショートカットを作成.sh
 ```
 
-このスクリプト（`scripts/setup_desktop_shortcut.sh`）は `起動する.sh` に実行権限を付与したうえで、以下の 2 か所に `.desktop` ファイルを作成します。
+このスクリプト（`scripts/setup_desktop_shortcut.sh`）は `Linux・macOS用/起動する.sh` に実行権限を付与したうえで、以下の 2 か所に `.desktop` ファイルを作成します。
 
 - `${XDG_DESKTOP_DIR:-$HOME/Desktop}/PaperBridge Local.desktop`
 - `~/.local/share/applications/paperbridge-local.desktop`
 
 **利用上の注意**
 
-- **Linux 専用です。** macOS で実行すると案内メッセージを表示して終了します（macOS ではターミナルから `./起動する.sh` を実行してください）。
+- **Linux 専用です。** macOS で実行すると案内メッセージを表示して終了します（macOS ではターミナルから `./Linux・macOS用/起動する.sh` を実行してください）。
 - 生成される `.desktop` ファイルは `Terminal=true` で起動するため、起動中は端末ウィンドウが開いたままになります。アプリを終了したいときは、その端末ウィンドウで `Ctrl+C` を押すかウィンドウを閉じてください。
 - GNOME（Ubuntu 標準デスクトップなど）では、デスクトップ上の `.desktop` アイコンを初回実行する前に、アイコンを右クリックして **「起動を許可（Allow Launching）」** を選ぶ必要がある場合があります。
 
@@ -267,8 +267,8 @@ Linux デスクトップ環境では、ランチャーをアイコンやアプ�
 
 ```bash
 export PAPERBRIDGE_RUNTIME_DIR="/path/to/paperbridge-data"
-./初回セットアップ.sh
-./起動する.sh
+./Linux・macOS用/初回セットアップ.sh
+./Linux・macOS用/起動する.sh
 ```
 
 **`~/.paperbridge_local/` 配下の主な構成**
@@ -338,7 +338,7 @@ export PAPERBRIDGE_RUNTIME_DIR="/path/to/paperbridge-data"
 4. `.paperbridge_version.json` に更新後バージョンを記録し、`.runtime_tools/` の `uv` / `Node.js` を使って `uv sync --locked --no-dev` およびフロントエンド再ビルド（`npm run build`）を実行します。
 5. 完了後、`scripts/launcher.sh` でアプリを自動再起動します。
    - 更新ログは `~/.paperbridge_local/logs/updater.log`、再起動ログは `~/.paperbridge_local/logs/relaunch.log` に記録されます。
-   - 万一、環境差（macOS で `setsid` コマンドが無い環境など）により自動再起動が開かなかった場合は、`updater.log` で完了を確認したうえで手動で `./起動する.sh` を実行してください。
+   - 万一、環境差（macOS で `setsid` コマンドが無い環境など）により自動再起動が開かなかった場合は、`updater.log` で完了を確認したうえで手動で `./Linux・macOS用/起動する.sh` を実行してください。
 
 ### 8.2 更新時に保護されるパス
 
@@ -361,7 +361,7 @@ export PAPERBRIDGE_RUNTIME_DIR="/path/to/paperbridge-data"
 |---|---|---|
 | `127.0.0.1:8080` | FastAPI API とビルド済み UI（`frontend/dist`） | `backend/config.py` の `allowed_origins` は既定で `http://127.0.0.1:8080`、`http://localhost:8080`、`http://127.0.0.1:5173`、`http://localhost:5173` のみを許可します。別ポートへ変更してブラウザーから操作すると `POST` / `PUT` / `DELETE` が `403 Invalid origin` で拒否され得るため、原則 `8080` を使用してください。 |
 | `127.0.0.1:5173` | 任意の Vite 開発サーバー（開発時のみ） | 通常利用には不要です。`/api` を `127.0.0.1:8080` にプロキシします。 |
-| `127.0.0.1:8000` | `llama-server` 推論 API（ブラウザー画面ではない） | ポート変更時は `./起動する.sh --llama-port <番号>` を使うか、手動起動時に `PAPERBRIDGE_LLAMA_BASE_URL` と一致させます。 |
+| `127.0.0.1:8000` | `llama-server` 推論 API（ブラウザー画面ではない） | ポート変更時は `./Linux・macOS用/起動する.sh --llama-port <番号>` を使うか、手動起動時に `PAPERBRIDGE_LLAMA_BASE_URL` と一致させます。 |
 
 アプリの既定設定では、API および推論接続先をループバック（`127.0.0.1` / `localhost` / `::1`）に限定し、BabelDOC の大容量アセット自動取得（`PAPERBRIDGE_ALLOW_AUTO_ASSET_DOWNLOAD=false`）およびテレメトリ（`PAPERBRIDGE_TELEMETRY_ENABLED=false`）を無効にしています。
 
@@ -408,7 +408,7 @@ ss -ltnp | grep -E ':(8000|8080|5173)\b'
 lsof -nP -iTCP:8000,8080,5173 -sTCP:LISTEN
 ```
 
-- ポート `8000` で既に起動中の `llama-server` が応答している場合、`./起動する.sh` はそれをそのまま利用します。無関係な別サービスが `8000` を使用している場合は、`./起動する.sh --llama-port 8001` のように別ポートで起動できます。
+- ポート `8000` で既に起動中の `llama-server` が応答している場合、`./Linux・macOS用/起動する.sh` はそれをそのまま利用します。無関係な別サービスが `8000` を使用している場合は、`./Linux・macOS用/起動する.sh --llama-port 8001` のように別ポートで起動できます。
 - ポート `8080` が使用中の場合は、占有しているプロセスの用途を確認したうえで該当サービスを停止してください（無関係なプロセスを確認なしで強制終了しないでください）。
 
 ### 10.2 `llama-server` やバックエンドが起動しない
@@ -423,8 +423,8 @@ tail -n 50 ~/.paperbridge_local/logs/llama-server.err.log
 tail -n 50 ~/.paperbridge_local/logs/backend.err.log
 ```
 
-- **GPU 初期化エラーや Vulkan ドライバ未導入（Linux）:** 通常起動でも CPU 版へのフォールバックを試行しますが、最初から `./CPUモードで起動.sh`（または `./起動する.sh --cpu`）で起動できるか確認してください。
-- **macOS で推論サーバーが落ちる場合:** `./CPUモードで起動.sh`（`-ngl 0`）で CPU 推論に切り替えて確認してください。
+- **GPU 初期化エラーや Vulkan ドライバ未導入（Linux）:** 通常起動でも CPU 版へのフォールバックを試行しますが、最初から `./Linux・macOS用/CPUモードで起動.sh`（または `./Linux・macOS用/起動する.sh --cpu`）で起動できるか確認してください。
+- **macOS で推論サーバーが落ちる場合:** `./Linux・macOS用/CPUモードで起動.sh`（`-ngl 0`）で CPU 推論に切り替えて確認してください。
 - **共有ライブラリ不足（Linux）:** `llama-server.err.log` に `error while loading shared libraries`（例: `libvulkan.so.1`、`libgomp.so.1` など）が出た場合は、CPU モードを利用するか、ディストリビューションのパッケージ管理で不足ライブラリを導入してください。
 - **ログを共有する際の注意:** Issue や問い合わせにログを貼る際は、ユーザー名・ローカルのファイルパス・PDF ファイル名等をマスキングし、認証トークンや個人 PDF を含めないでください。
 
@@ -433,7 +433,7 @@ tail -n 50 ~/.paperbridge_local/logs/backend.err.log
 macOS でブラウザーから ZIP をダウンロードして展開すると、ファイルに `com.apple.quarantine` 拡張属性が付き、Gatekeeper によって「開発元を確認できないため開けません」等の警告や実行ブロックが発生することがあります。
 
 - `scripts/setup_wizard.sh` は、`llama.cpp` 展開時に `tools/llama.cpp/<プラットフォーム別ディレクトリ>` に対して自動で `xattr -dr com.apple.quarantine` を実行し、隔離属性を解除します。
-- 展開直後に `./初回セットアップ.sh` や他のダウンロード済みバイナリ（`.runtime_tools/` 内など）でブロックされる場合は、プロジェクトルートで以下を実行してから再試行してください（Gatekeeper 自体をシステム全体で無効化しないでください）。
+- 展開直後に `./Linux・macOS用/初回セットアップ.sh` や他のダウンロード済みバイナリ（`.runtime_tools/` 内など）でブロックされる場合は、プロジェクトルートで以下を実行してから再試行してください（Gatekeeper 自体をシステム全体で無効化しないでください）。
 
 ```bash
 xattr -dr com.apple.quarantine .
@@ -442,7 +442,7 @@ xattr -dr com.apple.quarantine .
 ### 10.4 プロキシ環境での注意
 
 - **外部取得時のプロキシ:** 初回セットアップ・モデルダウンロード・自己アップデートでは `github.com`・`nodejs.org`・`pypi.org`・`huggingface.co` へ HTTPS 接続します。プロキシ環境では `HTTP_PROXY` / `HTTPS_PROXY` を適切に設定してください。なお、企業プロキシや TLS インスペクションにより証明書検証エラーやドメイン遮断が発生する環境では自動導入できない場合があります（TLS 検証の無効化による回避は推奨しません）。
-- **ローカルループバック通信の保護:** `./起動する.sh`（`scripts/launcher.sh`）は、バックエンドと `llama-server` 間のローカル通信（`127.0.0.1`）がプロキシへ誤転送されないよう、起動時に自動で以下を設定します。
+- **ローカルループバック通信の保護:** `./Linux・macOS用/起動する.sh`（`scripts/launcher.sh`）は、バックエンドと `llama-server` 間のローカル通信（`127.0.0.1`）がプロキシへ誤転送されないよう、起動時に自動で以下を設定します。
   ```bash
   export NO_PROXY="localhost,127.0.0.1,::1"
   export no_proxy="localhost,127.0.0.1,::1"
@@ -452,4 +452,4 @@ xattr -dr com.apple.quarantine .
 ### 10.5 画面は開くが翻訳できない（`interrupted` / モデル不一致）
 
 - **推論サーバー未接続:** UI の表示と `llama-server` の稼働は別です。画面4「用語集管理・システム診断」の「推論サーバ疎通確認」を実行し、接続状態とモデル一致状態を確認してください。接続回復後は画面3の「中断箇所からジョブを再開 (Resume)」で翻訳を再開できます。
-- **モデル不一致（`mismatch`）:** Web UI 上で使用モデルを切り替えただけでは、稼働中の `llama-server` が自動で再起動されない場合があります。画面4のモデル切替操作、または一度 `Ctrl+C` で終了してから `./起動する.sh` で再起動し、選択モデルと稼働中サーバーを一致させてください。
+- **モデル不一致（`mismatch`）:** Web UI 上で使用モデルを切り替えただけでは、稼働中の `llama-server` が自動で再起動されない場合があります。画面4のモデル切替操作、または一度 `Ctrl+C` で終了してから `./Linux・macOS用/起動する.sh` で再起動し、選択モデルと稼働中サーバーを一致させてください。

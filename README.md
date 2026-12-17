@@ -129,9 +129,9 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 Linux（x64 / arm64）と macOS（Apple Silicon / Intel）にも対応しています。導入はターミナルから行います。
 
 1. ZIP を展開（または `git clone`）して、フォルダーに移動します。
-2. **`./初回セットアップ.sh`** を実行します（macOS では `初回セットアップ.command` のダブルクリックでも実行できます。モデル選択は `--model 0.8b|2b|8b`、既定は 0.8B。ライセンス同意は対話プロンプト、または `--accept-license` で行います）。uv・Python 3.13・Node.js・llama.cpp（プラットフォーム別ビルド）と翻訳モデルがプロジェクト内に自動で構築されます。
-3. 起動は **`./起動する.sh`** です（macOS では `起動する.command` のダブルクリックでも可。CPU のみで動かす場合は **`./CPUモードで起動.sh`**）。ブラウザーで `http://127.0.0.1:8080` が開きます。終了はターミナルで `Ctrl+C` です。
-4. Linux では `./デスクトップにショートカットを作成.sh` でデスクトップショートカットも作れます。
+2. **`./Linux・macOS用/初回セットアップ.sh`** を実行します（macOS では `Linux・macOS用/初回セットアップ.command` のダブルクリックでも実行できます。モデル選択は `--model 0.8b|2b|8b`、既定は 0.8B。ライセンス同意は対話プロンプト、または `--accept-license` で行います）。uv・Python 3.13・Node.js・llama.cpp（プラットフォーム別ビルド）と翻訳モデルがプロジェクト内に自動で構築されます。
+3. 起動は **`./Linux・macOS用/起動する.sh`** です（macOS では `Linux・macOS用/起動する.command` のダブルクリックでも可。CPU のみで動かす場合は **`./Linux・macOS用/CPUモードで起動.sh`**）。ブラウザーで `http://127.0.0.1:8080` が開きます。終了はターミナルで `Ctrl+C` です。
+4. Linux では `./Linux・macOS用/デスクトップにショートカットを作成.sh` でデスクトップショートカットも作れます。
 
 データ保存先は `~/.paperbridge_local` です（`PAPERBRIDGE_RUNTIME_DIR` で変更可）。日本語フォントは OS のフォントから自動検出します（Linux では `fonts-noto-cjk` が入っている環境を推奨）。画面4からの自己アップデートも POSIX 版（`scripts/apply_update.sh`）で動作します。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PaperBridge Local — 初回セットアップ (Linux / macOS)
+# PaperBridge Local — デスクトップにショートカットを作成 (Linux)
 set -euo pipefail
 SRC="${BASH_SOURCE[0]}"
 while [ -L "${SRC}" ]; do
@@ -7,5 +7,5 @@ while [ -L "${SRC}" ]; do
   SRC="$(readlink "${SRC}")"
   [[ "${SRC}" != /* ]] && SRC="${DIR}/${SRC}"
 done
-ROOT_DIR="$(cd -P "$(dirname "${SRC}")" && pwd)"
-exec bash "${ROOT_DIR}/scripts/setup_wizard.sh" "$@"
+ROOT_DIR="$(cd -P "$(dirname "${SRC}")/.." && pwd)"
+exec bash "${ROOT_DIR}/scripts/setup_desktop_shortcut.sh" "$@"
