@@ -72,13 +72,57 @@ Utility classes: `.text-prose`, `.text-ui`, `.text-meta`, `.text-mono`.
   `--radius-pill` 999px.
 - Shadows are restricted to three tokens: `--shadow-header`,
   `--shadow-paper` (PDF page), `--shadow-modal`. Cards have **no shadow**.
-  (Focus indicator exception: `.btn-primary:focus-visible` pairs
-  `outline: 3px solid var(--color-focus-ring); outline-offset: 2px;`
-  with `box-shadow: 0 0 0 2px var(--color-surface)` solely as a double-ring
-  focus indicator so the navy focus outline remains legible around Oxford
-  Navy buttons.)
+  (Exceptions: `.btn-primary:focus-visible`, `.btn-danger:focus-visible`,
+  and `.nav-tab-btn.active:focus-visible` pair `outline: 3px solid
+  var(--color-focus-ring); outline-offset: 2px;` with `box-shadow: 0 0 0 2px
+  var(--color-surface)` as a double-ring focus indicator; buttons and nav
+  tabs also use a subtle `inset 0 -2px 0 0` bottom edge that collapses to
+  `inset 0 1px 0 0` on `:active` for desk-press depth; `.form-input` /
+  `select` `:focus-visible` add a soft `0 0 0 3px rgba(30,58,95,0.14)`
+  ring shadow that fades in, with the outline remaining the primary
+  indicator.)
 - No gradients anywhere. No decorative animation on data.
-  `prefers-reduced-motion` disables transitions/animations.
+
+## Motion
+
+Motion tokens live in `:root` (`frontend/src/styles.css`) and keep the
+Scholarly Archival Desk calm and crisp (`transform`/`opacity` only, no
+spring/bounce overshoot, no card stagger, no backdrop blur, no menu
+animation over `200ms`):
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--motion-press-down` | `50ms` | `:active` sink (`translateY(1px)`, icon-only `scale(0.97)`) |
+| `--motion-press-release` | `140ms` | Release return transition (`--ease-out`) |
+| `--motion-fast` | `120ms` | Hover, link underline-offset, select/focus-in, drawer close |
+| `--motion-fast-out` | `80ms` | Input/select focus-out |
+| `--motion-base` | `180ms` | Screen entrance, backdrop fade, drawer open (`--ease-out`) |
+| `--motion-modal` | `200ms` | Modal dialog & toast entrance (`--ease-out`) |
+| `--motion-slow` | `240ms` | Real-value progress bar `scaleX` interpolation |
+| `--ease-out` | `cubic-bezier(0.22, 1, 0.36, 1)` | Entrances, releases, disclosures |
+| `--ease-in-out` | `cubic-bezier(0.45, 0, 0.55, 1)` | Dropzone drag pulse, indeterminate bar |
+
+- **Buttons & selectables**: resting subtle inset bottom edge collapses on
+  `:active` (`50ms` down / `140ms` release) with `translateY(1px)` and no
+  whole-button scaling; `scale(0.97)` is reserved for icon-only controls
+  (`.zoom-step-btn`, `.toast-close-btn`, `.nav-step-num`, checkboxes/radios).
+  Disabled, soft-blocked, and `.btn-success-morph` states stay flat.
+- **Menus, inputs & drawers**: `.form-input` / `select` transition border
+  and focus ring (`120ms` in / `80ms` out); `.details-drawer` rotates its
+  CSS chevron and fades/slides content (`180ms` open / `120ms` close).
+- **Modals & screens**: `.modal-backdrop` (`180ms`) and `.modal-dialog`
+  (`200ms`, `translateY(4px) scale(0.97)` → `1`) animate on entrance with no
+  backdrop blur; `<main key={activeScreen} className="screen-enter">` fades
+  in once per screen change (`180ms`, `translateY(6px)` → `0`, no stagger,
+  no replay on polls).
+- **Progress separation**: determinate job progress (`.progress-bar-fill`)
+  uses real measured `displayPercent` via `transform: scaleX(...)` (`240ms`
+  `--ease-out`); indeterminate waits (`.btn-spinner`, `.loading-spinner`,
+  `.update-progress-fill`) never fabricate percentage progress.
+- **Reduced motion**: `@media (prefers-reduced-motion: reduce)` removes all
+  spatial movement (`transform: none`), disables spinners/pulses, snaps
+  progress/chevron state changes, and keeps `100ms` (`80–120ms`) opacity and
+  color transitions.
 
 ## Components / patterns
 

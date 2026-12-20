@@ -86,6 +86,7 @@ export const LastJobCard: React.FC<LastJobCardProps> = ({
           className="btn btn-primary"
           data-testid="last-job-open-btn"
           disabled={isOpening}
+          aria-busy={isOpening || undefined}
           onClick={onOpen}
         >
           開く

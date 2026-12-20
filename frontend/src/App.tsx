@@ -1983,7 +1983,7 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
       )}
 
       {/* Active Screen Content */}
-      <main>
+      <main key={activeScreen} className="screen-enter">
         {activeScreen === "screen1" && (
           <>
             {lastJobCandidate && !currentJob && !currentDocument && (

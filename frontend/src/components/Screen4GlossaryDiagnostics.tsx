@@ -906,15 +906,7 @@ export const Screen4GlossaryDiagnostics: React.FC<Screen4Props> = ({
                   aria-hidden="true"
                   data-testid="system-update-progress-bar"
                 >
-                  <div
-                    className="update-progress-fill"
-                    style={{
-                      width: `${Math.min(
-                        95,
-                        Math.max(5, Math.round((updateElapsedSeconds / 60) * 90))
-                      )}%`,
-                    }}
-                  />
+                  <div className="update-progress-fill" />
                 </div>
                 <div
                   data-testid="system-update-elapsed"

@@ -812,7 +812,9 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             className={`progress-bar-fill${
               isCompleted ? " is-done" : isPollDisconnected ? " is-stale" : ""
             }`}
-            style={{ width: `${displayPercent}%` }}
+            style={{
+              transform: `scaleX(${Math.max(0, Math.min(100, displayPercent)) / 100})`,
+            }}
           />
         </div>
 
