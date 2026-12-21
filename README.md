@@ -6,12 +6,12 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 **Windows導入編**（GitHubの `<> Code` → `Download ZIP` → 展開 → インストーラー実行〜完了）
 
-![Windows導入編：GitHubからZIP取得〜展開〜インストーラー実行〜完了](docs/assets/paperbridge-windows-setup.gif)
+![Windows導入編：GitHubからZIP取得〜展開〜インストーラー実行〜完了](docs/assets/paperbridge-windows-install.gif)
 
 <details>
-<summary>🎬 高画質の動画（MP4・約32秒）で見る</summary>
+<summary>🎬 高画質の動画（MP4・約18秒）で見る</summary>
 
-[Windows導入編（MP4）を開く](docs/assets/paperbridge-windows-setup.mp4)
+[Windows導入編（MP4）を開く](docs/assets/paperbridge-windows-install.mp4)
 
 </details>
 
@@ -45,14 +45,14 @@ Windows向けの**ローカル完結・数式保護優先の学術論文PDF翻�
 
 </details>
 
-#### 機能紹介編（Windows / Linux 共通。アップデート通知・用語集・モデル切替・ページ指定）
+#### 機能紹介編（Windows / Linux 共通。PDF登録・ページ指定・用語集・進捗・対訳表示）
 
-![機能紹介編](docs/assets/paperbridge-linux-features.gif)
+![機能紹介編](docs/assets/paperbridge-features.gif)
 
 <details>
-<summary>🎬 動画（MP4・約46秒）で見る</summary>
+<summary>🎬 動画（MP4・約20秒）で見る</summary>
 
-[機能紹介編（MP4）を開く](docs/assets/paperbridge-linux-features.mp4)
+[機能紹介編（MP4）を開く](docs/assets/paperbridge-features.mp4)
 
 </details>
 
