@@ -1599,7 +1599,7 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                 color: "var(--color-warning-text)",
               }}
             >
-              <code>[⚠原文保持]</code> フォールバック (Fallback)
+              <code>[原文のまま]</code> 原文のまま (Fallback)
             </span>
           </div>
         </details>
@@ -2506,12 +2506,12 @@ export const Screen2ProtectionEditor: React.FC<Screen2Props> = ({
                     </span>
                     <span
                       className={`badge ${
-                        b.status === "fallback_original" ? "badge-error" : "badge-neutral"
+                        b.status === "fallback_original" ? "badge-warning" : "badge-neutral"
                       }`}
                       data-testid={`block-status-badge-${b.id}`}
                     >
                       {b.status === "fallback_original"
-                        ? `⚠ 原文保持フォールバック${
+                        ? `原文のまま${
                             b.warnings && b.warnings.length > 0
                               ? ` (${b.warnings.join(", ")})`
                               : ""

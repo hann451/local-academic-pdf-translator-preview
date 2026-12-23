@@ -1,5 +1,5 @@
 import { ApiHttpError } from "../api/client";
-import type { Job, JobState } from "../types/api";
+import type { ExecutionProvenance, Job, JobState } from "../types/api";
 
 export const DEFAULT_DOCUMENT_TITLE =
   "PaperBridge Local — 数式保護優先 ローカル学術PDF翻訳";
@@ -13,7 +13,7 @@ export const JOB_STATE_LABEL_JA: Record<JobState, string> = {
   validating: "検証中",
   typesetting: "組版中",
   completed: "完了",
-  completed_with_warnings: "完了（警告あり）",
+  completed_with_warnings: "完了",
   failed: "失敗",
   canceled: "停止済み",
   interrupted: "一時停止中",
@@ -31,7 +31,7 @@ export const STAGE_CODE_LABEL_JA: Record<string, string> = {
   visual_verify: "表示確認",
   layout_metrics: "レイアウト計測",
   completed: "完了",
-  completed_with_warnings: "完了（警告あり）",
+  completed_with_warnings: "完了",
   failed: "失敗",
   canceled: "停止済み",
   interrupted: "一時停止中",
@@ -54,6 +54,71 @@ export function getStageCodeLabelJa(
 ): string | null {
   if (!stageCode) return null;
   return STAGE_CODE_LABEL_JA[stageCode] ?? null;
+}
+
+export const COMPLETION_FALLBACK_PLAIN_MAX_COUNT = 3;
+export const COMPLETION_FALLBACK_NOTE_MIN_RATIO = 0.05;
+export const COMPLETION_FALLBACK_ATTENTION_MIN_RATIO = 0.2;
+
+export type CompletionDisplayTier = "plain" | "note" | "attention";
+
+export interface CompletionDisplay {
+  tier: CompletionDisplayTier;
+  fallbackCount: number;
+  ratio: number;
+}
+
+export type CompletionDisplayJobInput = Pick<Job, "state"> &
+  Partial<Pick<Job, "warning_count" | "total_blocks">> & {
+    execution_provenance?: Pick<
+      ExecutionProvenance,
+      "fallback_original_blocks" | "protected_skip_blocks"
+    > | null;
+  };
+
+/**
+ * Classifies how a completed job's fallback-to-original count should be surfaced
+ * in the UI so minor isolated fallbacks do not look like failures.
+ */
+export function getCompletionDisplay(
+  job: CompletionDisplayJobInput
+): CompletionDisplay {
+  if (job.state !== "completed_with_warnings") {
+    return { tier: "plain", fallbackCount: 0, ratio: 0 };
+  }
+
+  const rawFallback =
+    job.execution_provenance?.fallback_original_blocks ??
+    job.warning_count ??
+    0;
+  const fallbackCount = Number.isFinite(rawFallback)
+    ? Math.max(0, rawFallback)
+    : 0;
+
+  const totalBlocks = job.total_blocks ?? 0;
+  const protectedSkipBlocks =
+    job.execution_provenance?.protected_skip_blocks ?? 0;
+  const denominator = Math.max(
+    (Number.isFinite(totalBlocks) ? totalBlocks : 0) -
+      (Number.isFinite(protectedSkipBlocks) ? protectedSkipBlocks : 0),
+    0
+  );
+
+  if (denominator === 0) {
+    return { tier: "plain", fallbackCount, ratio: 0 };
+  }
+
+  const ratio = fallbackCount / denominator;
+  if (
+    fallbackCount <= COMPLETION_FALLBACK_PLAIN_MAX_COUNT ||
+    ratio < COMPLETION_FALLBACK_NOTE_MIN_RATIO
+  ) {
+    return { tier: "plain", fallbackCount, ratio };
+  }
+  if (ratio >= COMPLETION_FALLBACK_ATTENTION_MIN_RATIO) {
+    return { tier: "attention", fallbackCount, ratio };
+  }
+  return { tier: "note", fallbackCount, ratio };
 }
 
 export function formatJobStateBadgeText(

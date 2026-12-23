@@ -97,6 +97,7 @@ import {
   DEFAULT_DOCUMENT_TITLE,
   formatDocumentTitle,
   formatJobActionError,
+  getCompletionDisplay,
   getExpectedJobModelLabel,
 } from "./utils/jobStatusText";
 import {
@@ -255,10 +256,11 @@ export const App: React.FC<AppProps> = ({ runJobsInBackground = true }) => {
         !notifiedCompletedJobsRef.current.has(nextJob.id)
       ) {
         notifiedCompletedJobsRef.current.add(nextJob.id);
+        const completionDisplay = getCompletionDisplay(nextJob);
         pushToast(
-          nextJob.state === "completed_with_warnings"
-            ? "翻訳が完了しました（要確認箇所あり）"
-            : "翻訳が完了しました"
+          completionDisplay.tier === "plain"
+            ? "翻訳が完了しました"
+            : `翻訳が完了しました。${completionDisplay.fallbackCount}か所は原文のまま残しています`
         );
       }
     },

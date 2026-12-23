@@ -121,10 +121,12 @@ import { App } from "../App";
 import {
   DEFAULT_DOCUMENT_TITLE,
   JOB_STATE_LABEL_JA,
+  STAGE_CODE_LABEL_JA,
   formatDocumentTitle,
   formatEstimatedCompletionTime,
   formatJobActionError,
   formatJobStateBadgeText,
+  getCompletionDisplay,
 } from "../utils/jobStatusText";
 
 const BASE_DOC: Document = {
@@ -272,6 +274,9 @@ describe("jobStatusText helpers", () => {
       );
     }
 
+    expect(JOB_STATE_LABEL_JA.completed_with_warnings).toBe("完了");
+    expect(STAGE_CODE_LABEL_JA.completed_with_warnings).toBe("完了");
+
     expect(
       formatJobStateBadgeText({ state: "typesetting", stage_code: "exporting" })
     ).toBe("状態: 組版中（PDF出力）");
@@ -371,6 +376,113 @@ describe("jobStatusText helpers", () => {
       new TypeError("Failed to fetch")
     );
     expect(netMsg).toContain("サーバーに接続できないため停止できませんでした");
+  });
+
+  it("classifies completion display tiers across count, ratio, zero-denominator, and fallback/warning_count boundaries", () => {
+    // completed state is always plain
+    expect(
+      getCompletionDisplay({
+        state: "completed",
+        warning_count: 10,
+        total_blocks: 20,
+        execution_provenance: { fallback_original_blocks: 10 },
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 0, ratio: 0 });
+
+    // count <= 3 is always plain even if ratio >= 20%
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 3,
+        total_blocks: 10,
+        execution_provenance: { fallback_original_blocks: 3 },
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 3, ratio: 0.3 });
+
+    // count > 3 but ratio < 5% -> plain
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 4,
+        total_blocks: 100,
+        execution_provenance: { fallback_original_blocks: 4 },
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 4, ratio: 0.04 });
+
+    // ratio === 5% (and count > 3) -> note
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 4,
+        total_blocks: 80,
+        execution_provenance: { fallback_original_blocks: 4 },
+      })
+    ).toEqual({ tier: "note", fallbackCount: 4, ratio: 0.05 });
+
+    // 5% <= ratio < 20% (with protected_skip_blocks subtracted from denominator) -> note
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 19,
+        total_blocks: 120,
+        execution_provenance: {
+          fallback_original_blocks: 19,
+          protected_skip_blocks: 20,
+        },
+      })
+    ).toEqual({ tier: "note", fallbackCount: 19, ratio: 0.19 });
+
+    // ratio === 20% -> attention
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 20,
+        total_blocks: 120,
+        execution_provenance: {
+          fallback_original_blocks: 20,
+          protected_skip_blocks: 20,
+        },
+      })
+    ).toEqual({ tier: "attention", fallbackCount: 20, ratio: 0.2 });
+
+    // denominator <= 0 -> plain with ratio 0
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 5,
+        total_blocks: 20,
+        execution_provenance: {
+          fallback_original_blocks: 5,
+          protected_skip_blocks: 25,
+        },
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 5, ratio: 0 });
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 5,
+        total_blocks: 0,
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 5, ratio: 0 });
+
+    // falls back to warning_count when fallback_original_blocks is undefined,
+    // but respects explicit fallback_original_blocks = 0 via nullish coalescing
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 10,
+        total_blocks: 100,
+      })
+    ).toEqual({ tier: "note", fallbackCount: 10, ratio: 0.1 });
+
+    expect(
+      getCompletionDisplay({
+        state: "completed_with_warnings",
+        warning_count: 10,
+        total_blocks: 100,
+        execution_provenance: { fallback_original_blocks: 0 },
+      })
+    ).toEqual({ tier: "plain", fallbackCount: 0, ratio: 0 });
   });
 });
 

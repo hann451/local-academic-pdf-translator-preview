@@ -616,7 +616,7 @@ describe("Translation completion toast", () => {
     expect(completionToasts).toHaveLength(1);
   });
 
-  it("shows completed_with_warnings wording on active -> completed_with_warnings transition", async () => {
+  it("shows plain completion toast on active -> completed_with_warnings when fallback count is minor (tier A)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const runningJob = makeJob({ id: "job-toast-warn", state: "translating", progress_percent: 80 });
     const warnJob = makeJob({
@@ -656,7 +656,60 @@ describe("Translation completion toast", () => {
     });
     await waitFor(() => {
       expect(screen.getByTestId("toast-viewport")).toHaveTextContent(
-        "翻訳が完了しました（要確認箇所あり）"
+        "翻訳が完了しました"
+      );
+    });
+    expect(screen.getByTestId("toast-viewport")).not.toHaveTextContent("要確認箇所あり");
+  });
+
+  it("shows fallback count in completion toast when tier is note or attention", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runningJob = makeJob({
+      id: "job-toast-fallback-note",
+      state: "translating",
+      progress_percent: 80,
+      total_blocks: 40,
+    });
+    const warnJob = makeJob({
+      id: "job-toast-fallback-note",
+      state: "completed_with_warnings",
+      progress_percent: 100,
+      total_blocks: 40,
+      warning_count: 4,
+      execution_provenance: { fallback_original_blocks: 4 },
+      completed_at: "2026-12-17T00:05:00Z",
+    });
+
+    mockApi.uploadPdfDocument.mockResolvedValue(BASE_DOC);
+    mockApi.fetchDocument.mockResolvedValue(BASE_DOC);
+    mockApi.startTranslationJob.mockResolvedValue(runningJob);
+    mockApi.fetchJob
+      .mockResolvedValueOnce(runningJob)
+      .mockResolvedValue(warnJob);
+
+    render(<App />);
+
+    const fileInput = screen.getByTestId("pdf-file-input") as HTMLInputElement;
+    const file = new File(["%PDF"], "paper.pdf", { type: "application/pdf" });
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [file] } });
+    });
+
+    await waitFor(() => expect(screen.getByTestId("start-job-btn")).toBeEnabled());
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("start-job-btn"));
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("screen3-progress-review")).toBeInTheDocument()
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(850);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("toast-viewport")).toHaveTextContent(
+        "翻訳が完了しました。4か所は原文のまま残しています"
       );
     });
   });

@@ -628,11 +628,13 @@ describe("Screen 2: PDF Viewer & SVG Protection Editor (Section 6)", () => {
       />
     );
 
-    // Fallback block must surface fallback warning and never show plain "翻訳対象"
+    // Fallback block must surface fallback warning and never show plain "翻訳対象" or red error badge
     const fbBadge = screen.getByTestId(
       "block-status-badge-doc-abc123456789:page-1:block-fallback"
     );
-    expect(fbBadge).toHaveTextContent("原文保持フォールバック");
+    expect(fbBadge).toHaveClass("badge-warning");
+    expect(fbBadge).not.toHaveClass("badge-error");
+    expect(fbBadge).toHaveTextContent("原文のまま");
     expect(fbBadge).toHaveTextContent("AMBIGUOUS_INLINE_MATH_FALLBACK");
 
     // translate_as_body block (protection_source="manual", status="pending") must NOT display 🔒手動保護 / 🔒Manual
@@ -1152,6 +1154,198 @@ describe("Screen 3: 13-Stage Progress, Cancel Distinction, Manual Edit & Retypes
     expect(
       errorsBox.querySelector('li[data-code="EMPTY_TRANSLATION"]')
     ).toBeInTheDocument();
+  });
+
+  it("renders completed_with_warnings tiers (plain/note/attention), avoids red badges for fallback/issues, and updates detail drawer labels", () => {
+    const fallbackBlock: Block = {
+      ...SAMPLE_BLOCKS[0],
+      id: "doc-abc123456789:page-1:block-fb",
+      status: "fallback_original",
+    };
+    const mixedIssues: ValidationIssue[] = [
+      {
+        ...sampleIssues[0],
+        id: "iss-err",
+        page_index: 0,
+        severity: "error",
+        message: "フォントサイズ警告",
+      },
+      {
+        ...sampleIssues[0],
+        id: "iss-warn",
+        page_index: 0,
+        severity: "warning",
+        message: "余白の軽微な調整",
+      },
+      {
+        ...sampleIssues[0],
+        id: "iss-info",
+        page_index: 0,
+        severity: "info",
+        message: "参考情報",
+      },
+    ];
+
+    // Tier A (plain): completed_with_warnings with <= 3 fallbacks -> badge-success "状態: 完了", no chip
+    const { rerender } = render(
+      <Screen3ProgressReview
+        document={SAMPLE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...sampleJob,
+          state: "completed_with_warnings",
+          cancel_requested: false,
+          total_blocks: 10,
+          warning_count: 2,
+          execution_provenance: {
+            total_blocks: 10,
+            fallback_original_blocks: 2,
+            protected_skip_blocks: 0,
+          },
+        }}
+        blocks={[fallbackBlock]}
+        issues={mixedIssues}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn()}
+        onResumeJob={vi.fn()}
+        onSaveManualEdit={vi.fn()}
+        onRetranslateBlock={vi.fn()}
+        onRetypesetJob={vi.fn()}
+        onDownloadArtifact={vi.fn()}
+      />
+    );
+
+    const stateBadge = screen.getByTestId("job-state-badge");
+    expect(stateBadge).toHaveClass("badge-success");
+    expect(stateBadge).not.toHaveClass("badge-warning");
+    expect(stateBadge).toHaveTextContent("状態: 完了");
+    expect(screen.queryByTestId("completion-fallback-chip")).toBeNull();
+    expect(screen.getByTestId("job-activity-summary")).toHaveTextContent(
+      "全 2 ページの翻訳とPDF作成が完了しました。"
+    );
+
+    // Detail drawer labels
+    expect(screen.getByTestId("job-progress-counts")).toHaveTextContent("要確認: 2件");
+    expect(screen.getByTestId("job-progress-counts")).not.toHaveTextContent("警告:");
+    expect(screen.getByTestId("job-execution-provenance")).toHaveTextContent("原文のまま 2");
+    expect(screen.getByTestId("job-execution-provenance")).not.toHaveTextContent("原文維持");
+
+    // Validation issues table severity badges (no red, no uppercase ERROR)
+    const errRowBadge = screen
+      .getByTestId("issue-row-iss-err")
+      .querySelector(".badge");
+    const warnRowBadge = screen
+      .getByTestId("issue-row-iss-warn")
+      .querySelector(".badge");
+    const infoRowBadge = screen
+      .getByTestId("issue-row-iss-info")
+      .querySelector(".badge");
+    expect(errRowBadge).toHaveClass("badge-warning");
+    expect(errRowBadge).not.toHaveClass("badge-error");
+    expect(errRowBadge).toHaveTextContent("要確認");
+    expect(warnRowBadge).toHaveClass("badge-warning");
+    expect(warnRowBadge).toHaveTextContent("要確認");
+    expect(infoRowBadge).toHaveClass("badge-info");
+    expect(infoRowBadge).toHaveTextContent("情報");
+
+    // Block list fallback_original badge uses badge-warning "原文のまま"
+    const blockItem = screen.getByTestId("review-block-item-doc-abc123456789:page-1:block-fb");
+    const fbBadge = blockItem.querySelector(".badge-warning");
+    expect(fbBadge).toBeInTheDocument();
+    expect(fbBadge).toHaveTextContent("原文のまま");
+    expect(blockItem.querySelector(".badge-error")).toBeNull();
+
+    // Tier B (note): 5% <= ratio < 20% -> badge-neutral "原文のまま Nか所"
+    rerender(
+      <Screen3ProgressReview
+        document={SAMPLE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...sampleJob,
+          state: "completed_with_warnings",
+          cancel_requested: false,
+          total_blocks: 100,
+          warning_count: 10,
+          execution_provenance: {
+            total_blocks: 100,
+            fallback_original_blocks: 10,
+            protected_skip_blocks: 0,
+          },
+        }}
+        blocks={[fallbackBlock]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn()}
+        onResumeJob={vi.fn()}
+        onSaveManualEdit={vi.fn()}
+        onRetranslateBlock={vi.fn()}
+        onRetypesetJob={vi.fn()}
+        onDownloadArtifact={vi.fn()}
+      />
+    );
+
+    const noteChip = screen.getByTestId("completion-fallback-chip");
+    expect(noteChip).toHaveClass("badge-neutral");
+    expect(noteChip).toHaveTextContent("原文のまま 10か所");
+    expect(noteChip).toHaveAttribute("aria-label", "原文のまま 10か所");
+    expect(screen.getByTestId("job-activity-summary")).toHaveTextContent(
+      "全 2 ページの翻訳とPDF作成が完了しました（10か所は原文のままです）。"
+    );
+
+    // Tier C (attention): ratio >= 20% -> badge-warning "原文のまま Nか所（P%）"
+    rerender(
+      <Screen3ProgressReview
+        document={SAMPLE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...sampleJob,
+          state: "completed_with_warnings",
+          cancel_requested: false,
+          total_blocks: 120,
+          warning_count: 25,
+          execution_provenance: {
+            total_blocks: 120,
+            fallback_original_blocks: 25,
+            protected_skip_blocks: 20,
+          },
+        }}
+        blocks={[fallbackBlock]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn()}
+        onResumeJob={vi.fn()}
+        onSaveManualEdit={vi.fn()}
+        onRetranslateBlock={vi.fn()}
+        onRetypesetJob={vi.fn()}
+        onDownloadArtifact={vi.fn()}
+      />
+    );
+
+    const attnChip = screen.getByTestId("completion-fallback-chip");
+    expect(attnChip).toHaveClass("badge-warning");
+    expect(attnChip).toHaveTextContent("原文のまま 25か所（25%）");
+    expect(attnChip).toHaveAttribute("aria-label", "原文のまま 25か所（25%）");
   });
 });
 

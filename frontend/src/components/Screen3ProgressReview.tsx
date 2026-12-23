@@ -28,6 +28,7 @@ import {
   formatClockHm,
   formatEstimatedCompletionTime,
   formatJobStateBadgeText,
+  getCompletionDisplay,
 } from "../utils/jobStatusText";
 import { validateManualEditClientSide } from "../utils/manualEditValidator";
 import { displayPageToIndex0 } from "../utils/pageRange";
@@ -286,13 +287,17 @@ function derivePlainActivityLine(job: Job): string {
         ? `${pageLabel}の日本語PDFを組版・出力しています...`
         : "日本語PDFを組版・出力しています...";
     case "completed":
-      return totalPages > 0
-        ? `全 ${totalPages} ページの翻訳とPDF作成が完了しました。`
-        : "翻訳とPDF作成が完了しました。";
-    case "completed_with_warnings":
-      return totalPages > 0
-        ? `全 ${totalPages} ページの翻訳が完了しました（要確認箇所があります）。`
-        : "翻訳が完了しました（要確認箇所があります）。";
+    case "completed_with_warnings": {
+      const base =
+        totalPages > 0
+          ? `全 ${totalPages} ページの翻訳とPDF作成が完了しました。`
+          : "翻訳とPDF作成が完了しました。";
+      const completionDisplay = getCompletionDisplay(job);
+      if (completionDisplay.tier !== "plain") {
+        return `${base.replace(/。$/, "")}（${completionDisplay.fallbackCount}か所は原文のままです）。`;
+      }
+      return base;
+    }
     case "canceled":
       return "安全停止により翻訳を停止しました。続きから再開できます。";
     case "interrupted":
@@ -556,6 +561,12 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
 
   const isCompleted =
     job.state === "completed" || job.state === "completed_with_warnings";
+  const completionDisplay = getCompletionDisplay(job);
+  const completionFallbackPercent = Math.round(completionDisplay.ratio * 100);
+  const completionChipText =
+    completionDisplay.tier === "attention"
+      ? `原文のまま ${completionDisplay.fallbackCount}か所（${completionFallbackPercent}%）`
+      : `原文のまま ${completionDisplay.fallbackCount}か所`;
   const displayPercent = computeDisplayPercent(job);
   const startIso = job.started_at || job.created_at;
   const startMs = Date.parse(startIso);
@@ -662,10 +673,10 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             <span
               data-testid="job-state-badge"
               className={`badge ${
-                job.state === "completed"
+                job.state === "completed" ||
+                job.state === "completed_with_warnings"
                   ? "badge-success"
-                  : job.state === "completed_with_warnings" ||
-                    job.state === "interrupted" ||
+                  : job.state === "interrupted" ||
                     job.state === "awaiting_review"
                   ? "badge-warning"
                   : job.state === "failed"
@@ -677,6 +688,20 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
             >
               {formatJobStateBadgeText(job)}
             </span>
+
+            {completionDisplay.tier !== "plain" && (
+              <span
+                data-testid="completion-fallback-chip"
+                className={`badge ${
+                  completionDisplay.tier === "attention"
+                    ? "badge-warning"
+                    : "badge-neutral"
+                }`}
+                aria-label={completionChipText}
+              >
+                {completionChipText}
+              </span>
+            )}
 
             <span
               data-testid="job-engine-mode-badge"
@@ -963,7 +988,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
           <div className="stat-strip" style={{ marginBottom: "var(--space-3)" }}>
             <span className="stat-chip" data-testid="job-progress-counts">
               ページ: {job.processed_pages}/{job.total_pages} | ブロック:{" "}
-              {job.processed_blocks}/{job.total_blocks} | 再試行: {job.retry_count}回 | 警告:{" "}
+              {job.processed_blocks}/{job.total_blocks} | 再試行: {job.retry_count}回 | 要確認:{" "}
               {job.warning_count}件 | 再組版rev: {job.retypeset_revision}
             </span>
           </div>
@@ -996,7 +1021,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 {job.execution_provenance.cache_hit_blocks ?? 0} / 再利用{" "}
                 {job.execution_provenance.reused_existing_blocks ?? 0} / 手動修正{" "}
                 {job.execution_provenance.manual_translation_blocks ?? 0} / 非翻訳保護{" "}
-                {job.execution_provenance.protected_skip_blocks ?? 0} / 原文維持{" "}
+                {job.execution_provenance.protected_skip_blocks ?? 0} / 原文のまま{" "}
                 {job.execution_provenance.fallback_original_blocks ?? 0}（LLM呼出し{" "}
                 {job.execution_provenance.llm_api_calls_made ?? 0}回）
               </div>
@@ -1347,14 +1372,14 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                     <td>
                       <span
                         className={`badge ${
-                          iss.severity === "error"
-                            ? "badge-error"
-                            : iss.severity === "warning"
+                          iss.severity === "error" || iss.severity === "warning"
                             ? "badge-warning"
                             : "badge-info"
                         }`}
                       >
-                        {iss.severity.toUpperCase()}
+                        {iss.severity === "error" || iss.severity === "warning"
+                          ? "要確認"
+                          : "情報"}
                       </span>
                     </td>
                     <td>Page {iss.page_index + 1}</td>
@@ -1545,7 +1570,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                             : b.status === "translated"
                             ? "badge-success"
                             : b.status === "fallback_original"
-                            ? "badge-error"
+                            ? "badge-warning"
                             : "badge-neutral"
                         }`}
                       >
@@ -1554,7 +1579,7 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                           : b.status === "translated"
                           ? "AI翻訳済み"
                           : b.status === "fallback_original"
-                          ? "⚠ 原文保持フォールバック"
+                          ? "原文のまま"
                           : "🔒 保護スキップ"}
                       </span>
                     </div>
