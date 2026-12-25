@@ -19,6 +19,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import statistics
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Literal
 
 import pymupdf
+
+logger = logging.getLogger(__name__)
 
 from backend.config import AppConfig
 from backend.domain.models import (
@@ -128,6 +131,592 @@ _PROSE_STOPWORD_SET: frozenset[str] = frozenset(_PROSE_SHORT_WORDS[3:-1].split("
 }
 _WORD_MATH_CHAR_RE = re.compile(r"[A-Za-z0-9\U0001d400-\U0001d7ff]")
 
+# Font-family regexes for decoding legacy TeX PDF font encodings (OT1 / OML / OMS)
+# where PyMuPDF extracts glyphs at slots 0x00..0x1F as raw C0 control characters
+# when a ToUnicode CMap is missing or incomplete. Delimiter extension fonts
+# (txex/cmex/mtex/txexs/txsya/b/c) are explicitly excluded so brace/bracket delimiter
+# detection in `_is_pure_math_delimiter_block` remains intact.
+_TEX_DELIMITER_EXT_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:cmex|mtex[bh]?|txex|txexs|txsya|txsyb|txsyc)\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+_TEX_OML_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:cmmi|cmmib|lmmi|lmmib|txmia?|pxmi|rtxmi|zplmi|zptmi|eurm)\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+_TEX_OT1_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:cmr|cmbx|cmti|cmsl|lmr|lmbx|lmti|txr|txb|txi|pxr|rtxr)\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+_TEX_OMS_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:cmsy|lmsy|pxsy|rtxsy|txsy(?!a|b|c))\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+# MathTime math-italic fonts (RMTMI/RMTMIB/MTMI/MTMIB) use a non-OML slot layout
+# where 0x02/0x03 differ from standard OML (OML 0x02 is Θ, 0x08 is Φ).
+# Contextual evidence from WiFree IEEE PDF (MathTime fonts):
+# - 0x03 in RMTMIB: "where \x03 = diag{λ1...} are nonnegative eigenspectrum parameters" -> Λ
+# - 0x02 in RMTMIB: eigenvector matrix in "K_T \x02T = \x02T \x03T" (Eq. 12) -> Φ
+# Only these two verified slots are mapped; other slots are NOT speculatively mapped
+# and remain protected via `_is_tex_math_ctrl_preserved_font`.
+_TEX_MATHTIME_ITALIC_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:r?mtmib?)\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+_TEX_AMS_MATH_FONT_RE = re.compile(
+    r"(?:^|[+_-])(?:msam|msbm|eufm)\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+_TEX_STMARY_FONT_RE = re.compile(
+    r"(?:^|[+_-])stmary(?:rd)?\d*(?:$|[+_-])",
+    re.IGNORECASE,
+)
+
+
+def _is_tex_math_ctrl_preserved_font(font_name: str) -> bool:
+    """Return True for TeX math/delimiter fonts (OML, OMS, MathTime italic/delimiter,
+    delimiter-ext, msam/msbm/eufm, stmary) whose unmapped C0/control slots represent
+    math symbols and must never be stripped.
+    """
+    if not font_name:
+        return False
+    return bool(
+        _TEX_DELIMITER_EXT_FONT_RE.search(font_name)
+        or _TEX_OML_FONT_RE.search(font_name)
+        or _TEX_OMS_FONT_RE.search(font_name)
+        or _TEX_MATHTIME_ITALIC_FONT_RE.search(font_name)
+        or _TEX_AMS_MATH_FONT_RE.search(font_name)
+        or _TEX_STMARY_FONT_RE.search(font_name)
+    )
+
+# Verified slot subset for MathTime math-italic fonts (RMTMI/RMTMIB/MTMI/MTMIB).
+# Evidence from WiFree IEEE PDF: 0x02 -> Φ (eigenvector matrix in Eq. 12: K_T ΦT = ΦT ΛT),
+# 0x03 -> Λ ("where Λ = diag{λ1...} are nonnegative eigenspectrum parameters").
+# Do not add unverified slots here.
+_TEX_MATHTIME_ITALIC_SYMBOLS: dict[int, str] = {
+    0x02: "Φ",
+    0x03: "Λ",
+}
+
+_TEX_OML_OT1_UPPER_GREEK: dict[int, str] = {
+    0x00: "Γ",
+    0x01: "Δ",
+    0x02: "Θ",
+    0x03: "Λ",
+    0x04: "Ξ",
+    0x05: "Π",
+    0x06: "Σ",
+    0x07: "Υ",
+    0x08: "Φ",
+    0x09: "Ψ",
+    0x0A: "Ω",
+}
+_TEX_OML_LOWER_GREEK: dict[int, str] = {
+    0x0B: "α",
+    0x0C: "β",
+    0x0D: "γ",
+    0x0E: "δ",
+    0x0F: "ϵ",
+    0x10: "ζ",
+    0x11: "η",
+    0x12: "θ",
+    0x13: "ι",
+    0x14: "κ",
+    0x15: "λ",
+    0x16: "μ",
+    0x17: "ν",
+    0x18: "ξ",
+    0x19: "π",
+    0x1A: "ρ",
+    0x1B: "σ",
+    0x1C: "τ",
+    0x1D: "υ",
+    0x1E: "φ",
+    0x1F: "χ",
+}
+_TEX_OT1_LIGATURES: dict[int, str] = {
+    0x0B: "ff",
+    0x0C: "fi",
+    0x0D: "fl",
+    0x0E: "ffi",
+    0x0F: "ffl",
+    0x10: "ı",
+    0x11: "ȷ",
+}
+_TEX_OMS_SYMBOLS: dict[int, str] = {
+    0x00: "−",
+    0x01: "⋅",
+    0x02: "×",
+    0x03: "∗",
+    0x04: "÷",
+    0x05: "⋄",
+    0x06: "±",
+    0x07: "∓",
+    0x08: "⊕",
+    0x09: "⊖",
+    0x0A: "⊗",
+    0x0B: "⊘",
+    0x0C: "⊙",
+    0x0D: "○",
+    0x0E: "∘",
+    0x0F: "∙",
+    0x10: "≍",
+    0x11: "≡",
+    0x12: "⊆",
+    0x13: "⊇",
+    0x14: "≤",
+    0x15: "≥",
+    0x16: "⪯",
+    0x17: "⪰",
+    0x18: "∼",
+    0x19: "≈",
+    0x1A: "⊂",
+    0x1B: "⊃",
+    0x1C: "≪",
+    0x1D: "≫",
+    0x1E: "≺",
+    0x1F: "≻",
+}
+
+ABSOLUTE_MIN_FONT_SIZE_PT: float = 6.5
+
+
+def resolve_effective_min_font_size(
+    min_font_size: float,
+    source_font_size: float | None = None,
+) -> float:
+    """Resolve the minimum Japanese font size for a block.
+
+    Body paragraphs (>= `min_font_size`, default 8.0pt) keep `min_font_size` so
+    readability is never degraded. Smaller elements such as <8pt figure axis labels
+    are allowed to shrink down to their original `source_font_size`, floored by
+    `ABSOLUTE_MIN_FONT_SIZE_PT` (6.5pt), and never below `source_font_size` itself
+    when `source_font_size >= ABSOLUTE_MIN_FONT_SIZE_PT`.
+    """
+    if source_font_size is None or source_font_size <= 0.0:
+        return float(min_font_size)
+    return round(
+        max(ABSOLUTE_MIN_FONT_SIZE_PT, min(float(min_font_size), float(source_font_size))),
+        2,
+    )
+
+
+def _estimate_non_subscript_mode_font_size(lines: list[dict]) -> float | None:
+    """Compute character-count-weighted mode font size excluding subscript/superscript spans.
+
+    Falls back to all non-whitespace spans if every span in the lines looks like a
+    subscript/superscript, and returns None when no text spans exist.
+    """
+    weighted_non_sub: dict[float, int] = {}
+    weighted_all: dict[float, int] = {}
+    for line in lines:
+        spans = line.get("spans", [])
+        if not spans:
+            continue
+        line_sizes = [
+            float(s.get("size", 0.0))
+            for s in spans
+            if str(s.get("text", "")).strip() and float(s.get("size", 0.0)) > 0.0
+        ]
+        if not line_sizes:
+            continue
+        max_line_size = max(line_sizes)
+        for s in spans:
+            t = str(s.get("text", "")).replace("\xa0", " ")
+            non_ws_len = sum(1 for ch in t if not ch.isspace())
+            if non_ws_len <= 0:
+                continue
+            sz = float(s.get("size", 0.0))
+            if sz <= 0.0:
+                continue
+            bucket = round(sz, 1)
+            weighted_all[bucket] = weighted_all.get(bucket, 0) + non_ws_len
+            flags = int(s.get("flags", 0))
+            is_sub_or_sup = bool(flags & 1) or (
+                sz < max_line_size * 0.78 and non_ws_len <= 16
+            )
+            if not is_sub_or_sup:
+                weighted_non_sub[bucket] = weighted_non_sub.get(bucket, 0) + non_ws_len
+
+    counts = weighted_non_sub or weighted_all
+    if not counts:
+        return None
+    # Tie-break toward the larger font size so main body text wins over smaller noise.
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def _is_disallowed_control_codepoint(cp: int) -> bool:
+    """Return True for C0/DEL/C1 control codepoints excluding standard whitespace (\\t, \\n, \\r)."""
+    return (
+        (cp < 0x20 and cp not in (0x09, 0x0A, 0x0D))
+        or cp == 0x7F
+        or (0x0080 <= cp <= 0x009F)
+    )
+
+
+def _is_isolated_control_at(
+    text: str,
+    idx: int,
+    *,
+    left_boundary_char: str | None = None,
+    right_boundary_char: str | None = None,
+) -> bool:
+    """Return True iff `text[idx]` is an isolated disallowed control char adjacent to whitespace.
+
+    Control characters sandwiched between non-whitespace (e.g. inside math `x\\x02y`)
+    or attached to a non-whitespace token (`x\\x02 `, ` \\x02y`) return False so they are
+    preserved for normal fallback instead of being silently dropped.
+    """
+    ch = text[idx]
+    if not _is_disallowed_control_codepoint(ord(ch)):
+        return False
+    left_ch = text[idx - 1] if idx > 0 else left_boundary_char
+    right_ch = text[idx + 1] if idx + 1 < len(text) else right_boundary_char
+    left_ws_or_edge = left_ch is None or left_ch.isspace()
+    right_ws_or_edge = right_ch is None or right_ch.isspace()
+    has_adjacent_ws = (left_ch is not None and left_ch.isspace()) or (
+        right_ch is not None and right_ch.isspace()
+    )
+    return left_ws_or_edge and right_ws_or_edge and has_adjacent_ws
+
+
+def _normalize_extracted_span_text(
+    text: str,
+    font_name: str = "",
+) -> str:
+    """Normalize PDF span text during extraction: map TeX OML/OT1/OMS and verified
+    MathTime italic control-slot glyphs to their corresponding Greek/math Unicode
+    characters when identifiable from font metadata.
+    """
+    if not text:
+        return ""
+    cleaned = text.replace("\xa0", " ")
+    if _TEX_DELIMITER_EXT_FONT_RE.search(font_name or ""):
+        return cleaned
+
+    is_mathtime_italic = bool(_TEX_MATHTIME_ITALIC_FONT_RE.search(font_name or ""))
+    is_oml = not is_mathtime_italic and bool(_TEX_OML_FONT_RE.search(font_name or ""))
+    is_ot1 = (
+        not is_mathtime_italic
+        and not is_oml
+        and bool(_TEX_OT1_FONT_RE.search(font_name or ""))
+    )
+    is_oms = (
+        not is_mathtime_italic
+        and not is_oml
+        and not is_ot1
+        and bool(_TEX_OMS_FONT_RE.search(font_name or ""))
+    )
+
+    out: list[str] = []
+    for ch in cleaned:
+        cp = ord(ch)
+        if is_mathtime_italic:
+            if cp in _TEX_MATHTIME_ITALIC_SYMBOLS:
+                out.append(_TEX_MATHTIME_ITALIC_SYMBOLS[cp])
+                continue
+        elif is_oml:
+            if cp in _TEX_OML_OT1_UPPER_GREEK and not (cp in (0x09, 0x0A) and cleaned in ("\t", "\n", "\r\n")):
+                out.append(_TEX_OML_OT1_UPPER_GREEK[cp])
+                continue
+            if cp in _TEX_OML_LOWER_GREEK and not (cp == 0x0D and cleaned in ("\r", "\r\n")):
+                out.append(_TEX_OML_LOWER_GREEK[cp])
+                continue
+        elif is_ot1:
+            if cp in _TEX_OML_OT1_UPPER_GREEK and not (cp in (0x09, 0x0A) and cleaned in ("\t", "\n", "\r\n")):
+                out.append(_TEX_OML_OT1_UPPER_GREEK[cp])
+                continue
+            if cp in _TEX_OT1_LIGATURES:
+                out.append(_TEX_OT1_LIGATURES[cp])
+                continue
+        elif is_oms:
+            if cp in _TEX_OMS_SYMBOLS and not (cp in (0x09, 0x0A, 0x0D) and cleaned in ("\t", "\n", "\r", "\r\n")):
+                out.append(_TEX_OMS_SYMBOLS[cp])
+                continue
+        out.append(ch)
+
+    return "".join(out)
+
+
+def _sanitize_minority_control_chars(
+    text: str,
+    *,
+    preserved_chars: set[str] | frozenset[str] = frozenset(),
+) -> tuple[str, list[dict[str, str]]]:
+    """Strip unrenderable C0/DEL/C1 control characters ONLY when they are isolated
+    (adjacent to whitespace and not sandwiched/attached to non-whitespace) AND form
+    a strict minority (< 50%) of non-whitespace characters in `text`.
+    Characters in `preserved_chars` (e.g., unmapped TeX math font glyphs) are never
+    stripped so downstream glyph checks fall back safely.
+
+    Returns `(sanitized_text, dropped_records)` where `dropped_records` lists each
+    dropped control codepoint and its local line context.
+    """
+    if not text:
+        return text, []
+    non_ws_chars = [ch for ch in text if not ch.isspace()]
+    if not non_ws_chars:
+        return text, []
+    ctrl_count = sum(1 for ch in non_ws_chars if _is_disallowed_control_codepoint(ord(ch)))
+    if ctrl_count == 0 or ctrl_count >= len(non_ws_chars) * 0.5 or (len(non_ws_chars) - ctrl_count) < 1:
+        return text, []
+
+    dropped_records: list[dict[str, str]] = []
+    sanitized_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        kept_chars: list[str] = []
+        line_dropped = False
+        for idx, ch in enumerate(line):
+            if ch not in preserved_chars and _is_isolated_control_at(line, idx):
+                dropped_records.append(
+                    {
+                        "codepoint": f"U+{ord(ch):04X}",
+                        "context": line.strip()[:80],
+                    }
+                )
+                line_dropped = True
+                continue
+            kept_chars.append(ch)
+        if not line_dropped:
+            sanitized_lines.append(line)
+            continue
+        filtered = "".join(kept_chars)
+        # Collapse runs of spaces left by removing an isolated control token, preserving newline suffix
+        line_body = filtered.rstrip("\r\n")
+        line_end = filtered[len(line_body) :]
+        line_body = re.sub(r" {2,}", " ", line_body).strip()
+        sanitized_lines.append(f"{line_body}{line_end}")
+    if not dropped_records:
+        return text, []
+    return "".join(sanitized_lines), dropped_records
+
+
+def _span_boundary_gap_is_space(left_sp: dict, right_sp: dict) -> bool:
+    """Return True when horizontal gap between adjacent spans implies whitespace."""
+    lb = left_sp.get("bbox")
+    rb = right_sp.get("bbox")
+    if not (isinstance(lb, (list, tuple)) and len(lb) == 4 and isinstance(rb, (list, tuple)) and len(rb) == 4):
+        return False
+    min_sz = min(float(left_sp.get("size", 10.0)), float(right_sp.get("size", 10.0)))
+    gap = float(rb[0]) - float(lb[2])
+    return gap > max(1.2, min_sz * 0.22)
+
+
+def _normalize_lines_for_extraction(
+    raw_lines: list[dict],
+    *,
+    dropped_records_out: list[dict[str, str]] | None = None,
+    emit_log: bool = True,
+) -> list[dict]:
+    """Return a shallow-copied list of line dicts whose span texts have TeX control-slot
+    glyphs mapped to Unicode and minority isolated (whitespace-adjacent) unmapped control
+    characters in non-math fonts stripped. TeX math font spans (OML/OMS, MathTime italic,
+    delimiter-ext, msam/msbm/eufm, stmary) never have control characters stripped during extraction.
+    """
+    mapped_lines: list[dict] = []
+    total_non_ws = 0
+    unmapped_ctrl = 0
+    for ln in raw_lines:
+        new_spans: list[dict] = []
+        for sp in ln.get("spans", []):
+            font_name = str(sp.get("font", ""))
+            mapped_txt = _normalize_extracted_span_text(
+                str(sp.get("text", "")),
+                font_name,
+            )
+            preserve_ctrl = _is_tex_math_ctrl_preserved_font(font_name)
+            for ch in mapped_txt:
+                if not ch.isspace():
+                    total_non_ws += 1
+                    if not preserve_ctrl and _is_disallowed_control_codepoint(ord(ch)):
+                        unmapped_ctrl += 1
+            sp_copy = dict(sp)
+            sp_copy["text"] = mapped_txt
+            new_spans.append(sp_copy)
+        ln_copy = dict(ln)
+        ln_copy["spans"] = new_spans
+        mapped_lines.append(ln_copy)
+
+    if (
+        unmapped_ctrl > 0
+        and total_non_ws > 0
+        and unmapped_ctrl < total_non_ws * 0.5
+        and (total_non_ws - unmapped_ctrl) >= 1
+    ):
+        dropped_records: list[dict[str, str]] = []
+        for ln in mapped_lines:
+            non_empty_indices = [
+                i for i, sp in enumerate(ln["spans"]) if sp.get("text")
+            ]
+            for pos, sp_idx in enumerate(non_empty_indices):
+                sp = ln["spans"][sp_idx]
+                font_name = str(sp.get("font", ""))
+                if _is_tex_math_ctrl_preserved_font(font_name):
+                    continue
+                txt = sp["text"]
+                if not any(_is_disallowed_control_codepoint(ord(ch)) for ch in txt):
+                    continue
+                left_boundary: str | None = None
+                if pos > 0:
+                    prev_sp = ln["spans"][non_empty_indices[pos - 1]]
+                    if _span_boundary_gap_is_space(prev_sp, sp):
+                        left_boundary = " "
+                    else:
+                        left_boundary = prev_sp["text"][-1]
+                right_boundary: str | None = None
+                if pos + 1 < len(non_empty_indices):
+                    next_sp = ln["spans"][non_empty_indices[pos + 1]]
+                    if _span_boundary_gap_is_space(sp, next_sp):
+                        right_boundary = " "
+                    else:
+                        right_boundary = next_sp["text"][0]
+
+                out_chars: list[str] = []
+                dropped_here = False
+                for c_idx, ch in enumerate(txt):
+                    if _is_isolated_control_at(
+                        txt,
+                        c_idx,
+                        left_boundary_char=left_boundary,
+                        right_boundary_char=right_boundary,
+                    ):
+                        dropped_records.append(
+                            {
+                                "codepoint": f"U+{ord(ch):04X}",
+                                "font": font_name,
+                                "context": txt.strip()[:80],
+                            }
+                        )
+                        dropped_here = True
+                        continue
+                    out_chars.append(ch)
+                if dropped_here:
+                    sp["text"] = re.sub(r" {2,}", " ", "".join(out_chars))
+        if dropped_records:
+            if dropped_records_out is not None:
+                dropped_records_out.extend(dropped_records)
+            if emit_log:
+                logger.warning(
+                    "Dropped isolated unmapped control characters during PDF line extraction: %s",
+                    [rec["codepoint"] for rec in dropped_records],
+                )
+    return mapped_lines
+
+
+def _are_split_siblings(b1: Block, b2: Block) -> bool:
+    """Return True when two blocks are split fragments of the same parent paragraph."""
+    if b1.split_role is None or b2.split_role is None:
+        return False
+    if b1.split_spec_id is not None or b2.split_spec_id is not None:
+        if b1.split_spec_id == b2.split_spec_id:
+            return True
+    if b1.parent_block_id is not None or b2.parent_block_id is not None:
+        if b1.parent_block_id == b2.parent_block_id:
+            return True
+    return (
+        b1.split_spec_id is None
+        and b2.split_spec_id is None
+        and b1.parent_block_id is None
+        and b2.parent_block_id is None
+    )
+
+
+def _trim_bbox_avoiding_y_overlap(
+    winner_bbox: list[float],
+    loser_bboxes: list[list[float]],
+    margin: float = 1.0,
+) -> tuple[list[float] | None, bool, bool]:
+    """Trim `winner_bbox` in the y-direction to remove bands overlapping `loser_bboxes`.
+
+    Returns `(trimmed_bbox_or_None, trimmed_top, trimmed_bottom)`.
+    """
+    wx0, wy0, wx1, wy1 = (
+        float(winner_bbox[0]),
+        float(winner_bbox[1]),
+        float(winner_bbox[2]),
+        float(winner_bbox[3]),
+    )
+    trimmed_top = False
+    trimmed_bottom = False
+    for lb in loser_bboxes:
+        lx0, ly0, lx1, ly1 = float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])
+        if min(wx1, lx1) - max(wx0, lx0) <= 0.0:
+            continue
+        if min(wy1, ly1 + margin) - max(wy0, ly0 - margin) <= 0.0:
+            continue
+        top_y1 = min(wy1, ly0 - margin)
+        bot_y0 = max(wy0, ly1 + margin)
+        top_h = top_y1 - wy0
+        bot_h = wy1 - bot_y0
+        if top_h <= 0.0 and bot_h <= 0.0:
+            return None, trimmed_top, trimmed_bottom
+        if top_h >= bot_h:
+            if top_y1 < wy1:
+                trimmed_bottom = True
+            wy1 = top_y1
+        else:
+            if bot_y0 > wy0:
+                trimmed_top = True
+            wy0 = bot_y0
+    if wy1 <= wy0 or wx1 <= wx0:
+        return None, trimmed_top, trimmed_bottom
+    return [round(wx0, 2), round(wy0, 2), round(wx1, 2), round(wy1, 2)], trimmed_top, trimmed_bottom
+
+
+def _trimmed_band_has_exposed_winner_spans(
+    src_page: pymupdf.Page,
+    winner_bbox: list[float],
+    trimmed_bbox: list[float],
+    trimmed_top: bool,
+    trimmed_bottom: bool,
+    loser_bboxes: list[list[float]],
+) -> bool:
+    """Return True if any non-whitespace source span inside a band removed by y-trimming
+    (span center y inside the removed band) lies outside every loser bbox.
+    """
+    if not (trimmed_top or trimmed_bottom):
+        return False
+    wx0, wy0, wx1, wy1 = (
+        float(winner_bbox[0]),
+        float(winner_bbox[1]),
+        float(winner_bbox[2]),
+        float(winner_bbox[3]),
+    )
+    ty0, ty1 = float(trimmed_bbox[1]), float(trimmed_bbox[3])
+    try:
+        clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(winner_bbox))
+    except Exception:
+        return False
+    for b_item in clip_dict.get("blocks", []):
+        if b_item.get("type", 0) != 0:
+            continue
+        for ln in b_item.get("lines", []):
+            for sp in ln.get("spans", []):
+                if not str(sp.get("text", "")).strip():
+                    continue
+                sb = sp.get("bbox")
+                if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                    continue
+                sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                mid_x = (sx0 + sx1) * 0.5
+                mid_y = (sy0 + sy1) * 0.5
+                if mid_x < wx0 - 0.5 or mid_x > wx1 + 0.5:
+                    continue
+                if mid_y < wy0 - 0.5 or mid_y > wy1 + 0.5:
+                    continue
+                in_top_band = trimmed_top and mid_y <= ty0
+                in_bot_band = trimmed_bottom and mid_y >= ty1
+                if not (in_top_band or in_bot_band):
+                    continue
+                covered_by_loser = any(
+                    (float(lb[0]) - 1.0 <= sx0 and sx1 <= float(lb[2]) + 1.0)
+                    and (float(lb[1]) - 1.0 <= mid_y <= float(lb[3]) + 1.0)
+                    for lb in loser_bboxes
+                )
+                if not covered_by_loser:
+                    return True
+    return False
+
 
 def _build_math_span_boundary_regex(cand: str) -> re.Pattern[str]:
     """Compile a word-boundary-aware regex for matching `cand` without splitting ASCII/math tokens."""
@@ -154,15 +743,24 @@ def _join_line_spans_with_ranges(
     span_ranges: list[tuple[int, int] | None] = [None] * len(spans)
     cur_len = 0
     prev_span: dict | None = None
+    prev_text_out = ""
 
     for s_idx, s in enumerate(spans):
-        t = str(s.get("text", "")).replace("\xa0", " ")
+        t = _normalize_extracted_span_text(str(s.get("text", "")), str(s.get("font", "")))
         if not t:
             continue
         if prev_span is not None:
-            prev_t = str(prev_span.get("text", "")).replace("\xa0", " ")
+            prev_t = prev_text_out
             prev_bbox = prev_span.get("bbox")
             cur_bbox = s.get("bbox")
+            if (
+                prev_t
+                and prev_t[-1] == " "
+                and t[0] == " "
+            ):
+                t = t.lstrip(" ")
+                if not t:
+                    continue
             if (
                 prev_t
                 and not prev_t[-1].isspace()
@@ -190,6 +788,7 @@ def _join_line_spans_with_ranges(
         cur_len += len(t)
         span_ranges[s_idx] = (span_start, cur_len)
         prev_span = s
+        prev_text_out = t
 
     return "".join(line_parts), span_ranges
 # Disallow 3+ letter plain ASCII prose words inside math function args unless they are known math functions
@@ -622,7 +1221,9 @@ def extract_inline_math_spans_with_candidates(
     """Extract structured `InlineMathSpan` annotations and unmasked single-letter math variable
     candidates strictly from the PDF's span geometry and vector line drawings.
     """
-    lines = _merge_horizontal_visual_lines(raw_lines)
+    lines = _normalize_lines_for_extraction(
+        _merge_horizontal_visual_lines(raw_lines), emit_log=False
+    )
     block_line_parts: list[str] = []
     block_cursor = 0
     span_global_ranges: dict[tuple[int, int], tuple[int, int]] = {}
@@ -2189,10 +2790,13 @@ _MATH_FONT_KEYWORDS: tuple[str, ...] = (
     "newtx",
     "stix",
     "mt2",
+    "mtmi",
+    "mtex",
     "eufm",
     "eurm",
     "msam",
     "msbm",
+    "stmary",
 )
 _STRONG_MATH_OP_RE = re.compile(
     r"[=<>≤≥≈≠±∑∏∫∬∭∮∂∇∞∈∉⊂⊆∪∩∀∃≡∝∼≃≅≪≫√+−×÷*/·⋅^_∥]"
@@ -2282,6 +2886,12 @@ class NativePreservingAdapter(PdfEngineAdapter):
         if not lines:
             return None, in_references_section
 
+        extraction_dropped_records: list[dict[str, str]] = []
+        lines = _normalize_lines_for_extraction(
+            lines,
+            dropped_records_out=extraction_dropped_records,
+            emit_log=False,
+        )
         text_lines, avg_font_size, has_math_font, has_sub_super = (
             self._extract_lines_and_style(lines)
         )
@@ -2385,6 +2995,20 @@ class NativePreservingAdapter(PdfEngineAdapter):
             parent_bbox=list(parent_bbox) if parent_bbox else None,
             parent_source_hash=parent_source_hash,
         )
+        if extraction_dropped_records:
+            dropped_summary = [
+                f"{rec['codepoint']}@{rec['font']}"
+                for rec in extraction_dropped_records
+            ]
+            logger.warning(
+                "Dropped isolated unmapped control characters during PDF block extraction "
+                "(block=%s, page=%d): %s",
+                block_id,
+                page_index,
+                dropped_summary,
+            )
+            if "EXTRACTION_CONTROL_CHAR_DROPPED" not in blk.warnings:
+                blk.warnings.append("EXTRACTION_CONTROL_CHAR_DROPPED")
         self._apply_protection_and_masking(
             blk,
             page_manual,
@@ -3368,6 +3992,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
     def _extract_lines_and_style(
         self, lines: list[dict]
     ) -> tuple[list[str], float, bool, bool]:
+        lines = _normalize_lines_for_extraction(lines, emit_log=False)
         text_lines: list[str] = []
         sizes: list[float] = []
         has_math_font = False
@@ -5055,17 +5680,24 @@ class NativePreservingAdapter(PdfEngineAdapter):
                 )
                 page_manual = manual_by_page.get(p_idx, [])
 
-                # Pre-check 0: Detect translatable block pairs whose bounding boxes deeply overlap
+                # Pre-check 0: Detect translatable block collisions whose bounding boxes deeply overlap
                 # (e.g. when PyMuPDF split a single paragraph mid-line across an inline math stack
-                # or stacked fraction like 1/10). Fall back both colliding blocks to original before
-                # redaction so they never render overlapping Japanese text or distort split fractions.
+                # or stacked fraction like 1/10, or a small label overlaps a paragraph).
+                # - Split sibling blocks (`split_role` on both fragments of the same paragraph)
+                #   are excluded from one-sided keep and fall back on BOTH sides so we never
+                #   create a mixed Japanese/English paragraph.
+                # - Non-sibling overlaps resolve deterministically (larger area, then char count,
+                #   then geometry/id): the smaller loser falls back to original and remains in
+                #   `protected_boxes`, while the winner trims its render bbox in the y-direction to
+                #   exclude the band overlapping the loser and re-fits; if it does not fit, both fall back.
                 candidate_trans_blocks = [
                     b
                     for b in page_blocks
                     if b.status in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED)
                     and b.effective_translation
                 ]
-                colliding_block_ids: dict[str, list[str]] = {}
+                colliding_block_ids: dict[str, set[str]] = {}
+                sibling_colliding_ids: dict[str, set[str]] = {}
                 for i_b, b1 in enumerate(candidate_trans_blocks):
                     for b2 in candidate_trans_blocks[i_b + 1 :]:
                         x_ov = min(float(b1.bbox[2]), float(b2.bbox[2])) - max(
@@ -5078,36 +5710,164 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             ir1 = bbox_intersection_ratio(b1.bbox, b2.bbox)
                             ir2 = bbox_intersection_ratio(b2.bbox, b1.bbox)
                             if max(ir1, ir2) >= 0.20 or bbox_iou(b1.bbox, b2.bbox) >= 0.08:
-                                colliding_block_ids.setdefault(b1.id, []).append(b2.id)
-                                colliding_block_ids.setdefault(b2.id, []).append(b1.id)
+                                if _are_split_siblings(b1, b2):
+                                    sibling_colliding_ids.setdefault(b1.id, set()).add(b2.id)
+                                    sibling_colliding_ids.setdefault(b2.id, set()).add(b1.id)
+                                else:
+                                    colliding_block_ids.setdefault(b1.id, set()).add(b2.id)
+                                    colliding_block_ids.setdefault(b2.id, set()).add(b1.id)
 
-                for b_col in candidate_trans_blocks:
-                    if b_col.id in colliding_block_ids:
-                        peer_ids = sorted(colliding_block_ids[b_col.id])
-                        b_col.status = BlockStatus.FALLBACK_ORIGINAL
-                        b_col.translation_provenance = "fallback_original"
-                        if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in b_col.warnings:
-                            b_col.warnings.append("TRANSLATED_BLOCK_OVERLAP_FALLBACK")
+                both_fallback_ids: set[str] = set(sibling_colliding_ids.keys())
+                for b_sib in candidate_trans_blocks:
+                    if b_sib.id not in both_fallback_ids:
+                        continue
+                    peer_ids = sorted(
+                        sibling_colliding_ids[b_sib.id] | colliding_block_ids.get(b_sib.id, set())
+                    )
+                    b_sib.status = BlockStatus.FALLBACK_ORIGINAL
+                    b_sib.translation_provenance = "fallback_original"
+                    if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in b_sib.warnings:
+                        b_sib.warnings.append("TRANSLATED_BLOCK_OVERLAP_FALLBACK")
+                    issues.append(
+                        ValidationIssue(
+                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                            job_id=job_id,
+                            document_id=document.id,
+                            page_index=p_idx,
+                            block_id=b_sib.id,
+                            bbox=b_sib.bbox,
+                            code="TRANSLATED_BLOCK_OVERLAP_FALLBACK",
+                            severity=IssueSeverity.WARNING,
+                            message=(
+                                f"分割された兄弟ブロック（{peer_ids}）と矩形が大きく重複しているため、"
+                                "日英混在や分割数式の崩れを防ぎ両方とも原文要素を保持しました。"
+                            ),
+                            details={"colliding_block_ids": peer_ids},
+                            fallback_applied=True,
+                        )
+                    )
+
+                def _overlap_keep_sort_key(
+                    b: Block,
+                ) -> tuple[float, int, int, float, float, str]:
+                    area = max(0.0, float(b.bbox[2]) - float(b.bbox[0])) * max(
+                        0.0, float(b.bbox[3]) - float(b.bbox[1])
+                    )
+                    trans_chars = len((b.effective_translation or "").strip())
+                    src_chars = len((b.source_text or "").strip())
+                    return (
+                        -round(area, 2),
+                        -trans_chars,
+                        -src_chars,
+                        round(float(b.bbox[1]), 3),
+                        round(float(b.bbox[0]), 3),
+                        b.id,
+                    )
+
+                block_by_id_page = {b.id: b for b in candidate_trans_blocks}
+                kept_overlap_ids: set[str] = set()
+                loser_bboxes_by_winner: dict[str, list[list[float]]] = {}
+                loser_ids_by_winner: dict[str, list[str]] = {}
+                for b_col in sorted(
+                    (
+                        b
+                        for b in candidate_trans_blocks
+                        if b.id in colliding_block_ids and b.id not in both_fallback_ids
+                    ),
+                    key=_overlap_keep_sort_key,
+                ):
+                    kept_peers = sorted(
+                        pid
+                        for pid in colliding_block_ids[b_col.id]
+                        if pid in kept_overlap_ids and pid not in both_fallback_ids
+                    )
+                    if not kept_peers:
+                        kept_overlap_ids.add(b_col.id)
+                        continue
+                    b_col.status = BlockStatus.FALLBACK_ORIGINAL
+                    b_col.translation_provenance = "fallback_original"
+                    if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in b_col.warnings:
+                        b_col.warnings.append("TRANSLATED_BLOCK_OVERLAP_FALLBACK")
+                    issues.append(
+                        ValidationIssue(
+                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                            job_id=job_id,
+                            document_id=document.id,
+                            page_index=p_idx,
+                            block_id=b_col.id,
+                            bbox=b_col.bbox,
+                            code="TRANSLATED_BLOCK_OVERLAP_FALLBACK",
+                            severity=IssueSeverity.WARNING,
+                            message=(
+                                f"より大きい翻訳ブロック（{kept_peers}）と矩形が大きく重複しているため、"
+                                "行の重なりを防ぎ小さい側のみ原文要素を保持しました。"
+                            ),
+                            details={"colliding_block_ids": kept_peers},
+                            fallback_applied=True,
+                        )
+                    )
+                    for pid in kept_peers:
+                        loser_bboxes_by_winner.setdefault(pid, []).append(b_col.bbox)
+                        loser_ids_by_winner.setdefault(pid, []).append(b_col.id)
+
+                render_bbox_by_id: dict[str, tuple[list[float], bool, bool]] = {}
+                src_page = src_doc[p_idx]
+                for winner_id, loser_boxes in loser_bboxes_by_winner.items():
+                    w_blk = block_by_id_page[winner_id]
+                    trimmed_bbox, trimmed_top, trimmed_bot = _trim_bbox_avoiding_y_overlap(
+                        w_blk.bbox,
+                        loser_boxes,
+                        margin=1.0,
+                    )
+                    exposed_in_band = (
+                        trimmed_bbox is not None
+                        and _trimmed_band_has_exposed_winner_spans(
+                            src_page,
+                            w_blk.bbox,
+                            trimmed_bbox,
+                            trimmed_top,
+                            trimmed_bot,
+                            loser_boxes,
+                        )
+                    )
+                    if trimmed_bbox is None or exposed_in_band:
+                        loser_peers = sorted(loser_ids_by_winner.get(winner_id, []))
+                        w_blk.status = BlockStatus.FALLBACK_ORIGINAL
+                        w_blk.translation_provenance = "fallback_original"
+                        if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in w_blk.warnings:
+                            w_blk.warnings.append("TRANSLATED_BLOCK_OVERLAP_FALLBACK")
+                        fb_msg = (
+                            f"重複ブロック（{loser_peers}）を回避してトリムすると外れる帯に自身の原文スパンが残るため、"
+                            "日英重複を防ぎ両方とも原文要素を保持しました。"
+                            if exposed_in_band
+                            else (
+                                f"重複ブロック（{loser_peers}）を回避した残り領域が狭く収まらないため、"
+                                "両方とも原文要素を保持しました。"
+                            )
+                        )
+                        fb_details: dict = {"colliding_block_ids": loser_peers}
+                        if exposed_in_band and trimmed_bbox is not None:
+                            fb_details["trimmed_bbox"] = trimmed_bbox
                         issues.append(
                             ValidationIssue(
                                 id=f"iss-{uuid.uuid4().hex[:10]}",
                                 job_id=job_id,
                                 document_id=document.id,
                                 page_index=p_idx,
-                                block_id=b_col.id,
-                                bbox=b_col.bbox,
+                                block_id=w_blk.id,
+                                bbox=w_blk.bbox,
                                 code="TRANSLATED_BLOCK_OVERLAP_FALLBACK",
                                 severity=IssueSeverity.WARNING,
-                                message=(
-                                    f"隣接する翻訳ブロック（{peer_ids}）と矩形が大きく重複しているため、"
-                                    "行の重なりや分割数式の崩れを防ぎ原文要素を保持しました。"
-                                ),
-                                details={"colliding_block_ids": peer_ids},
+                                message=fb_msg,
+                                details=fb_details,
                                 fallback_applied=True,
                             )
                         )
+                        continue
+                    render_bbox_by_id[winner_id] = (trimmed_bbox, trimmed_top, trimmed_bot)
 
-                # Collect all initial protected bounding boxes on this page
+                # Collect all initial protected bounding boxes on this page (including all
+                # FALLBACK_ORIGINAL blocks so overlap losers are never redacted or overwritten).
                 protected_boxes: list[list[float]] = [
                     b.bbox
                     for b in page_blocks
@@ -5150,7 +5910,9 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     )
 
                 # Phase 1: Intrinsic per-block checks (order-independent) before spatial convergence
-                provisional_items: list[tuple[Block, float, list[str], list[InlineMathSpan]]] = []
+                provisional_items: list[
+                    tuple[Block, float, list[str], list[InlineMathSpan], list[float], float]
+                ] = []
                 for blk in page_blocks:
                     if blk.status not in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED):
                         continue
@@ -5178,6 +5940,55 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         )
                         continue
 
+                    # Helper to lazily inspect original PDF lines inside `blk.bbox` once
+                    raw_clip_lines_cache: list[dict] | None = None
+
+                    def _get_raw_clip_lines() -> list[dict]:
+                        nonlocal raw_clip_lines_cache
+                        if raw_clip_lines_cache is not None:
+                            return raw_clip_lines_cache
+                        lines_found: list[dict] = []
+                        try:
+                            clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(blk.bbox))
+                            for b_item in clip_dict.get("blocks", []):
+                                if b_item.get("type", 0) != 0:
+                                    continue
+                                for ln in b_item.get("lines", []):
+                                    lb = ln.get("bbox")
+                                    if isinstance(lb, (list, tuple)) and len(lb) == 4:
+                                        mid_y = (float(lb[1]) + float(lb[3])) * 0.5
+                                        if mid_y < float(blk.bbox[1]) - 0.5 or mid_y > float(blk.bbox[3]) + 0.5:
+                                            continue
+                                    lines_found.append(ln)
+                        except Exception:
+                            lines_found = []
+                        raw_clip_lines_cache = lines_found
+                        return raw_clip_lines_cache
+
+                    preserved_tex_ctrls: set[str] = set()
+                    if any(_is_disallowed_control_codepoint(ord(c)) for c in restored_text):
+                        for ln in _get_raw_clip_lines():
+                            for sp in ln.get("spans", []):
+                                font_name = str(sp.get("font", ""))
+                                if not _is_tex_math_ctrl_preserved_font(font_name):
+                                    continue
+                                norm_sp = _normalize_extracted_span_text(
+                                    str(sp.get("text", "")),
+                                    font_name,
+                                )
+                                for ch in norm_sp:
+                                    if _is_disallowed_control_codepoint(ord(ch)):
+                                        preserved_tex_ctrls.add(ch)
+
+                    # Sanitize minority isolated (whitespace-adjacent) control characters
+                    # without dropping the entire paragraph; TeX math font glyphs,
+                    # math-internal, or majority-garbled control characters remain untouched
+                    # so pre-redaction glyph checks fall back cleanly.
+                    restored_text, dropped_ctrl_records = _sanitize_minority_control_chars(
+                        restored_text,
+                        preserved_chars=preserved_tex_ctrls,
+                    )
+
                     # Pre-redaction check 2: Verify all characters have glyphs in active rendering fonts
                     missing_glyphs = _find_unrenderable_chars(
                         restored_text,
@@ -5200,25 +6011,52 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         )
                         continue
 
+                    if dropped_ctrl_records:
+                        dropped_cps = [rec["codepoint"] for rec in dropped_ctrl_records]
+                        if "CONTROL_CHAR_DROPPED" not in blk.warnings:
+                            blk.warnings.append("CONTROL_CHAR_DROPPED")
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=blk.id,
+                                bbox=blk.bbox,
+                                code="CONTROL_CHAR_DROPPED",
+                                severity=IssueSeverity.WARNING,
+                                message=(
+                                    f"空白に隣接する未マップ制御文字（{', '.join(dropped_cps)}）を除去して組版しました。"
+                                ),
+                                details={
+                                    "dropped_codepoints": dropped_cps,
+                                    "dropped_chars": dropped_ctrl_records,
+                                },
+                                fallback_applied=False,
+                            )
+                        )
+
                     # Normalize known TeX operator variation selectors before width measurement & rendering
                     render_ready_text = normalize_for_pdf_rendering(restored_text)
 
-                    # Refresh structured inline math spans from original PDF page if not yet populated
-                    if not blk.inline_math_spans:
+                    # Inspect original PDF lines inside `blk.bbox` to compute non-subscript
+                    # character-weighted mode font size (never relying on span-averaged
+                    # `blk.font_size_pt`, which drops below 8pt on subscript-heavy 10pt prose)
+                    # and refresh inline math spans when not yet populated.
+                    raw_clip_lines = _get_raw_clip_lines()
+
+                    source_ref_font_size = (
+                        _estimate_non_subscript_mode_font_size(raw_clip_lines)
+                        if raw_clip_lines
+                        else None
+                    )
+
+                    if not blk.inline_math_spans and raw_clip_lines:
                         try:
-                            src_page = src_doc[p_idx]
-                            clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(blk.bbox))
-                            raw_clip_lines = [
-                                ln
-                                for b_item in clip_dict.get("blocks", [])
-                                if b_item.get("type", 0) == 0
-                                for ln in b_item.get("lines", [])
-                            ]
-                            if raw_clip_lines:
-                                blk.inline_math_spans = extract_inline_math_spans(
-                                    _merge_horizontal_visual_lines(raw_clip_lines),
-                                    src_page.get_drawings(),
-                                )
+                            blk.inline_math_spans = extract_inline_math_spans(
+                                _merge_horizontal_visual_lines(raw_clip_lines),
+                                src_page.get_drawings(),
+                            )
                         except Exception:
                             pass
 
@@ -5319,16 +6157,31 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             )
                             continue
 
-                    # Fit Japanese lines within bbox respecting min_font_size_pt (Section 12).
-                    # For split siblings adjacent to a protected formula seam, shift line 1 baseline
-                    # down slightly (accounting for CJK ascender ~1.14em) and tighten vertical slack
-                    # so rendered glyph boxes never protrude across the seam into protected math.
-                    first_baseline_em = 1.20 if blk.split_role == "bottom" else 0.95
-                    vertical_slack_em = 0.15 if blk.split_role == "top" else 0.45
+                    # Fit Japanese lines within bbox respecting effective_min_font (Section 12).
+                    # For split siblings or overlap-trimmed blocks adjacent to a protected seam,
+                    # shift line 1 baseline down slightly (accounting for CJK ascender ~1.14em) and
+                    # tighten vertical slack so rendered glyph boxes never protrude across the seam.
+                    fit_bbox, trimmed_top, trimmed_bot = render_bbox_by_id.get(
+                        blk.id, (blk.bbox, False, False)
+                    )
+                    first_baseline_em = (
+                        1.20 if (blk.split_role == "bottom" or trimmed_top) else 0.95
+                    )
+                    vertical_slack_em = (
+                        0.15 if (blk.split_role == "top" or trimmed_bot) else 0.45
+                    )
+                    effective_min_font = resolve_effective_min_font_size(
+                        job_config.min_font_size_pt,
+                        source_ref_font_size,
+                    )
+                    fit_initial_font = min(
+                        source_ref_font_size if source_ref_font_size is not None else blk.font_size_pt,
+                        11.0,
+                    )
                     fitted_size, wrapped_lines, fits = fit_japanese_text_in_bbox(
                         text=render_ready_text,
-                        bbox=blk.bbox,
-                        initial_font_size=min(blk.font_size_pt, 11.0),
+                        bbox=fit_bbox,
+                        initial_font_size=fit_initial_font,
                         min_font_size=job_config.min_font_size_pt,
                         ja_font=ja_font_obj,
                         math_font=math_font_obj,
@@ -5336,22 +6189,39 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         first_baseline_em=first_baseline_em,
                         vertical_slack_em=vertical_slack_em,
                         symbol_font=symbol_font_obj,
+                        source_font_size=source_ref_font_size,
                     )
                     if not fits:
-                        # Section 12: Never shrink below min_font_size_pt, never delete text,
-                        # never move figures/formulas; keep original and emit overflow warning.
-                        _record_fallback(
-                            blk,
-                            "TYPESETTING_OVERFLOW_FALLBACK",
-                            (
-                                f"最小フォントサイズ（{job_config.min_font_size_pt}pt）でも枠内に収まらないため、"
-                                "訳文の切り捨てや数式への重なりを避けて原文要素を保持しました（要手動確認）。"
-                            ),
-                            {
-                                "min_font_size_pt": job_config.min_font_size_pt,
-                                "restored_text": restored_text,
-                            },
-                        )
+                        if blk.id in render_bbox_by_id:
+                            loser_peers = sorted(loser_ids_by_winner.get(blk.id, []))
+                            _record_fallback(
+                                blk,
+                                "TRANSLATED_BLOCK_OVERLAP_FALLBACK",
+                                (
+                                    f"重複ブロック（{loser_peers}）を回避した残り領域に最小フォントサイズ"
+                                    f"（{effective_min_font}pt）でも収まらないため、両方とも原文要素を保持しました。"
+                                ),
+                                {
+                                    "colliding_block_ids": loser_peers,
+                                    "trimmed_bbox": fit_bbox,
+                                    "min_font_size_pt": effective_min_font,
+                                },
+                            )
+                        else:
+                            # Section 12: Never shrink below effective_min_font, never delete text,
+                            # never move figures/formulas; keep original and emit overflow warning.
+                            _record_fallback(
+                                blk,
+                                "TYPESETTING_OVERFLOW_FALLBACK",
+                                (
+                                    f"最小フォントサイズ（{effective_min_font}pt）でも枠内に収まらないため、"
+                                    "訳文の切り捨てや数式への重なりを避けて原文要素を保持しました（要手動確認）。"
+                                ),
+                                {
+                                    "min_font_size_pt": effective_min_font,
+                                    "restored_text": restored_text,
+                                },
+                            )
                         continue
 
                     compact_render = re.sub(r"\s+", "", render_ready_text)
@@ -5388,17 +6258,19 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         continue
 
                     blk.fitted_font_size_pt = fitted_size
-                    provisional_items.append((blk, fitted_size, wrapped_lines, active_math_spans))
+                    provisional_items.append(
+                        (blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em)
+                    )
 
                 # Phase 2: Fixed-point convergence so all approved blocks & overbar clear rects
                 # are re-evaluated whenever `protected_boxes` grows, guaranteeing order independence.
                 while provisional_items:
                     newly_rejected = False
                     next_provisional: list[
-                        tuple[Block, float, list[str], list[InlineMathSpan]]
+                        tuple[Block, float, list[str], list[InlineMathSpan], list[float], float]
                     ] = []
                     for item in provisional_items:
-                        blk, fitted_size, wrapped_lines, active_math_spans = item
+                        blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em = item
                         overbar_boxes = [
                             [
                                 float(ms.orig_overbar_bbox[0]),
@@ -5409,7 +6281,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             for ms in active_math_spans
                             if ms.orig_overbar_bbox and len(ms.orig_overbar_bbox) == 4
                         ]
-                        check_boxes = [blk.bbox] + overbar_boxes
+                        check_boxes = [fit_bbox] + overbar_boxes
                         overlapping_prot = any(
                             bbox_iou(cb, pb) > 0.02
                             or bbox_intersection_ratio(pb, cb) > 0.05
@@ -5434,12 +6306,12 @@ class NativePreservingAdapter(PdfEngineAdapter):
 
                 if approved_typeset_items:
                     # Redact ONLY the approved translated text bounding boxes while preserving 100% of images & vector line art
-                    for blk, _, _, _ in approved_typeset_items:
+                    for blk, _, _, _, fit_bbox, _ in approved_typeset_items:
                         rx0, ry0, rx1, ry1 = (
-                            float(blk.bbox[0]),
-                            float(blk.bbox[1]),
-                            float(blk.bbox[2]),
-                            float(blk.bbox[3]),
+                            float(fit_bbox[0]),
+                            float(fit_bbox[1]),
+                            float(fit_bbox[2]),
+                            float(fit_bbox[3]),
                         )
                         # Ensure redaction rect never clips the border of any adjacent protected box
                         # (top, bottom, left, right) so adjacent FALLBACK_ORIGINAL / PROTECTED_SKIP
@@ -5468,7 +6340,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     # Clear any inline radical vinculum bar from the original English position
                     # for blocks that are being re-typeset, subtracting all protected_boxes
                     # so protected text or vector graphics adjacent to the overbar are never erased.
-                    for blk, _, _, active_math_spans in approved_typeset_items:
+                    for blk, _, _, active_math_spans, _, _ in approved_typeset_items:
                         for mspan in active_math_spans:
                             if mspan.orig_overbar_bbox and len(mspan.orig_overbar_bbox) == 4:
                                 ox0, oy0, ox1, oy1 = (
@@ -5494,6 +6366,8 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         tuple[
                             Block,
                             float,
+                            list[float],
+                            float,
                             list[
                                 tuple[
                                     list[tuple[str, pymupdf.Font | None, str, float, float, float]],
@@ -5503,7 +6377,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         ]
                     ] = []
                     uses_symbol_font = False
-                    for blk, fitted_size, wrapped_lines, active_math_spans in approved_typeset_items:
+                    for blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em in approved_typeset_items:
                         blk_plans = []
                         for line_str in wrapped_lines:
                             styled_runs, overbars, _, _, _ = _build_styled_line_plan(
@@ -5522,7 +6396,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             ):
                                 uses_symbol_font = True
                             blk_plans.append((styled_runs, overbars))
-                        page_line_plans.append((blk, fitted_size, blk_plans))
+                        page_line_plans.append((blk, fitted_size, fit_bbox, first_baseline_em, blk_plans))
 
                     if font_path and font_path.exists():
                         mpage.insert_font(fontname=ja_font_tag, fontfile=str(font_path))
@@ -5538,11 +6412,10 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     ):
                         mpage.insert_font(fontname=symbol_font_tag, fontfile=str(symbol_font_path))
 
-                    for blk, fitted_size, blk_plans in page_line_plans:
+                    for blk, fitted_size, fit_bbox, first_baseline_em, blk_plans in page_line_plans:
                         line_height = fitted_size * 1.32
-                        first_baseline_em = 1.20 if blk.split_role == "bottom" else 0.95
-                        cursor_y = blk.bbox[1] + fitted_size * first_baseline_em
-                        base_x = float(blk.bbox[0])
+                        cursor_y = fit_bbox[1] + fitted_size * first_baseline_em
+                        base_x = float(fit_bbox[0])
                         for styled_runs, overbars in blk_plans:
                             for r_tag, _r_font, r_text, x_off, y_off, r_fs in styled_runs:
                                 mpage.insert_text(
@@ -5720,7 +6593,12 @@ class NativePreservingAdapter(PdfEngineAdapter):
                 p_manual = manual_by_page.get(p_idx, [])
 
                 protected_list: list[tuple[str, list[float]]] = []
-                translated_bboxes: list[list[float]] = []
+                translated_bboxes: list[list[float]] = [
+                    b.bbox
+                    for b in p_blocks
+                    if not is_roundtrip_only
+                    and b.status in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED)
+                ]
 
                 for b in p_blocks:
                     if is_roundtrip_only:
@@ -5731,8 +6609,6 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         BlockKind.TABLE,
                     ):
                         protected_list.append((b.id, b.bbox))
-                    elif b.status in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED):
-                        translated_bboxes.append(b.bbox)
 
                 for r in p_manual:
                     if r.mode != ProtectionMode.TRANSLATE_AS_BODY:
@@ -5769,6 +6645,7 @@ TYPESETTING_ISSUE_CODES: frozenset[str] = frozenset(
         "INLINE_MATH_HIERARCHY_FALLBACK",
         "TYPESETTING_OVERFLOW_FALLBACK",
         "PROTECTED_REGION_OVERLAP_FALLBACK",
+        "CONTROL_CHAR_DROPPED",
     }
 )
 
@@ -6258,28 +7135,30 @@ def fit_japanese_text_in_bbox(
     vertical_slack_em: float = 0.45,
     *,
     symbol_font: pymupdf.Font | None = None,
+    source_font_size: float | None = None,
 ) -> tuple[float, list[str], bool]:
-    """Find the largest font size in `[min_font_size, initial_font_size]` (step 0.5pt)
+    """Find the largest font size in `[effective_min_font_size, initial_font_size]` (step 0.5pt)
     such that the wrapped text (including any superscript/hat/radical top ascent,
     subscript bottom descent, and every wrapped line's horizontal extent) fits
     inside `bbox` width and height.
     Returns `(fitted_font_size, lines, fits_in_box)`.
     """
+    effective_min = resolve_effective_min_font_size(min_font_size, source_font_size)
     raw_w = float(bbox[2]) - float(bbox[0])
     raw_h = float(bbox[3]) - float(bbox[1])
     if raw_w <= 0.0 or raw_h <= 0.0:
-        return round(min_font_size, 2), [], False
+        return round(effective_min, 2), [], False
     box_w = raw_w
     box_h = raw_h
-    start_sz = max(min_font_size, initial_font_size)
+    start_sz = max(effective_min, initial_font_size)
 
     candidate_sizes: list[float] = []
     sz = start_sz
-    while sz >= min_font_size - 1e-6:
-        candidate_sizes.append(max(min_font_size, sz))
+    while sz >= effective_min - 1e-6:
+        candidate_sizes.append(max(effective_min, sz))
         sz -= 0.5
-    if candidate_sizes and candidate_sizes[-1] > min_font_size + 1e-6:
-        candidate_sizes.append(min_font_size)
+    if candidate_sizes and candidate_sizes[-1] > effective_min + 1e-6:
+        candidate_sizes.append(effective_min)
 
     char_cache: dict[tuple[str, float], tuple[str, pymupdf.Font | None, float]] = {}
     min_size_lines: list[str] | None = None
@@ -6295,7 +7174,7 @@ def fit_japanese_text_in_bbox(
             symbol_font=symbol_font,
             _char_cache=char_cache,
         )
-        if abs(sz - min_font_size) <= 1e-6:
+        if abs(sz - effective_min) <= 1e-6:
             min_size_lines = lines
         line_h = sz * 1.32
         extra_bottom = 0.0
@@ -6332,14 +7211,14 @@ def fit_japanese_text_in_bbox(
         if vertical_fits and horizontal_fits:
             return round(sz, 2), lines, True
 
-    # Even at min_font_size it overflows vertically or horizontally
+    # Even at effective_min it overflows vertically or horizontally
     min_lines = (
         min_size_lines
         if min_size_lines is not None
         else wrap_japanese_kinsoku(
             text,
             box_w,
-            min_font_size,
+            effective_min,
             ja_font=ja_font,
             math_font=math_font,
             inline_math_spans=inline_math_spans,
@@ -6347,4 +7226,4 @@ def fit_japanese_text_in_bbox(
             _char_cache=char_cache,
         )
     )
-    return round(min_font_size, 2), min_lines, False
+    return round(effective_min, 2), min_lines, False

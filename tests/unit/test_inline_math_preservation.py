@@ -5,6 +5,7 @@ pre-redaction fallback safety, font selection, and structured math typesetting.
 from __future__ import annotations
 
 from pathlib import Path
+import unicodedata
 
 import pymupdf
 import pytest
@@ -24,12 +25,17 @@ from backend.domain.models import (
     TranslationJobConfig,
 )
 from backend.pdf.adapters.native_preserving_adapter import (
+    ABSOLUTE_MIN_FONT_SIZE_PT,
     NativePreservingAdapter,
     _build_styled_line_plan,
     _fix_embedded_tounicode_smp,
+    _join_line_spans_with_ranges,
+    _normalize_lines_for_extraction,
+    _sanitize_minority_control_chars,
     extract_inline_math_spans,
     fit_japanese_text_in_bbox,
     mask_inline_protected_elements,
+    resolve_effective_min_font_size,
     unmask_inline_protected_elements,
     wrap_japanese_kinsoku,
 )
@@ -1091,16 +1097,16 @@ def test_item4_tounicode_cmap_formats_and_original_font_protection(tmp_path: Pat
 
 
 def test_item5_overlapping_translated_blocks_fallback_to_original(tmp_path: Path) -> None:
-    """Item 5: When two translatable blocks on the same page deeply overlap vertically
-    (such as `page-5:block-13`..`14` or `page-7:block-26`..`27`), both blocks must safely
-    fall back to `BlockStatus.FALLBACK_ORIGINAL` with `TRANSLATED_BLOCK_OVERLAP_FALLBACK`
-    before redaction so rendered Japanese lines never collide and split fractions stay intact.
+    """Item 5 (one-sided overlap fallback): When two translatable blocks on the same page
+    deeply overlap vertically, keep the larger block (`b1`, greater area and char count)
+    translated and fall back ONLY the smaller block (`b2`) to `BlockStatus.FALLBACK_ORIGINAL`
+    with `TRANSLATED_BLOCK_OVERLAP_FALLBACK` before redaction.
     """
     pdf_path = tmp_path / "overlap_blocks.pdf"
     doc = pymupdf.open()
     page = doc.new_page(width=612, height=792)
     page.insert_text(pymupdf.Point(318, 450), "Upper split paragraph line with {P*_2, ..., P*_14}", fontsize=9.0)
-    page.insert_text(pymupdf.Point(318, 468), "Lower split paragraph continuation line in original PDF", fontsize=9.0)
+    page.insert_text(pymupdf.Point(318, 482), "Lower split paragraph continuation line in original PDF", fontsize=9.0)
     doc.save(str(pdf_path))
     doc.close()
 
@@ -1129,7 +1135,7 @@ def test_item5_overlapping_translated_blocks_fallback_to_original(tmp_path: Path
         id="doc-overlap-test:page-0:block-14",
         page_index=0,
         reading_order=1,
-        bbox=[317.95, 457.01, 558.20, 479.45],
+        bbox=[317.95, 457.01, 558.20, 485.00],
         kind=BlockKind.PARAGRAPH,
         source_text="Lower split paragraph continuation line in original PDF",
         masked_source_text="Lower split paragraph continuation line in original PDF",
@@ -1150,18 +1156,28 @@ def test_item5_overlapping_translated_blocks_fallback_to_original(tmp_path: Path
         job_config=TranslationJobConfig(),
     )
 
-    assert updated_blocks[0].status == BlockStatus.FALLBACK_ORIGINAL
+    assert updated_blocks[0].status == BlockStatus.TRANSLATED
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in updated_blocks[0].warnings
     assert updated_blocks[1].status == BlockStatus.FALLBACK_ORIGINAL
-    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in updated_blocks[0].warnings
     assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in updated_blocks[1].warnings
-    assert sum(1 for iss in issues if iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK") == 2
+    assert sum(1 for iss in issues if iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK") == 1
+    assert issues[0].block_id == b2.id
 
     out_doc = pymupdf.open(str(mono_out))
-    out_txt = out_doc[0].get_text("text")
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
     out_doc.close()
-    assert "Upper split paragraph line" in out_txt
+    assert "上側の分割段落の日本語訳" in out_txt
+    assert "下側の分割段落の日本語訳です" not in out_txt
     assert "Lower split paragraph continuation line" in out_txt
-    assert "上側の分割段落" not in out_txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_out,
+        blocks=updated_blocks,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
 
 
 def test_item6_case1_placeholder_missing_dup_unknown_altered(tmp_path: Path) -> None:
@@ -3350,4 +3366,1156 @@ def test_conflicting_nested_vs_flat_and_depth3_never_silently_flattened(tmp_path
     assert "ORIGINAL_CONFLICT" in mono_txt
     assert "ORIGINAL_DEEP3" in mono_txt
     assert "ORIGINAL_WRAPSPLIT" in mono_txt
+
+
+def test_control_char_tex_mapping_and_minority_sanitization(tmp_path: Path) -> None:
+    """Requirement 1: Control characters from TeX OML/OT1/OMS fonts are mapped to
+    Greek/math Unicode during extraction; unmapped minority control chars (e.g. U+0002/U+0003)
+    are stripped rather than dropping an entire paragraph, while majority-garbled blocks
+    still trigger UNRENDERABLE_GLYPH_FALLBACK.
+    """
+    # 1. Extraction-level TeX OML/OMS mapping
+    raw_lines = [
+        {
+            "bbox": [40.0, 50.0, 260.0, 65.0],
+            "spans": [
+                {"text": "Phase ", "font": "Times-Roman", "size": 10.0, "bbox": [40.0, 50.0, 70.0, 62.0]},
+                {"text": "\x08", "font": "ABCDEF+TXMI", "size": 10.0, "bbox": [70.0, 50.0, 78.0, 62.0]},
+                {"text": " and ", "font": "Times-Roman", "size": 10.0, "bbox": [78.0, 50.0, 98.0, 62.0]},
+                {"text": "\x03", "font": "CMMI10", "size": 10.0, "bbox": [98.0, 50.0, 106.0, 62.0]},
+                {"text": " ", "font": "Times-Roman", "size": 10.0, "bbox": [106.0, 50.0, 109.0, 62.0]},
+                {"text": "\x02", "font": "CMSY10", "size": 10.0, "bbox": [109.0, 50.0, 117.0, 62.0]},
+                {"text": " ", "font": "Times-Roman", "size": 10.0, "bbox": [117.0, 50.0, 120.0, 62.0]},
+                {"text": "\x02", "font": "RTXMI", "size": 10.0, "bbox": [120.0, 50.0, 128.0, 62.0]},
+            ],
+        }
+    ]
+    norm_lines = _normalize_lines_for_extraction(raw_lines)
+    joined, _ = _join_line_spans_with_ranges(norm_lines[0]["spans"])
+    assert joined == "Phase Φ and Λ × Θ"
+
+    # Unmapped minority control char in unknown font is stripped cleanly ONLY when isolated & whitespace-adjacent
+    unmapped_lines = [
+        {
+            "bbox": [40.0, 70.0, 260.0, 85.0],
+            "spans": [
+                {"text": "We compute ", "font": "UnknownFont", "size": 10.0, "bbox": [40.0, 70.0, 95.0, 82.0]},
+                {"text": "\x02", "font": "UnknownFont", "size": 10.0, "bbox": [95.0, 70.0, 102.0, 82.0]},
+                {"text": " across all subcarriers.", "font": "UnknownFont", "size": 10.0, "bbox": [102.0, 70.0, 210.0, 82.0]},
+            ],
+        }
+    ]
+    norm_unmapped = _normalize_lines_for_extraction(unmapped_lines)
+    joined_unmapped, _ = _join_line_spans_with_ranges(norm_unmapped[0]["spans"])
+    assert "\x02" not in joined_unmapped
+    assert "We compute across all subcarriers." == joined_unmapped
+
+    # Math-internal control char (sandwiched or attached to non-whitespace across spans) MUST NOT be stripped
+    math_internal_lines = [
+        {
+            "bbox": [40.0, 90.0, 260.0, 105.0],
+            "spans": [
+                {"text": "For value x", "font": "UnknownFont", "size": 10.0, "bbox": [40.0, 90.0, 95.0, 102.0]},
+                {"text": "\x02", "font": "UnknownFont", "size": 10.0, "bbox": [95.0, 90.0, 100.0, 102.0]},
+                {"text": "y across all subcarriers.", "font": "UnknownFont", "size": 10.0, "bbox": [100.0, 90.0, 210.0, 102.0]},
+            ],
+        }
+    ]
+    norm_math_internal = _normalize_lines_for_extraction(math_internal_lines)
+    joined_math_internal, _ = _join_line_spans_with_ranges(norm_math_internal[0]["spans"])
+    assert "x\x02y" in joined_math_internal
+
+    # 2. Typesetting pre-redaction behavior: isolated minority control chars drop with CONTROL_CHAR_DROPPED;
+    # math-internal (non-whitespace-sandwiched) and majority-garbled blocks trigger UNRENDERABLE_GLYPH_FALLBACK.
+    pdf_path = tmp_path / "ctrl_sanitize.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=500, height=400)
+    page.insert_text(pymupdf.Point(40, 60), "ORIGINAL_MINORITY_PARAGRAPH", fontsize=10.0)
+    page.insert_text(pymupdf.Point(40, 160), "ORIGINAL_MAJORITY_GARBLED", fontsize=10.0)
+    page.insert_text(pymupdf.Point(40, 260), "ORIGINAL_MATH_INTERNAL_CTRL", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-ctrl-test",
+        original_filename="ctrl_sanitize.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    b_minority = Block(
+        id="doc-ctrl-test:page-0:block-1",
+        page_index=0,
+        bbox=[40.0, 45.0, 420.0, 100.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="ORIGINAL_MINORITY_PARAGRAPH",
+        masked_source_text="ORIGINAL_MINORITY_PARAGRAPH {v1} {v2}",
+        protected_items=[
+            ProtectedItem(placeholder="{v1}", kind=ProtectedItemKind.INLINE_FORMULA, original_text="\x02"),
+            ProtectedItem(placeholder="{v2}", kind=ProtectedItemKind.INLINE_FORMULA, original_text="\x03"),
+        ],
+        translation_text="位相 {v1} および振幅 {v2} は全サブキャリアにわたって高精度に推定される。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+    b_majority = Block(
+        id="doc-ctrl-test:page-0:block-2",
+        page_index=0,
+        bbox=[40.0, 145.0, 420.0, 200.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="ORIGINAL_MAJORITY_GARBLED",
+        translation_text="\x02\x03\x04\x05\x06ab",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+    b_math_internal = Block(
+        id="doc-ctrl-test:page-0:block-3",
+        page_index=0,
+        bbox=[40.0, 245.0, 420.0, 300.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="ORIGINAL_MATH_INTERNAL_CTRL",
+        translation_text="数式 x\x02y はこの実験全体で一定の値を保つ。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "ctrl_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=[b_minority, b_majority, b_math_internal],
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-ctrl",
+    )
+
+    assert updated[0].status == BlockStatus.TRANSLATED
+    assert "UNRENDERABLE_GLYPH_FALLBACK" not in updated[0].warnings
+    assert "CONTROL_CHAR_DROPPED" in updated[0].warnings
+    ctrl_issues = [iss for iss in issues if iss.code == "CONTROL_CHAR_DROPPED"]
+    assert len(ctrl_issues) == 1
+    assert ctrl_issues[0].fallback_applied is False
+    assert ctrl_issues[0].details["dropped_codepoints"] == ["U+0002", "U+0003"]
+
+    assert updated[1].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "UNRENDERABLE_GLYPH_FALLBACK" in updated[1].warnings
+    assert updated[2].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "UNRENDERABLE_GLYPH_FALLBACK" in updated[2].warnings
+    assert "CONTROL_CHAR_DROPPED" not in updated[2].warnings
+    assert sum(1 for iss in issues if iss.code == "UNRENDERABLE_GLYPH_FALLBACK") == 2
+
+    out_doc = pymupdf.open(str(mono_out))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "全サブキャリアにわたって高精度に推定される" in out_txt
+    assert "ORIGINAL_MAJORITY_GARBLED" in out_txt
+    assert "ORIGINAL_MATH_INTERNAL_CTRL" in out_txt
+    assert "\x02" not in out_txt and "\x03" not in out_txt
+
+
+def test_min_font_size_follows_source_down_to_absolute_floor(tmp_path: Path) -> None:
+    """Requirement 2: `fit_japanese_text_in_bbox` / `typeset_and_export` lowers the minimum
+    font size to the block's original font size (floored at ABSOLUTE_MIN_FONT_SIZE_PT=6.5pt)
+    so <8pt figure axis labels fit, while body paragraphs (>=8pt) keep the 8.0pt floor.
+    """
+    assert ABSOLUTE_MIN_FONT_SIZE_PT == 6.5
+    assert resolve_effective_min_font_size(8.0, 10.0) == 8.0
+    assert resolve_effective_min_font_size(8.0, 7.0) == 7.0
+    assert resolve_effective_min_font_size(8.0, 5.5) == 6.5
+
+    cfg = AppConfig(runtime_dir=tmp_path / "rt")
+    ja_font = pymupdf.Font(fontfile=str(cfg.font_serif_path)) if cfg.font_serif_path else None
+    assert ja_font is not None
+
+    label_text = "時間 (秒)"
+    w_at_7 = ja_font.text_length(label_text, 7.0)
+    w_at_8 = ja_font.text_length(label_text, 8.0)
+    # Choose a bbox width strictly between 7.0pt width and 8.0pt width
+    target_w = (w_at_7 + w_at_8) / 2.0
+    assert w_at_7 < target_w < w_at_8
+    label_bbox = [50.0, 50.0, 50.0 + target_w, 60.0]
+
+    # Without source_font_size (legacy 8.0pt floor): overflows
+    sz_8, _, fits_8 = fit_japanese_text_in_bbox(
+        label_text,
+        label_bbox,
+        initial_font_size=7.0,
+        min_font_size=8.0,
+        ja_font=ja_font,
+    )
+    assert fits_8 is False
+    assert sz_8 == 8.0
+
+    # With source_font_size=7.0: fits cleanly at 7.0pt
+    sz_7, lines_7, fits_7 = fit_japanese_text_in_bbox(
+        label_text,
+        label_bbox,
+        initial_font_size=7.0,
+        min_font_size=8.0,
+        ja_font=ja_font,
+        source_font_size=7.0,
+    )
+    assert fits_7 is True
+    assert sz_7 == 7.0
+    assert lines_7 == [label_text]
+
+    # End-to-end: 7.0pt axis label renders, while 10.0pt body paragraph still respects 8.0pt floor
+    pdf_path = tmp_path / "axis_label_fit.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_text(pymupdf.Point(label_bbox[0], label_bbox[3] - 1.5), "Time (s)", fontsize=7.0)
+    page.insert_text(pymupdf.Point(50, 150), "ORIGINAL_BODY_OVERFLOW", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-axis-fit",
+        original_filename="axis_label_fit.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    blk_label = Block(
+        id="doc-axis-fit:page-0:block-1",
+        page_index=0,
+        bbox=label_bbox,
+        kind=BlockKind.PARAGRAPH,
+        source_text="Time (s)",
+        translation_text=label_text,
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=7.0,
+    )
+    # Body paragraph that fits at 7.0pt but NOT at 8.0pt -> must stay >= 8.0pt and fall back!
+    body_text = "これは10ptの本文段落であり8ptでは収まらないテスト文です。"
+    body_w_at_7 = ja_font.text_length(body_text, 7.0)
+    body_w_at_8 = ja_font.text_length(body_text, 8.0)
+    body_box_w = (body_w_at_7 + body_w_at_8) / 2.0
+    blk_body = Block(
+        id="doc-axis-fit:page-0:block-2",
+        page_index=0,
+        bbox=[50.0, 138.0, 50.0 + body_box_w, 152.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="ORIGINAL_BODY_OVERFLOW",
+        translation_text=body_text,
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+
+    adapter = NativePreservingAdapter(config=cfg)
+    mono_out = tmp_path / "axis_fit_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=[blk_label, blk_body],
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-axis-fit",
+    )
+    assert updated[0].status == BlockStatus.TRANSLATED
+    assert updated[0].fitted_font_size_pt == 7.0
+    assert updated[1].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TYPESETTING_OVERFLOW_FALLBACK" in updated[1].warnings
+    of_issues = [iss for iss in issues if iss.code == "TYPESETTING_OVERFLOW_FALLBACK"]
+    assert len(of_issues) == 1
+    assert of_issues[0].details["min_font_size_pt"] == 8.0
+    assert "8.0pt" in of_issues[0].message
+
+    # Also verify overflowing 7.0pt label reports eff_min=7.0 in both message and details
+    blk_label_overflow = Block(
+        id="doc-axis-fit:page-0:block-3",
+        page_index=0,
+        bbox=[label_bbox[0], label_bbox[1], label_bbox[0] + w_at_7 * 0.6, label_bbox[3]],
+        kind=BlockKind.PARAGRAPH,
+        source_text="Time (s)",
+        translation_text=label_text,
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=7.0,
+    )
+    updated_lo, issues_lo = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=[blk_label_overflow],
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=tmp_path / "axis_label_of.pdf",
+        dual_output_path=None,
+        job_id="job-axis-of",
+    )
+    assert updated_lo[0].status == BlockStatus.FALLBACK_ORIGINAL
+    lo_iss = [iss for iss in issues_lo if iss.code == "TYPESETTING_OVERFLOW_FALLBACK"]
+    assert len(lo_iss) == 1
+    assert lo_iss[0].details["min_font_size_pt"] == 7.0
+    assert "7.0pt" in lo_iss[0].message
+
+
+def test_subscript_heavy_10pt_body_never_shrinks_below_8pt(tmp_path: Path) -> None:
+    """Audit #6: A 10pt body paragraph containing many small subscript spans must NOT
+    drop its overflow floor below 8.0pt even if span-averaged `blk.font_size_pt` < 8.0pt.
+    """
+    cfg = AppConfig(runtime_dir=tmp_path / "rt")
+    ja_font = pymupdf.Font(fontfile=str(cfg.font_serif_path)) if cfg.font_serif_path else None
+    assert ja_font is not None
+
+    pdf_path = tmp_path / "subscript_heavy_10pt.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=550, height=300)
+    # Build a 10pt prose paragraph with many 5.5pt subscript spans so span-average < 8.0pt
+    page.insert_text(
+        pymupdf.Point(50.0, 65.0),
+        "We analyze the convergence behavior of the iterative estimator across terms:",
+        fontsize=10.0,
+    )
+    for line_idx, y_base in enumerate((80.0, 95.0)):
+        x = 50.0
+        start_i = line_idx * 10 + 1
+        for idx in range(start_i, start_i + 10):
+            txt = "x" if idx == start_i else ", x"
+            page.insert_text(pymupdf.Point(x, y_base), txt, fontsize=10.0)
+            x += pymupdf.get_text_length(txt, fontsize=10.0)
+            sub = str(idx)
+            page.insert_text(pymupdf.Point(x, y_base + 2.0), sub, fontsize=5.5)
+            x += pymupdf.get_text_length(sub, fontsize=5.5)
+    page.insert_text(
+        pymupdf.Point(50.0, 110.0),
+        "where all sequence values remain bounded throughout training.",
+        fontsize=10.0,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-sub-10pt",
+        original_filename="subscript_heavy_10pt.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    adapter = NativePreservingAdapter(config=cfg)
+    extracted = adapter.parse_and_extract_blocks(
+        doc_model, [0], job_config=TranslationJobConfig()
+    )
+    assert len(extracted) >= 1
+    body_blk = max(extracted, key=lambda b: len(b.source_text))
+    # Confirm span-averaged blk.font_size_pt actually dropped below 8.0pt due to subscripts
+    assert body_blk.font_size_pt < 8.0
+
+    # Pick a translation string that fits cleanly at 7.0pt in a tight single-line box,
+    # but overflows at 8.0pt. Even with blk.font_size_pt < 8.0, overflow floor stays 8.0pt!
+    ja_text = "この式はすべての添字項について収束する。"
+    w7 = ja_font.text_length(ja_text, 7.0)
+    w8 = ja_font.text_length(ja_text, 8.0)
+    tight_box_w = (w7 + w8) / 2.0
+    test_bbox = [
+        float(body_blk.bbox[0]),
+        float(body_blk.bbox[1]),
+        float(body_blk.bbox[0]) + tight_box_w,
+        float(body_blk.bbox[1]) + 14.0,
+    ]
+    blk_test = body_blk.model_copy(
+        update={
+            "bbox": test_bbox,
+            "translation_text": ja_text,
+            "status": BlockStatus.TRANSLATED,
+        }
+    )
+
+    mono_out = tmp_path / "sub_10pt_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=[blk_test],
+        page_indices=[0],
+        job_config=TranslationJobConfig(min_font_size_pt=8.0),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-sub-10pt",
+    )
+    assert updated[0].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TYPESETTING_OVERFLOW_FALLBACK" in updated[0].warnings
+    of_iss = [iss for iss in issues if iss.code == "TYPESETTING_OVERFLOW_FALLBACK"]
+    assert len(of_iss) == 1
+    assert of_iss[0].details["min_font_size_pt"] == 8.0
+    assert "8.0pt" in of_iss[0].message
+
+
+def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path: Path) -> None:
+    """Requirement 3: 3+ colliding blocks resolve deterministically regardless of input
+    list order (keeping non-overlapping larger blocks and falling back only smaller
+    colliders), while PROTECTED_REGION_OVERLAP continues to prioritize protected regions.
+    """
+    pdf_path = tmp_path / "overlap_3way.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text(pymupdf.Point(50, 70), "ORIGINAL_A", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 125), "ORIGINAL_B", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 175), "ORIGINAL_C", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 260), "PROTECTED_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 280), "ORIGINAL_NEAR_PROT", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-3way",
+        original_filename="overlap_3way.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    def _make_blocks() -> list[Block]:
+        # Chain A-B and B-C (A and C do NOT overlap):
+        # A (area=200*60=12000) > C (area=200*50=10000) > B (area=200*30=6000)
+        # Expected: A kept, C kept, ONLY B falls back!
+        blk_a = Block(
+            id="b-A",
+            page_index=0,
+            bbox=[50.0, 50.0, 250.0, 110.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="ORIGINAL_A",
+            translation_text="大きい段落Aの翻訳テキストです。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        )
+        blk_b = Block(
+            id="b-B",
+            page_index=0,
+            bbox=[50.0, 100.0, 250.0, 130.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="ORIGINAL_B",
+            translation_text="中間の小さい段落Bです。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        )
+        blk_c = Block(
+            id="b-C",
+            page_index=0,
+            bbox=[50.0, 120.0, 250.0, 170.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="ORIGINAL_C",
+            translation_text="大きい段落Cの翻訳テキストです。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        )
+        # Protected formula + overlapping translated block -> protected region still wins!
+        blk_prot = Block(
+            id="b-prot",
+            page_index=0,
+            bbox=[50.0, 240.0, 250.0, 270.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="PROTECTED_FORMULA",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        )
+        blk_near = Block(
+            id="b-near",
+            page_index=0,
+            bbox=[50.0, 262.0, 250.0, 310.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="ORIGINAL_NEAR_PROT",
+            translation_text="保護領域に重複する本文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        )
+        return [blk_a, blk_b, blk_c, blk_prot, blk_near]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    blocks_fwd = _make_blocks()
+    out_fwd = tmp_path / "3way_fwd.pdf"
+    res_fwd, _ = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks_fwd,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=out_fwd,
+        dual_output_path=None,
+        job_id="job-3way-fwd",
+    )
+
+    blocks_rev = list(reversed(_make_blocks()))
+    out_rev = tmp_path / "3way_rev.pdf"
+    res_rev, _ = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks_rev,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=out_rev,
+        dual_output_path=None,
+        job_id="job-3way-rev",
+    )
+
+    map_fwd = {b.id: (b.status, tuple(b.warnings)) for b in res_fwd}
+    map_rev = {b.id: (b.status, tuple(b.warnings)) for b in res_rev}
+    assert map_fwd == map_rev
+    assert map_fwd["b-A"] == (BlockStatus.TRANSLATED, ())
+    assert map_fwd["b-B"] == (BlockStatus.FALLBACK_ORIGINAL, ("TRANSLATED_BLOCK_OVERLAP_FALLBACK",))
+    assert map_fwd["b-C"] == (BlockStatus.TRANSLATED, ())
+    assert map_fwd["b-prot"][0] == BlockStatus.PROTECTED_SKIP
+    assert map_fwd["b-near"] == (BlockStatus.FALLBACK_ORIGINAL, ("PROTECTED_REGION_OVERLAP_FALLBACK",))
+
+    d_fwd, d_rev = pymupdf.open(str(out_fwd)), pymupdf.open(str(out_rev))
+    assert d_fwd[0].get_text("text") == d_rev[0].get_text("text")
+    txt = unicodedata.normalize("NFKC", d_fwd[0].get_text("text"))
+    d_fwd.close()
+    d_rev.close()
+    assert "大きい段落Aの翻訳テキストです" in txt
+    assert "大きい段落Cの翻訳テキストです" in txt
+    assert "中間の小さい段落Bです" not in txt
+    assert "ORIGINAL_B" in txt
+    assert "PROTECTED_FORMULA" in txt
+    assert "ORIGINAL_NEAR_PROT" in txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=out_fwd,
+        blocks=res_fwd,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_split_role_siblings_always_fallback_both_on_overlap(tmp_path: Path) -> None:
+    """Audit #3: Colliding sibling fragments of the same split paragraph (`split_role` on both)
+    must NEVER be resolved one-sidedly; both fall back to original so we never produce
+    a mixed Japanese/English paragraph.
+    """
+    pdf_path = tmp_path / "split_siblings_overlap.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text(pymupdf.Point(50, 100), "SIBLING_TOP_ORIGINAL", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 130), "SIBLING_BOTTOM_ORIGINAL", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-sib",
+        original_filename="split_siblings_overlap.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    b_top = Block(
+        id="doc-sib:page-0:block-1",
+        page_index=0,
+        bbox=[50.0, 85.0, 300.0, 135.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="SIBLING_TOP_ORIGINAL",
+        translation_text="分割された上側の段落テキストです。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+        split_spec_id="sp-1",
+        split_role="top",
+        parent_block_id="doc-sib:page-0:block-0",
+    )
+    b_bot = Block(
+        id="doc-sib:page-0:block-2",
+        page_index=0,
+        bbox=[50.0, 120.0, 300.0, 145.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="SIBLING_BOTTOM_ORIGINAL",
+        translation_text="下側の続きです。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+        split_spec_id="sp-1",
+        split_role="bottom",
+        parent_block_id="doc-sib:page-0:block-0",
+    )
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "sib_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=[b_top, b_bot],
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-sib",
+    )
+
+    assert updated[0].status == BlockStatus.FALLBACK_ORIGINAL
+    assert updated[1].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in updated[0].warnings
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in updated[1].warnings
+    assert sum(1 for iss in issues if iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK") == 2
+
+    d = pymupdf.open(str(mono_out))
+    txt = d[0].get_text("text")
+    d.close()
+    assert "SIBLING_TOP_ORIGINAL" in txt
+    assert "SIBLING_BOTTOM_ORIGINAL" in txt
+    assert "分割された上側" not in txt
+    assert "下側の続き" not in txt
+
+
+def test_one_sided_overlap_trims_winner_preserves_loser_glyphs_and_falls_back_both_if_unfit(
+    tmp_path: Path,
+) -> None:
+    """Audit #1 verification:
+    - When winner fits in its y-trimmed region excluding the loser's band, winner stays
+      TRANSLATED (never secondarily rejected by Phase 2 PROTECTED_REGION_OVERLAP_FALLBACK),
+      and redaction NEVER erases the loser's original glyphs even inside the overlap band.
+    - When winner cannot fit in the trimmed region, BOTH fall back to original.
+    """
+    pdf_path = tmp_path / "overlap_trim_verify.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Case 1 (y=50..125): loser's glyphs sit directly inside the overlap band [95..115]
+    page.insert_text(pymupdf.Point(50, 70), "WINNER_CASE1_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 108), "LOSER_GLYPHS_IN_BAND", fontsize=10.0)
+    # Case 2 (y=200..250): winner trimmed box too short to fit -> both fall back
+    page.insert_text(pymupdf.Point(50, 212), "WINNER_CASE2_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 232), "LOSER_CASE2_ORIG", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-trim-ver",
+        original_filename="overlap_trim_verify.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    blocks = [
+        # Case 1: W=[50, 50, 320, 115] (area=270*65=17550), L=[50, 95, 320, 125] (area=270*30=8100)
+        # Trimmed W=[50, 50, 320, 94] (height=44pt) easily fits short Japanese translation
+        Block(
+            id="w-1",
+            page_index=0,
+            bbox=[50.0, 50.0, 320.0, 115.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="WINNER_CASE1_ORIG",
+            translation_text="勝者ブロック1の日本語訳です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="l-1",
+            page_index=0,
+            bbox=[50.0, 95.0, 320.0, 125.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="LOSER_GLYPHS_IN_BAND",
+            translation_text="敗者1。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Case 2: W=[50, 200, 200, 240] (area=150*40=6000), L=[50, 212, 200, 242] (area=150*30=4500)
+        # Trimmed W=[50, 200, 200, 211] (height=11pt) CANNOT fit 2-line translation -> both fall back
+        Block(
+            id="w-2",
+            page_index=0,
+            bbox=[50.0, 200.0, 200.0, 240.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="WINNER_CASE2_ORIG",
+            translation_text="これはトリム後の高さ11pt枠には到底収まらない長い日本語翻訳文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="l-2",
+            page_index=0,
+            bbox=[50.0, 212.0, 200.0, 242.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="LOSER_CASE2_ORIG",
+            translation_text="敗者2。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "trim_verify_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-trim-ver",
+    )
+
+    by_id = {b.id: b for b in updated}
+    # Case 1: W kept (no secondary PROTECTED_REGION_OVERLAP_FALLBACK), L fallen back
+    assert by_id["w-1"].status == BlockStatus.TRANSLATED
+    assert by_id["w-1"].warnings == []
+    assert by_id["l-1"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["l-1"].warnings
+
+    # Case 2: Both fell back cleanly because trimmed bbox didn't fit
+    assert by_id["w-2"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["w-2"].warnings
+    assert by_id["l-2"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["l-2"].warnings
+
+    out_doc = pymupdf.open(str(mono_out))
+    txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "勝者ブロック1の日本語訳です" in txt
+    assert "LOSER_GLYPHS_IN_BAND" in txt
+    assert "WINNER_CASE2_ORIG" in txt
+    assert "LOSER_CASE2_ORIG" in txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_out,
+        blocks=updated,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_trimmed_band_containing_winner_span_falls_back_both_without_duplication(
+    tmp_path: Path,
+) -> None:
+    """Pass-3 A: If the band removed by y-trimming contains any non-whitespace source
+    span belonging to the winner outside the loser bbox (span center y inside the removed
+    band), do NOT trim; both winner and loser must fall back so winner's English lines
+    never remain visible alongside its Japanese translation.
+    """
+    pdf_path = tmp_path / "trim_band_winner_line.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Case 1: W=[50, 50, 320, 120] has a 2nd line at x=[50..165], y~[97..110] outside
+    # L=[180, 95, 320, 130]. Trimming W to [50, 50, 320, 94] would leave WINNER_EXPOSED_LINE
+    # unredacted in [94..120].
+    page.insert_text(pymupdf.Point(50, 70), "WINNER_TOP_LINE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 108), "WINNER_EXPOSED_LINE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(185, 108), "LOSER_RIGHT_LINE", fontsize=10.0)
+
+    # Case 2: Middle loser L=[50, 232, 320, 260] inside W=[50, 200, 320, 290].
+    # Trimming W to [50, 200, 320, 231] cuts off WINNER_BELOW_LOSER at y=275.
+    page.insert_text(pymupdf.Point(50, 215), "WINNER_ABOVE_LOSER", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 248), "LOSER_MIDDLE_LINE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 275), "WINNER_BELOW_LOSER", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-trim-exposed",
+        original_filename="trim_band_winner_line.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    blocks = [
+        Block(
+            id="w-side",
+            page_index=0,
+            bbox=[50.0, 50.0, 320.0, 120.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="WINNER_TOP_LINE WINNER_EXPOSED_LINE",
+            translation_text="側方重複の勝者訳文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="l-side",
+            page_index=0,
+            bbox=[180.0, 95.0, 320.0, 130.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="LOSER_RIGHT_LINE",
+            translation_text="敗者側。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="w-mid",
+            page_index=0,
+            bbox=[50.0, 200.0, 320.0, 290.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="WINNER_ABOVE_LOSER WINNER_BELOW_LOSER",
+            translation_text="中央重複の勝者訳文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="l-mid",
+            page_index=0,
+            bbox=[50.0, 232.0, 320.0, 260.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="LOSER_MIDDLE_LINE",
+            translation_text="中央敗者。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "trim_exposed_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-trim-exposed",
+    )
+
+    by_id = {b.id: b for b in updated}
+    for bid in ("w-side", "l-side", "w-mid", "l-mid"):
+        assert by_id[bid].status == BlockStatus.FALLBACK_ORIGINAL
+        assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id[bid].warnings
+    assert sum(1 for iss in issues if iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK") == 4
+
+    out_doc = pymupdf.open(str(mono_out))
+    txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "側方重複の勝者訳文です" not in txt
+    assert "中央重複の勝者訳文です" not in txt
+    for orig in (
+        "WINNER_TOP_LINE",
+        "WINNER_EXPOSED_LINE",
+        "LOSER_RIGHT_LINE",
+        "WINNER_ABOVE_LOSER",
+        "LOSER_MIDDLE_LINE",
+        "WINNER_BELOW_LOSER",
+    ):
+        assert orig in txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_out,
+        blocks=updated,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_tex_oms_relation_mapping_oml_epsilon_and_math_font_ctrl_preservation(
+    tmp_path: Path, caplog
+) -> None:
+    """Pass-3 B & OML 0x0F:
+    - OMS 0x16/0x17/0x1E/0x1F map to ⪯/⪰/≺/≻; OML 0x0F maps to ϵ (U+03F5).
+    - TeX math font spans (OML/OMS, msam/msbm) never drop unmapped control chars during
+      extraction (and remaining unmapped math-font control chars fall back via glyph check).
+    - Non-math font extraction-stage control-char drops are recorded in block warnings & log.
+    """
+    import logging
+
+    # 1. OMS relation slots + OML 0x0F lunate epsilon (U+03F5)
+    mapped_lines = [
+        {
+            "bbox": [40.0, 50.0, 320.0, 65.0],
+            "spans": [
+                {"text": "a ", "font": "CMMI10", "size": 10.0, "bbox": [40.0, 50.0, 50.0, 62.0]},
+                {"text": "\x16", "font": "CMSY10", "size": 10.0, "bbox": [50.0, 50.0, 58.0, 62.0]},
+                {"text": " b ", "font": "CMMI10", "size": 10.0, "bbox": [58.0, 50.0, 70.0, 62.0]},
+                {"text": "\x17", "font": "CMSY10", "size": 10.0, "bbox": [70.0, 50.0, 78.0, 62.0]},
+                {"text": " c ", "font": "CMMI10", "size": 10.0, "bbox": [78.0, 50.0, 90.0, 62.0]},
+                {"text": "\x1e", "font": "CMSY10", "size": 10.0, "bbox": [90.0, 50.0, 98.0, 62.0]},
+                {"text": " d ", "font": "CMMI10", "size": 10.0, "bbox": [98.0, 50.0, 110.0, 62.0]},
+                {"text": "\x1f", "font": "CMSY10", "size": 10.0, "bbox": [110.0, 50.0, 118.0, 62.0]},
+                {"text": " ", "font": "CMR10", "size": 10.0, "bbox": [118.0, 50.0, 121.0, 62.0]},
+                {"text": "\x0f", "font": "CMMI10", "size": 10.0, "bbox": [121.0, 50.0, 128.0, 62.0]},
+            ],
+        }
+    ]
+    norm_mapped = _normalize_lines_for_extraction(mapped_lines)
+    joined_mapped, _ = _join_line_spans_with_ranges(norm_mapped[0]["spans"])
+    assert joined_mapped == "a ⪯ b ⪰ c ≺ d ≻ ϵ"
+    assert "\u03f5" in joined_mapped
+    assert "\u03b5" not in joined_mapped
+
+    # 2. TeX math font spans (msam/msbm/OML/OMS) MUST NOT drop unmapped control chars at extraction
+    tex_math_unmapped = [
+        {
+            "bbox": [40.0, 70.0, 320.0, 85.0],
+            "spans": [
+                {"text": "We show a ", "font": "CMR10", "size": 10.0, "bbox": [40.0, 70.0, 90.0, 82.0]},
+                {"text": "\x01", "font": "ABCDEF+MSAM10", "size": 10.0, "bbox": [90.0, 70.0, 98.0, 82.0]},
+                {"text": " b and c ", "font": "CMR10", "size": 10.0, "bbox": [98.0, 70.0, 138.0, 82.0]},
+                {"text": "\x7f", "font": "CMSY10", "size": 10.0, "bbox": [138.0, 70.0, 146.0, 82.0]},
+                {"text": " d holds in ", "font": "CMR10", "size": 10.0, "bbox": [146.0, 70.0, 196.0, 82.0]},
+                {"text": "\x03", "font": "MSBM10", "size": 10.0, "bbox": [196.0, 70.0, 204.0, 82.0]},
+                {"text": " space.", "font": "CMR10", "size": 10.0, "bbox": [204.0, 70.0, 240.0, 82.0]},
+            ],
+        }
+    ]
+    norm_tex = _normalize_lines_for_extraction(tex_math_unmapped)
+    joined_tex, _ = _join_line_spans_with_ranges(norm_tex[0]["spans"])
+    assert "\x01" in joined_tex
+    assert "\x7f" in joined_tex
+    assert "\x03" in joined_tex
+
+    # 3. Extraction recording on Block for non-math-font isolated control char removal
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    non_math_lines = [
+        {
+            "bbox": [40.0, 100.0, 300.0, 115.0],
+            "spans": [
+                {"text": "We measure ", "font": "Times-Roman", "size": 10.0, "bbox": [40.0, 100.0, 98.0, 112.0]},
+                {"text": "\x02", "font": "UnknownFont", "size": 10.0, "bbox": [98.0, 100.0, 104.0, 112.0]},
+                {"text": " across all frames in this experiment.", "font": "Times-Roman", "size": 10.0, "bbox": [104.0, 100.0, 290.0, 112.0]},
+            ],
+        }
+    ]
+    with caplog.at_level(logging.WARNING):
+        blk_rec, _ = adapter._build_text_block_from_lines(
+            block_id="doc-rec:page-0:block-1",
+            page_index=0,
+            bbox=[40.0, 100.0, 300.0, 115.0],
+            lines=non_math_lines,
+            drawings=[],
+            page_w=612.0,
+            page_h=792.0,
+            body_font_size=10.0,
+            frontmatter_end_y=0.0,
+            drawing_boxes=[],
+            in_references_section=False,
+            page_manual=[],
+            cfg=TranslationJobConfig(),
+        )
+    assert blk_rec is not None
+    assert "\x02" not in blk_rec.source_text
+    assert "EXTRACTION_CONTROL_CHAR_DROPPED" in blk_rec.warnings
+    assert any("U+0002@UnknownFont" in rec.message for rec in caplog.records)
+
+    # 4. End-to-end: unmapped isolated control char preserved from a TeX math font (MSAM10)
+    # must NOT be stripped at typesetting either; it triggers UNRENDERABLE_GLYPH_FALLBACK.
+    pdf_path = tmp_path / "msam_fallback.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=500, height=200)
+    page.insert_text(pymupdf.Point(40, 60), "ORIGINAL_MSAM_EQUATION_PROSE", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-msam",
+        original_filename="msam_fallback.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    blk_msam = Block(
+        id="doc-msam:page-0:block-1",
+        page_index=0,
+        bbox=[35.0, 45.0, 350.0, 80.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="We show a \x01 b holds.",
+        translation_text="我々は a \x01 b が成り立つことを示す。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+    # Verify _sanitize_minority_control_chars respects preserved_chars directly
+    kept_txt, kept_drops = _sanitize_minority_control_chars(
+        "我々は a \x01 b が成り立つことを示す。",
+        preserved_chars={"\x01"},
+    )
+    assert "\x01" in kept_txt
+    assert kept_drops == []
+
+    # Simulate src_page returning an MSAM10 span containing '\x01' inside blk_msam.bbox
+    from unittest.mock import patch
+
+    mono_out = tmp_path / "msam_mono.pdf"
+    with patch.object(
+        pymupdf.Page,
+        "get_text",
+        autospec=True,
+        side_effect=lambda self_pg, opt="text", *ga, **gk: (
+            {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "lines": [
+                            {
+                                "bbox": [40.0, 50.0, 200.0, 62.0],
+                                "spans": [
+                                    {"text": "We show a ", "font": "CMR10", "size": 10.0, "bbox": [40.0, 50.0, 90.0, 62.0]},
+                                    {"text": "\x01", "font": "MSAM10", "size": 10.0, "bbox": [90.0, 50.0, 98.0, 62.0]},
+                                    {"text": " b holds.", "font": "CMR10", "size": 10.0, "bbox": [98.0, 50.0, 145.0, 62.0]},
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+            if opt == "dict" and gk.get("clip") is not None and self_pg.parent.name == str(pdf_path)
+            else pymupdf.utils.getText(self_pg, opt, *ga, **gk)
+        ),
+    ):
+        updated_msam, issues_msam = adapter.typeset_and_export(
+            document=doc_model,
+            blocks=[blk_msam],
+            page_indices=[0],
+            job_config=TranslationJobConfig(),
+            mono_output_path=mono_out,
+            dual_output_path=None,
+            job_id="job-msam",
+        )
+    assert updated_msam[0].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "UNRENDERABLE_GLYPH_FALLBACK" in updated_msam[0].warnings
+    assert "CONTROL_CHAR_DROPPED" not in updated_msam[0].warnings
+    assert any(iss.code == "UNRENDERABLE_GLYPH_FALLBACK" for iss in issues_msam)
+
+
+def test_mathtime_rmtmib_mapping_and_mtex_msbm_stmary_preservation(
+    tmp_path: Path, caplog
+) -> None:
+    """Pass-4 WiFree real fonts:
+    - RMTMI/RMTMIB/MTMI/MTMIB map 0x02 -> Φ and 0x03 -> Λ without speculative mapping
+      of other slots; unmapped slots in MathTime italic remain protected.
+    - MTEX, MSBM10, and stmary8 are neither mapped nor stripped during extraction or
+      typesetting (treated as protected math/delimiter fonts like CMEX).
+    """
+    import logging
+
+    # 1. RMTMI/RMTMIB/MTMI mapping: 0x02 -> Φ, 0x03 -> Λ; unverified slots preserved as-is
+    rmtmib_lines = [
+        {
+            "bbox": [40.0, 50.0, 380.0, 65.0],
+            "spans": [
+                {"text": "where ", "font": "Times-Roman", "size": 10.0, "bbox": [40.0, 50.0, 68.0, 62.0]},
+                {"text": "\x03", "font": "ABCDEF+RMTMIB", "size": 10.0, "bbox": [68.0, 50.0, 76.0, 62.0]},
+                {"text": " = diag{λ1} and K_T ", "font": "Times-Roman", "size": 10.0, "bbox": [76.0, 50.0, 155.0, 62.0]},
+                {"text": "\x02", "font": "RMTMIB", "size": 10.0, "bbox": [155.0, 50.0, 163.0, 62.0]},
+                {"text": "T = ", "font": "Times-Roman", "size": 10.0, "bbox": [163.0, 50.0, 180.0, 62.0]},
+                {"text": "\x02", "font": "RMTMI", "size": 10.0, "bbox": [180.0, 50.0, 188.0, 62.0]},
+                {"text": "T ", "font": "Times-Roman", "size": 10.0, "bbox": [188.0, 50.0, 198.0, 62.0]},
+                {"text": "\x03", "font": "MTMI", "size": 10.0, "bbox": [198.0, 50.0, 206.0, 62.0]},
+                {"text": "T, while unverified ", "font": "Times-Roman", "size": 10.0, "bbox": [206.0, 50.0, 280.0, 62.0]},
+                {"text": "\x08", "font": "RMTMIB", "size": 10.0, "bbox": [280.0, 50.0, 288.0, 62.0]},
+                {"text": " stays raw.", "font": "Times-Roman", "size": 10.0, "bbox": [288.0, 50.0, 340.0, 62.0]},
+            ],
+        }
+    ]
+    norm_rmtmib = _normalize_lines_for_extraction(rmtmib_lines)
+    joined_rmtmib, _ = _join_line_spans_with_ranges(norm_rmtmib[0]["spans"])
+    assert "where Λ = diag{λ1} and K_T ΦT = ΦT ΛT, while unverified \x08 stays raw." == joined_rmtmib
+
+    # 2. MTEX, MSBM10, stmary8 are neither mapped nor isolated-dropped at extraction
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    delim_and_symbol_lines = [
+        {
+            "bbox": [40.0, 90.0, 380.0, 105.0],
+            "spans": [
+                {"text": "In ", "font": "Times-Roman", "size": 10.0, "bbox": [40.0, 90.0, 52.0, 102.0]},
+                {"text": "\x02", "font": "MSBM10", "size": 10.0, "bbox": [52.0, 90.0, 60.0, 102.0]},
+                {"text": " we bracket ", "font": "Times-Roman", "size": 10.0, "bbox": [60.0, 90.0, 110.0, 102.0]},
+                {"text": "\x02\x0b\x0c\x0e\x0f", "font": "ABCDEF+MTEX", "size": 10.0, "bbox": [110.0, 90.0, 140.0, 102.0]},
+                {"text": " with ", "font": "Times-Roman", "size": 10.0, "bbox": [140.0, 90.0, 165.0, 102.0]},
+                {"text": "\x02", "font": "stmary8", "size": 10.0, "bbox": [165.0, 90.0, 173.0, 102.0]},
+                {"text": " across frames.", "font": "Times-Roman", "size": 10.0, "bbox": [173.0, 90.0, 240.0, 102.0]},
+            ],
+        }
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        blk_protected, _ = adapter._build_text_block_from_lines(
+            block_id="doc-wifree:page-0:block-1",
+            page_index=0,
+            bbox=[40.0, 90.0, 380.0, 105.0],
+            lines=delim_and_symbol_lines,
+            drawings=[],
+            page_w=612.0,
+            page_h=792.0,
+            body_font_size=10.0,
+            frontmatter_end_y=0.0,
+            drawing_boxes=[],
+            in_references_section=False,
+            page_manual=[],
+            cfg=TranslationJobConfig(),
+        )
+    assert blk_protected is not None
+    assert "EXTRACTION_CONTROL_CHAR_DROPPED" not in blk_protected.warnings
+    assert not any("MTEX" in rec.message or "MSBM10" in rec.message or "stmary8" in rec.message for rec in caplog.records)
+    assert "\x02" in blk_protected.source_text
+    assert "\x0b\x0c\x0e\x0f" in blk_protected.source_text
+
+    # Pure MTEX delimiter block is recognized just like CMEX10
+    assert adapter._is_pure_math_delimiter_block(
+        [
+            {
+                "bbox": [40.0, 120.0, 52.0, 134.0],
+                "spans": [{"text": "\x02\x0f", "font": "MTEX", "size": 10.0, "bbox": [40.0, 120.0, 52.0, 134.0]}],
+            }
+        ]
+    ) is True
+
+    # 3. Typesetting preserves MTEX isolated control chars (no CONTROL_CHAR_DROPPED -> UNRENDERABLE_GLYPH_FALLBACK)
+    pdf_path = tmp_path / "mtex_fallback.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=500, height=200)
+    page.insert_text(pymupdf.Point(40, 60), "ORIGINAL_MTEX_EQUATION", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-mtex",
+        original_filename="mtex_fallback.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+    blk_mtex = Block(
+        id="doc-mtex:page-0:block-1",
+        page_index=0,
+        bbox=[35.0, 45.0, 350.0, 80.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="We bracket \x02 here.",
+        translation_text="ここで \x02 を括弧で囲む。",
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+
+    from unittest.mock import patch
+
+    mono_out = tmp_path / "mtex_mono.pdf"
+    with patch.object(
+        pymupdf.Page,
+        "get_text",
+        autospec=True,
+        side_effect=lambda self_pg, opt="text", *ga, **gk: (
+            {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "lines": [
+                            {
+                                "bbox": [40.0, 50.0, 200.0, 62.0],
+                                "spans": [
+                                    {"text": "We bracket ", "font": "Times-Roman", "size": 10.0, "bbox": [40.0, 50.0, 90.0, 62.0]},
+                                    {"text": "\x02", "font": "MTEX", "size": 10.0, "bbox": [90.0, 50.0, 98.0, 62.0]},
+                                    {"text": " here.", "font": "Times-Roman", "size": 10.0, "bbox": [98.0, 50.0, 145.0, 62.0]},
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+            if opt == "dict" and gk.get("clip") is not None and self_pg.parent.name == str(pdf_path)
+            else pymupdf.utils.getText(self_pg, opt, *ga, **gk)
+        ),
+    ):
+        updated_mtex, issues_mtex = adapter.typeset_and_export(
+            document=doc_model,
+            blocks=[blk_mtex],
+            page_indices=[0],
+            job_config=TranslationJobConfig(),
+            mono_output_path=mono_out,
+            dual_output_path=None,
+            job_id="job-mtex",
+        )
+    assert updated_mtex[0].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "UNRENDERABLE_GLYPH_FALLBACK" in updated_mtex[0].warnings
+    assert "CONTROL_CHAR_DROPPED" not in updated_mtex[0].warnings
+    assert any(iss.code == "UNRENDERABLE_GLYPH_FALLBACK" for iss in issues_mtex)
+
+
 
