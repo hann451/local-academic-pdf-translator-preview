@@ -5,6 +5,7 @@ pre-redaction fallback safety, font selection, and structured math typesetting.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import unicodedata
 
 import pymupdf
@@ -18,6 +19,7 @@ from backend.domain.models import (
     BlockStatus,
     Document,
     InlineMathSpan,
+    IssueSeverity,
     ProtectedItem,
     ProtectedItemKind,
     ProtectionMode,
@@ -31,7 +33,10 @@ from backend.pdf.adapters.native_preserving_adapter import (
     _fix_embedded_tounicode_smp,
     _join_line_spans_with_ranges,
     _normalize_lines_for_extraction,
+    _phase2_trim_has_double_printing_risk,
     _sanitize_minority_control_chars,
+    _span_belongs_to_source_text,
+    _trim_bbox_max_free_y_interval,
     extract_inline_math_spans,
     fit_japanese_text_in_bbox,
     mask_inline_protected_elements,
@@ -1097,10 +1102,10 @@ def test_item4_tounicode_cmap_formats_and_original_font_protection(tmp_path: Pat
 
 
 def test_item5_overlapping_translated_blocks_fallback_to_original(tmp_path: Path) -> None:
-    """Item 5 (one-sided overlap fallback): When two translatable blocks on the same page
-    deeply overlap vertically, keep the larger block (`b1`, greater area and char count)
-    translated and fall back ONLY the smaller block (`b2`) to `BlockStatus.FALLBACK_ORIGINAL`
-    with `TRANSLATED_BLOCK_OVERLAP_FALLBACK` before redaction.
+    """Item 5 (merged fragment render on colliding non-sibling pair): When two non-sibling
+    translatable blocks on the same page overlap vertically and fit in their union bbox
+    without straddling protected regions or leaving exposed spans, they merge into a
+    single representative rendering with `MERGED_FRAGMENT_RENDER` (`fallback_applied=False`).
     """
     pdf_path = tmp_path / "overlap_blocks.pdf"
     doc = pymupdf.open()
@@ -1157,18 +1162,21 @@ def test_item5_overlapping_translated_blocks_fallback_to_original(tmp_path: Path
     )
 
     assert updated_blocks[0].status == BlockStatus.TRANSLATED
-    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in updated_blocks[0].warnings
-    assert updated_blocks[1].status == BlockStatus.FALLBACK_ORIGINAL
-    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in updated_blocks[1].warnings
-    assert sum(1 for iss in issues if iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK") == 1
-    assert issues[0].block_id == b2.id
+    assert "MERGED_FRAGMENT_RENDER" in updated_blocks[0].warnings
+    assert updated_blocks[1].status == BlockStatus.TRANSLATED
+    assert "MERGED_FRAGMENT_RENDER" in updated_blocks[1].warnings
+    merged_issues = [iss for iss in issues if iss.code == "MERGED_FRAGMENT_RENDER"]
+    assert len(merged_issues) == 2
+    assert all(iss.fallback_applied is False for iss in merged_issues)
+    assert all(iss.severity.value == "warning" for iss in merged_issues)
 
     out_doc = pymupdf.open(str(mono_out))
     out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
     out_doc.close()
     assert "上側の分割段落の日本語訳" in out_txt
-    assert "下側の分割段落の日本語訳です" not in out_txt
-    assert "Lower split paragraph continuation line" in out_txt
+    assert "下側の分割段落の日本語訳です" in out_txt
+    assert "Upper split paragraph line" not in out_txt
+    assert "Lower split paragraph continuation line" not in out_txt
 
     pres_reports = adapter.verify_preservation(
         document=doc_model,
@@ -2024,8 +2032,8 @@ def test_review_item4_order_independent_protection_convergence(tmp_path: Path) -
     by_id_ab = {b.id: (b.status, tuple(b.warnings)) for b in res_ab}
     by_id_ba = {b.id: (b.status, tuple(b.warnings)) for b in res_ba}
     assert by_id_ab == by_id_ba
-    assert by_id_ab["doc-rev-item4:page-1:block-1"][0] == BlockStatus.FALLBACK_ORIGINAL
-    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_id_ab["doc-rev-item4:page-1:block-1"][1]
+    assert by_id_ab["doc-rev-item4:page-1:block-1"][0] == BlockStatus.TRANSLATED
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id_ab["doc-rev-item4:page-1:block-1"][1]
     assert by_id_ab["doc-rev-item4:page-1:block-2"][0] == BlockStatus.FALLBACK_ORIGINAL
     assert "TYPESETTING_OVERFLOW_FALLBACK" in by_id_ab["doc-rev-item4:page-1:block-2"][1]
 
@@ -3756,6 +3764,8 @@ def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path
     page.insert_text(pymupdf.Point(50, 175), "ORIGINAL_C", fontsize=10.0)
     page.insert_text(pymupdf.Point(50, 260), "PROTECTED_FORMULA", fontsize=10.0)
     page.insert_text(pymupdf.Point(50, 280), "ORIGINAL_NEAR_PROT", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 360), "PROTECTED_FORMULA_HEAVY", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 395), "ORIGINAL_HEAVY_OVERLAP", fontsize=10.0)
     doc.save(str(pdf_path))
     doc.close()
 
@@ -3788,7 +3798,7 @@ def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path
             bbox=[50.0, 100.0, 250.0, 130.0],
             kind=BlockKind.PARAGRAPH,
             source_text="ORIGINAL_B",
-            translation_text="中間の小さい段落Bです。",
+            translation_text="中間の小さい段落Bは継ぎ目分割の狭い帯や統合矩形にも収まらないため従来の一側フォールバックへ戻る長いテスト文です。" * 8,
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         )
@@ -3822,7 +3832,27 @@ def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         )
-        return [blk_a, blk_b, blk_c, blk_prot, blk_near]
+        # Heavy overlap (>40% height loss after avoiding formula) -> protected region wins!
+        blk_prot_heavy = Block(
+            id="b-prot-heavy",
+            page_index=0,
+            bbox=[50.0, 340.0, 250.0, 390.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="PROTECTED_FORMULA_HEAVY",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        )
+        blk_near_heavy = Block(
+            id="b-near-heavy",
+            page_index=0,
+            bbox=[50.0, 345.0, 250.0, 405.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="ORIGINAL_HEAVY_OVERLAP",
+            translation_text="大幅重複の本文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        )
+        return [blk_a, blk_b, blk_c, blk_prot, blk_near, blk_prot_heavy, blk_near_heavy]
 
     adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
     blocks_fwd = _make_blocks()
@@ -3856,7 +3886,12 @@ def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path
     assert map_fwd["b-B"] == (BlockStatus.FALLBACK_ORIGINAL, ("TRANSLATED_BLOCK_OVERLAP_FALLBACK",))
     assert map_fwd["b-C"] == (BlockStatus.TRANSLATED, ())
     assert map_fwd["b-prot"][0] == BlockStatus.PROTECTED_SKIP
-    assert map_fwd["b-near"] == (BlockStatus.FALLBACK_ORIGINAL, ("PROTECTED_REGION_OVERLAP_FALLBACK",))
+    assert map_fwd["b-near"] == (BlockStatus.TRANSLATED, ("PROTECTED_OVERLAP_TRIMMED",))
+    assert map_fwd["b-prot-heavy"][0] == BlockStatus.PROTECTED_SKIP
+    assert map_fwd["b-near-heavy"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("PROTECTED_REGION_OVERLAP_FALLBACK",),
+    )
 
     d_fwd, d_rev = pymupdf.open(str(out_fwd)), pymupdf.open(str(out_rev))
     assert d_fwd[0].get_text("text") == d_rev[0].get_text("text")
@@ -3865,10 +3900,15 @@ def test_overlap_three_block_deterministic_chain_and_protected_priority(tmp_path
     d_rev.close()
     assert "大きい段落Aの翻訳テキストです" in txt
     assert "大きい段落Cの翻訳テキストです" in txt
-    assert "中間の小さい段落Bです" not in txt
+    assert "中間の小さい段落Bは継ぎ目分割の狭い帯や統合矩形にも収まらない" not in txt
+    assert "ORIGINAL_A" not in txt
     assert "ORIGINAL_B" in txt
+    assert "ORIGINAL_C" not in txt
     assert "PROTECTED_FORMULA" in txt
-    assert "ORIGINAL_NEAR_PROT" in txt
+    assert "保護領域に重複する本文" in txt
+    assert "ORIGINAL_NEAR_PROT" not in txt
+    assert "PROTECTED_FORMULA_HEAVY" in txt
+    assert "ORIGINAL_HEAVY_OVERLAP" in txt
 
     pres_reports = adapter.verify_preservation(
         document=doc_model,
@@ -4004,7 +4044,8 @@ def test_one_sided_overlap_trims_winner_preserves_loser_glyphs_and_falls_back_bo
             bbox=[50.0, 95.0, 320.0, 125.0],
             kind=BlockKind.PARAGRAPH,
             source_text="LOSER_GLYPHS_IN_BAND",
-            translation_text="敗者1。",
+            # Does not fit in [105..125] seam-split bottom half or union [50..125] -> triggers one-sided fallback
+            translation_text="敗者側ブロック1の訳文は継ぎ目分割後の下側高さ20pt枠にも統合矩形にも収まらないため片側化ロジックへフォールバックして原文の配列要素を保持する必要があります。" * 3,
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         ),
@@ -4026,7 +4067,8 @@ def test_one_sided_overlap_trims_winner_preserves_loser_glyphs_and_falls_back_bo
             bbox=[50.0, 212.0, 200.0, 242.0],
             kind=BlockKind.PARAGRAPH,
             source_text="LOSER_CASE2_ORIG",
-            translation_text="敗者2。",
+            # Does not fit in [226..242] seam-split bottom half -> triggers one-sided fallback
+            translation_text="敗者側ブロック2の訳文も継ぎ目分割後の下側高さ16pt枠には到底収まらないため片側化ロジックへ移行します。",
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         ),
@@ -4126,7 +4168,7 @@ def test_trimmed_band_containing_winner_span_falls_back_both_without_duplication
             bbox=[180.0, 95.0, 320.0, 130.0],
             kind=BlockKind.PARAGRAPH,
             source_text="LOSER_RIGHT_LINE",
-            translation_text="敗者側。",
+            translation_text="敗者側の長い検証文で統合矩形にも継ぎ目分割にも収まらないため片側化フォールバックへ進むテキストです。" * 8,
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         ),
@@ -4146,7 +4188,7 @@ def test_trimmed_band_containing_winner_span_falls_back_both_without_duplication
             bbox=[50.0, 232.0, 320.0, 260.0],
             kind=BlockKind.PARAGRAPH,
             source_text="LOSER_MIDDLE_LINE",
-            translation_text="中央敗者。",
+            translation_text="中央敗者の長い検証文で統合矩形にも継ぎ目分割にも収まらないため片側化フォールバックへ進むテキストです。" * 8,
             status=BlockStatus.TRANSLATED,
             font_size_pt=10.0,
         ),
@@ -4516,6 +4558,1903 @@ def test_mathtime_rmtmib_mapping_and_mtex_msbm_stmary_preservation(
     assert "UNRENDERABLE_GLYPH_FALLBACK" in updated_mtex[0].warnings
     assert "CONTROL_CHAR_DROPPED" not in updated_mtex[0].warnings
     assert any(iss.code == "UNRENDERABLE_GLYPH_FALLBACK" for iss in issues_mtex)
+
+
+def test_trim_bbox_max_free_y_interval_monotonicity_and_order_independence() -> None:
+    """Round 2: `_trim_bbox_max_free_y_interval` must be strictly order-independent,
+    monotonic under obstacle set expansion, and tie-break toward the topmost interval.
+    """
+    import itertools
+
+    orig = [50.0, 100.0, 300.0, 200.0]
+
+    # 1. Tie-breaking: obstacle centered at y=[145, 155] with margin=1 -> blocked [144, 156].
+    # Free intervals: [100, 144] (h=44) and [156, 200] (h=44) -> topmost [100, 144] wins!
+    tie_box, tie_top, tie_bot = _trim_bbox_max_free_y_interval(
+        orig, [[50.0, 145.0, 300.0, 155.0]], margin=1.0
+    )
+    assert tie_box == [50.0, 100.0, 300.0, 144.0]
+    assert tie_top is False
+    assert tie_bot is True
+
+    # 2. Order-independence & monotonicity across all permutations and subsets
+    obstacles = [
+        [50.0, 100.0, 300.0, 112.0],   # blocks [100, 113]
+        [50.0, 182.0, 300.0, 200.0],   # blocks [181, 200]
+        [50.0, 140.0, 180.0, 148.0],   # partial-x overlap: blocks [139, 149]
+        [350.0, 120.0, 450.0, 170.0],  # horizontally disjoint -> ignored
+    ]
+    baseline_res = _trim_bbox_max_free_y_interval(orig, obstacles, margin=1.0)
+    for perm in itertools.permutations(obstacles):
+        assert _trim_bbox_max_free_y_interval(orig, list(perm), margin=1.0) == baseline_res
+
+    def _height(res: tuple[list[float] | None, bool, bool]) -> float:
+        bx = res[0]
+        return 0.0 if bx is None else float(bx[3]) - float(bx[1])
+
+    # Every superset S2 of S1 has height(S2) <= height(S1)
+    for r1 in range(len(obstacles) + 1):
+        for s1 in itertools.combinations(obstacles, r1):
+            h1 = _height(_trim_bbox_max_free_y_interval(orig, list(s1), margin=1.0))
+            for extra in obstacles:
+                if extra in s1:
+                    continue
+                h2 = _height(_trim_bbox_max_free_y_interval(orig, list(s1) + [extra], margin=1.0))
+                assert h2 <= h1 + 1e-9
+
+    # 3. Middle survival sets both trimmed_top and trimmed_bot
+    mid_box, mid_top, mid_bot = _trim_bbox_max_free_y_interval(
+        orig,
+        [[50.0, 100.0, 300.0, 112.0], [50.0, 182.0, 300.0, 200.0]],
+        margin=1.0,
+    )
+    assert mid_box == [50.0, 113.0, 300.0, 181.0]
+    assert mid_top is True
+    assert mid_bot is True
+
+    # 4. Fully covered returns None
+    full_box, _, _ = _trim_bbox_max_free_y_interval(
+        orig, [[50.0, 95.0, 300.0, 205.0]], margin=1.0
+    )
+    assert full_box is None
+
+
+def test_phase2_rescue_approval_and_rejections(tmp_path: Path) -> None:
+    """Round 2 Phase 2 rescue checks:
+    - Approval: `PROTECTED_OVERLAP_TRIMMED` (`fallback_applied=False, severity=WARNING`),
+      formula-origin protected box covering formula span allows rescue, and Pre-check 0
+      trimmed winner recomputes from original bbox against loser+protected union.
+    - Rejections: height loss > 40% (original bbox basis), double-printing risk when
+      `fallback_text` covers own source span, overbar overlapping protected box, and
+      font size drop > 1.0pt below phase 1 fitted size.
+    """
+    cfg = AppConfig(runtime_dir=tmp_path / "rt")
+    adapter = NativePreservingAdapter(config=cfg)
+    ja_font = pymupdf.Font(fontfile=str(cfg.font_serif_path)) if cfg.font_serif_path else None
+    assert ja_font is not None
+
+    # --- Case 1: Approval vs Double-printing rejection vs Height-loss rejection vs Overbar rejection ---
+    pdf_path = tmp_path / "phase2_cases.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # 1a. Formula overlap (approved: formula span in [45..58], prose in [70..105])
+    page.insert_text(pymupdf.Point(50, 54), "E = mc^2", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 82), "Prose below formula", fontsize=10.0)
+    # 1b. Fallback-text overlap covering own span center (rejected: double printing!)
+    page.insert_text(pymupdf.Point(50, 150), "Shared first line", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 180), "Second line retained", fontsize=10.0)
+    # 1c. Height loss > 40% (rejected)
+    page.insert_text(pymupdf.Point(50, 260), "Tall formula block", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 285), "Small prose edge", fontsize=10.0)
+    # 1d. Overbar overlapping protected box (rejected without trim attempt)
+    page.insert_text(pymupdf.Point(50, 355), "x + 1", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 380), "Radical sqrt(a) prose", fontsize=10.0)
+    # 1e. Pre-check 0 winner also overlapping a formula at top (recomputed from orig bbox)
+    page.insert_text(pymupdf.Point(50, 445), "TOP_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 480), "PRE0_WINNER_BODY", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 515), "PRE0_LOSER_TEXT_UNFIT", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-p2-cases",
+        original_filename="phase2_cases.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    blocks = [
+        # 1a: formula=[50, 40, 260, 62], prose=[50, 50, 260, 110] -> trimmed to [50, 63, 260, 110] (loss=13/60=21.7%<=40%)
+        Block(
+            id="p2-formula-ok",
+            page_index=0,
+            bbox=[50.0, 40.0, 260.0, 62.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="E = mc^2",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-prose-ok",
+            page_index=0,
+            bbox=[50.0, 50.0, 260.0, 110.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="E = mc^2 Prose below formula",
+            translation_text="数式の下に続く本文の翻訳です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # 1b: fallback_text=[50, 138, 260, 160], prose=[50, 140, 260, 200] -> span "Shared first line"
+        # has center inside [140..161] and belongs to prose.source_text -> REJECTED!
+        Block(
+            id="p2-fb-text",
+            page_index=0,
+            bbox=[50.0, 138.0, 260.0, 160.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="Shared first line",
+            status=BlockStatus.FALLBACK_ORIGINAL,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-prose-dbl",
+            page_index=0,
+            bbox=[50.0, 140.0, 260.0, 200.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="Shared first line Second line retained",
+            translation_text="共有行を含むため二重印字を防止してフォールバックします。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # 1c: height loss > 40% (orig=[50, 240, 260, 300] h=60; prot=[50, 240, 260, 275] -> rem h=24, loss=60% > 40%)
+        Block(
+            id="p2-prot-tall",
+            page_index=0,
+            bbox=[50.0, 240.0, 260.0, 275.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="Tall formula block",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-prose-loss",
+            page_index=0,
+            bbox=[50.0, 240.0, 260.0, 300.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="Small prose edge",
+            translation_text="高さ損失超過。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # 1d: overbar overlaps protected box [50, 342, 260, 360] -> immediate fallback without trimming
+        Block(
+            id="p2-prot-overbar",
+            page_index=0,
+            bbox=[50.0, 342.0, 260.0, 360.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="x + 1",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-prose-overbar",
+            page_index=0,
+            bbox=[50.0, 362.0, 260.0, 405.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="Radical √a prose",
+            masked_source_text="Radical {v1} prose",
+            protected_items=[
+                ProtectedItem(placeholder="{v1}", kind=ProtectedItemKind.INLINE_FORMULA, original_text="√a"),
+            ],
+            inline_math_spans=[
+                InlineMathSpan(
+                    context_text="√a",
+                    target_text="a",
+                    role="radicand",
+                    overbar=True,
+                    orig_overbar_bbox=[60.0, 348.0, 120.0, 354.0],
+                )
+            ],
+            translation_text="根号 {v1} の本文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # 1e: Pre-check 0 winner [50, 440, 260, 520] (h=80), loser [50, 505, 260, 535] (unfit seam),
+        # and top formula [50, 440, 260, 452]. Union obstacle leaves [453, 504] (h=51, loss=36.25%<=40%).
+        Block(
+            id="p2-top-formula",
+            page_index=0,
+            bbox=[50.0, 440.0, 260.0, 452.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="TOP_FORMULA",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-pre0-winner",
+            page_index=0,
+            bbox=[50.0, 440.0, 260.0, 520.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="PRE0_WINNER_BODY",
+            translation_text="事前トリム勝者の救済本文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="p2-pre0-loser",
+            page_index=0,
+            bbox=[50.0, 505.0, 260.0, 535.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="PRE0_LOSER_TEXT_UNFIT",
+            translation_text="この敗者テキストは継ぎ目分割後の狭い領域や統合矩形にも到底収まらない非常に長い翻訳文であり三行以上になるため必ず片側化ロジックに落ちます。" * 5,
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    mono_out = tmp_path / "phase2_cases_mono.pdf"
+    updated, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-p2-cases",
+    )
+    by_id = {b.id: b for b in updated}
+
+    assert by_id["p2-prose-ok"].status == BlockStatus.TRANSLATED
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id["p2-prose-ok"].warnings
+    ok_issues = [iss for iss in issues if iss.block_id == "p2-prose-ok" and iss.code == "PROTECTED_OVERLAP_TRIMMED"]
+    assert len(ok_issues) == 1
+    assert ok_issues[0].fallback_applied is False
+    assert ok_issues[0].severity == IssueSeverity.WARNING
+
+    assert by_id["p2-prose-dbl"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_id["p2-prose-dbl"].warnings
+    dbl_issues = [
+        iss for iss in issues
+        if iss.block_id == "p2-prose-dbl" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(dbl_issues) == 1
+    assert dbl_issues[0].details.get("reason") == "double_printing_risk"
+
+    assert by_id["p2-prose-loss"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_id["p2-prose-loss"].warnings
+    loss_issues = [
+        iss for iss in issues
+        if iss.block_id == "p2-prose-loss" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(loss_issues) == 1
+    assert loss_issues[0].details.get("reason") == "height_loss_exceeded"
+
+    assert by_id["p2-prose-overbar"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_id["p2-prose-overbar"].warnings
+    overbar_issues = [
+        iss for iss in issues
+        if iss.block_id == "p2-prose-overbar" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(overbar_issues) == 1
+    assert overbar_issues[0].details.get("reason") == "overbar_protected_overlap"
+
+    assert by_id["p2-pre0-loser"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["p2-pre0-loser"].warnings
+    assert by_id["p2-pre0-winner"].status == BlockStatus.TRANSLATED
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id["p2-pre0-winner"].warnings
+
+    # --- Case 2: Font size drop > 1.0pt below phase 1 fitted size triggers rejection ---
+    pdf_fs = tmp_path / "phase2_fs_drop.pdf"
+    doc2 = pymupdf.open()
+    pg2 = doc2.new_page(width=400, height=200)
+    pg2.insert_text(pymupdf.Point(40, 60), "PROTECTED_PART", fontsize=10.0)
+    pg2.insert_text(pymupdf.Point(40, 90), "BODY_PART", fontsize=10.0)
+    doc2.save(str(pdf_fs))
+    doc2.close()
+
+    doc_fs = Document(
+        id="doc-p2-fs",
+        original_filename="phase2_fs_drop.pdf",
+        safe_storage_path=str(pdf_fs),
+        sha256_hash=compute_sha256(pdf_fs),
+        file_size_bytes=pdf_fs.stat().st_size,
+        page_count=1,
+    )
+    # Full height = 50pt (y=50..100) fits at 10.0pt; trimmed height = 30pt (40.0% loss <= 40%)
+    # only fits at 8.0pt, which violates the phase1 - 1.0pt (9.0pt) lower bound.
+    fs_text3 = "これは十ポイントで三行になるが八ポイントなら二行で収まるように幅を調整した検証用の文章です。"
+    w3_10 = ja_font.text_length(fs_text3, 10.0)
+    box_w3 = max(140.0, w3_10 * 0.42)
+    b_fs_prot = Block(
+        id="fs-prot",
+        page_index=0,
+        bbox=[40.0, 50.0, 40.0 + box_w3, 69.0],
+        kind=BlockKind.ISOLATED_FORMULA,
+        source_text="PROTECTED_PART",
+        status=BlockStatus.PROTECTED_SKIP,
+        font_size_pt=10.0,
+    )
+    b_fs_body = Block(
+        id="fs-body",
+        page_index=0,
+        bbox=[40.0, 50.0, 40.0 + box_w3, 100.0],
+        kind=BlockKind.PARAGRAPH,
+        source_text="BODY_PART",
+        translation_text=fs_text3,
+        status=BlockStatus.TRANSLATED,
+        font_size_pt=10.0,
+    )
+    res_fs, iss_fs = adapter.typeset_and_export(
+        document=doc_fs,
+        blocks=[b_fs_prot, b_fs_body],
+        page_indices=[0],
+        job_config=TranslationJobConfig(min_font_size_pt=8.0),
+        mono_output_path=tmp_path / "phase2_fs_mono.pdf",
+        dual_output_path=None,
+        job_id="job-p2-fs",
+    )
+    by_fs = {b.id: b for b in res_fs}
+    assert by_fs["fs-body"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_fs["fs-body"].warnings
+    fs_issues = [
+        iss for iss in iss_fs
+        if iss.block_id == "fs-body" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(fs_issues) == 1
+    assert fs_issues[0].details.get("reason") == "refit_failed"
+    assert fs_issues[0].details.get("new_fits") is True
+    assert fs_issues[0].details.get("phase1_fitted_size") == 10.0
+    assert fs_issues[0].details.get("min_allowed_size") == 9.0
+    assert fs_issues[0].details.get("new_fitted_size") < fs_issues[0].details.get("min_allowed_size")
+
+
+def test_overlap_seam_split_pair_rendering_and_fallbacks(tmp_path: Path) -> None:
+    """Round 2 Requirement B:
+    - Non-sibling colliding pair where both fit at seam midpoint y -> both `TRANSLATED`
+      with `OVERLAP_SEAM_SPLIT` (`fallback_applied=False, severity=WARNING`), order-independent.
+    - Non-sibling colliding pair where one side does not fit after seam split -> falls back
+      to traditional one-sided logic (`TRANSLATED_BLOCK_OVERLAP_FALLBACK`).
+    - 3+ block colliding component -> uses traditional one-sided logic (no `OVERLAP_SEAM_SPLIT`).
+    """
+    pdf_path = tmp_path / "seam_split_all.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Pair 1: both fit after seam split (staggered with corner protected boxes blocking merge)
+    page.insert_text(pymupdf.Point(50, 62), "PAIR1_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(105, 102), "PAIR1_BOT_ORIG", fontsize=10.0)
+    # Pair 2: bottom side overflows union and seam-split bottom half -> falls back to one-sided
+    page.insert_text(pymupdf.Point(50, 172), "PAIR2_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 212), "PAIR2_BOT_ORIG", fontsize=10.0)
+    # 3-block chain: staggered with corner protected boxes blocking merge -> OVERLAP_SEAM_SPLIT
+    page.insert_text(pymupdf.Point(50, 320), "CHAIN_A_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(85, 365), "CHAIN_B_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(115, 412), "CHAIN_C_ORIG", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-seam",
+        original_filename="seam_split_all.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    def _make_blocks() -> list[Block]:
+        return [
+            Block(
+                id="p1-prot-tr",
+                page_index=0,
+                bbox=[225.0, 45.0, 300.0, 70.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="p1-prot-bl",
+                page_index=0,
+                bbox=[50.0, 90.0, 95.0, 118.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="p1-top",
+                page_index=0,
+                bbox=[50.0, 45.0, 220.0, 88.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="PAIR1_TOP_ORIG",
+                translation_text="ペア1の上側ブロック訳文です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="p1-bot",
+                page_index=0,
+                bbox=[100.0, 72.0, 300.0, 118.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="PAIR1_BOT_ORIG",
+                translation_text="ペア1の下側ブロック訳文です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="p2-top",
+                page_index=0,
+                bbox=[50.0, 155.0, 300.0, 205.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="PAIR2_TOP_ORIG",
+                translation_text="ペア2の上側勝者訳文です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="p2-bot",
+                page_index=0,
+                bbox=[50.0, 195.0, 300.0, 223.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="PAIR2_BOT_ORIG",
+                translation_text="ペア2の下側ブロックは継ぎ目分割後の残り高さ23pt枠にも統合矩形にも到底収まらない三行以上にわたる非常に長い日本語の検証用翻訳テキストです。" * 3,
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ch-prot-tr",
+                page_index=0,
+                bbox=[215.0, 300.0, 270.0, 338.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ch-prot-bl",
+                page_index=0,
+                bbox=[50.0, 387.0, 105.0, 425.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ch-a",
+                page_index=0,
+                bbox=[50.0, 300.0, 210.0, 355.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CHAIN_A_ORIG",
+                translation_text="連鎖Aの訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ch-b",
+                page_index=0,
+                bbox=[80.0, 340.0, 240.0, 385.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CHAIN_B_ORIG",
+                translation_text="連鎖Bの訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ch-c",
+                page_index=0,
+                bbox=[110.0, 370.0, 270.0, 425.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CHAIN_C_ORIG",
+                translation_text="連鎖Cの訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+        ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_fwd = tmp_path / "seam_fwd.pdf"
+    res_fwd, iss_fwd = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=_make_blocks(),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_fwd,
+        dual_output_path=None,
+        job_id="job-seam-fwd",
+    )
+    res_rev, _ = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=list(reversed(_make_blocks())),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=tmp_path / "seam_rev.pdf",
+        dual_output_path=None,
+        job_id="job-seam-rev",
+    )
+
+    map_fwd = {b.id: (b.status, tuple(b.warnings)) for b in res_fwd}
+    map_rev = {b.id: (b.status, tuple(b.warnings)) for b in res_rev}
+    assert map_fwd == map_rev
+
+    # Pair 1: both translated with OVERLAP_SEAM_SPLIT
+    assert map_fwd["p1-top"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    assert map_fwd["p1-bot"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+
+    # Pair 2: fallback to one-sided logic
+    assert map_fwd["p2-top"] == (BlockStatus.TRANSLATED, ())
+    assert map_fwd["p2-bot"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("TRANSLATED_BLOCK_OVERLAP_FALLBACK",),
+    )
+
+    # 3-block chain: generalized seam split renders all 3 with OVERLAP_SEAM_SPLIT
+    assert map_fwd["ch-a"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    assert map_fwd["ch-b"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    assert map_fwd["ch-c"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+
+    seam_iss = [iss for iss in iss_fwd if iss.code == "OVERLAP_SEAM_SPLIT"]
+    assert {iss.block_id for iss in seam_iss} == {"p1-top", "p1-bot", "ch-a", "ch-b", "ch-c"}
+    assert all(iss.fallback_applied is False and iss.severity == IssueSeverity.WARNING for iss in seam_iss)
+
+    out_doc = pymupdf.open(str(mono_fwd))
+    txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "ペア1の上側ブロック訳文です" in txt
+    assert "ペア1の下側ブロック訳文です" in txt
+    assert "ペア2の上側勝者訳文です" in txt
+    assert "連鎖Aの訳文" in txt
+    assert "連鎖Bの訳文" in txt
+    assert "連鎖Cの訳文" in txt
+    assert "PAIR1_TOP_ORIG" not in txt
+    assert "PAIR1_BOT_ORIG" not in txt
+    assert "PAIR2_TOP_ORIG" not in txt
+    assert "PAIR2_BOT_ORIG" in txt
+    assert "CHAIN_A_ORIG" not in txt
+    assert "CHAIN_B_ORIG" not in txt
+    assert "CHAIN_C_ORIG" not in txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_fwd,
+        blocks=res_fwd,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_seam_split_height_loss_and_font_drop_fallback_to_one_sided(tmp_path: Path) -> None:
+    """Seam-split pairs must enforce <=40% height loss (original bbox basis) and the
+    `max(effective_min_font, phase1_fitted - 1.0)` font floor on both sides, falling
+    back to one-sided resolution if either constraint is violated.
+    """
+    cfg = AppConfig(runtime_dir=tmp_path / "rt")
+    adapter = NativePreservingAdapter(config=cfg)
+    ja_font = pymupdf.Font(fontfile=str(cfg.font_serif_path)) if cfg.font_serif_path else None
+    assert ja_font is not None
+
+    fs_text3 = "これは十ポイントで三行になるが八ポイントなら二行で収まるように幅を調整した検証用の文章です。"
+    w3_10 = ja_font.text_length(fs_text3, 10.0)
+    box_w3 = max(140.0, w3_10 * 0.42)
+
+    sfs_shift = round(box_w3 * 0.50, 2)
+    pdf_path = tmp_path / "seam_guard_cases.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Pair A: heavy overlap (>40% height loss on smaller bottom block) -> one-sided
+    page.insert_text(pymupdf.Point(50, 55), "SEAM_LOSS_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(105, 98), "SEAM_LOSS_BOT_ORIG", fontsize=10.0)
+    # Pair B: bottom block fits at 10pt in orig 50pt box, but after seam trim to 30pt (40% loss)
+    # only fits at 8.0pt (< 9.0pt lower bound) -> falls back to one-sided
+    page.insert_text(pymupdf.Point(50, 210), "SEAM_FS_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50 + sfs_shift + 5.0, 290), "SEAM_FS_BOT_ORIG", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-seam-guards",
+        original_filename="seam_guard_cases.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    blocks = [
+        # Pair A: staggered with unused corner protected box blocking merge -> tests seam loss guard
+        Block(
+            id="sl-prot-tr",
+            page_index=0,
+            bbox=[205.0, 30.0, 280.0, 73.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="sl-top",
+            page_index=0,
+            bbox=[50.0, 30.0, 200.0, 100.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SEAM_LOSS_TOP_ORIG",
+            translation_text="上側の大きい訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="sl-bot",
+            page_index=0,
+            bbox=[100.0, 75.0, 280.0, 105.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SEAM_LOSS_BOT_ORIG",
+            translation_text="下側の小さい訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Pair B: staggered with unused corner protected box blocking merge -> tests seam font-drop guard
+        Block(
+            id="sfs-prot-tr",
+            page_index=0,
+            bbox=[50.0 + box_w3 + 3.0, 190.0, 50.0 + sfs_shift + box_w3, 248.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="sfs-top",
+            page_index=0,
+            bbox=[50.0, 190.0, 50.0 + box_w3, 290.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SEAM_FS_TOP_ORIG",
+            translation_text="フォント下限テストの上側勝者訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="sfs-bot",
+            page_index=0,
+            bbox=[50.0 + sfs_shift, 250.0, 50.0 + sfs_shift + box_w3, 300.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SEAM_FS_BOT_ORIG",
+            translation_text=fs_text3,
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    mono_out = tmp_path / "seam_guards_mono.pdf"
+    res, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(min_font_size_pt=8.0),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-seam-guards",
+    )
+    by_id = {b.id: b for b in res}
+    assert not any(iss.code == "OVERLAP_SEAM_SPLIT" for iss in issues)
+
+    assert by_id["sl-top"].status == BlockStatus.TRANSLATED
+    assert by_id["sl-bot"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["sl-bot"].warnings
+
+    assert by_id["sfs-top"].status == BlockStatus.TRANSLATED
+    assert by_id["sfs-bot"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" in by_id["sfs-bot"].warnings
+
+    out_doc = pymupdf.open(str(mono_out))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "上側の大きい訳文" in out_txt
+    assert "SEAM_LOSS_TOP_ORIG" not in out_txt
+    assert "SEAM_LOSS_BOT_ORIG" in out_txt
+    assert "フォント下限テストの上側勝者訳文" in out_txt
+    assert "SEAM_FS_TOP_ORIG" not in out_txt
+    assert "SEAM_FS_BOT_ORIG" in out_txt
+
+
+def test_seam_split_partner_rejected_in_phase2_reevaluates_survivor(tmp_path: Path) -> None:
+    """When one side of a seam-split pair is rejected in Phase 2, the surviving partner
+    must be re-trimmed and re-evaluated against the rejected partner's fallback bbox,
+    and must NOT emit `OVERLAP_SEAM_SPLIT`.
+    """
+    pdf_path = tmp_path / "seam_partner_reject.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Case A: top rejected in Phase 2 (formula heavy overlap), bot survives re-trim without OVERLAP_SEAM_SPLIT
+    page.insert_text(pymupdf.Point(50, 58), "CASEA_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 82), "CASEA_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 145), "CASEA_BOT_ORIG", fontsize=10.0)
+    # Case B: top rejected in Phase 2 (formula heavy overlap), bot has span covered by top's fallback bbox -> double-printing risk rejects bot too
+    page.insert_text(pymupdf.Point(50, 258), "CASEB_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 285), "CASEB_SHARED_SPAN", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 325), "CASEB_BOT_END", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-seam-partner-reject",
+        original_filename="seam_partner_reject.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    def _make_blocks() -> list[Block]:
+        return [
+            # Case A:
+            # formula=[50, 45, 260, 75], top=[50, 45, 260, 95] (h=50), bot=[50, 90, 260, 170] (h=80).
+            # Seam overlap=[90, 95], seam_y=92.5 -> top_trimmed=[45..92.5], bot_trimmed=[92.5..170].
+            # Note: top vs bot_trimmed overlap is only 2.5pt out of 77.5pt (ratio 0.032 <= 0.05),
+            # so only `seam_partner_lost` triggers mandatory re-trim of bot!
+            # In Phase 2 Pass 0: top vs formula -> trimmed [76..95] (loss=62% > 40%) -> REJECTED!
+            # In Phase 2 Pass 1: bot re-trims against top's [45..95] -> [96..170] (h=74, loss=7.5% <= 40%), survives with PROTECTED_OVERLAP_TRIMMED and NO OVERLAP_SEAM_SPLIT!
+            Block(
+                id="ca-formula",
+                page_index=0,
+                bbox=[50.0, 45.0, 260.0, 75.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="CASEA_FORMULA",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ca-top",
+                page_index=0,
+                bbox=[50.0, 45.0, 260.0, 95.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CASEA_TOP_ORIG",
+                translation_text="A上側。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="ca-bot",
+                page_index=0,
+                bbox=[50.0, 90.0, 260.0, 170.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CASEA_BOT_ORIG",
+                translation_text="A下側の生存訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            # Case B:
+            # formula=[50, 245, 260, 275], top=[50, 245, 260, 295] (h=50), bot=[50, 280, 260, 340] (h=60).
+            # Seam overlap=[280, 295], seam_y=287.5 -> top=[245..287.5], bot=[287.5..340].
+            # In Phase 2 Pass 0: top vs formula -> height loss > 40% -> REJECTED (`fallback_text` [245..295]).
+            # In Phase 2 Pass 1: bot re-trims against top -> [296..340], trimmed band [280..296] contains "CASEB_SHARED_SPAN" belonging to bot.source_text -> REJECTED (`double_printing_risk`)!
+            Block(
+                id="cb-formula",
+                page_index=0,
+                bbox=[50.0, 245.0, 260.0, 275.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="CASEB_FORMULA",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="cb-top",
+                page_index=0,
+                bbox=[50.0, 245.0, 260.0, 295.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CASEB_SHARED_SPAN",
+                translation_text="B上側。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="cb-bot",
+                page_index=0,
+                bbox=[50.0, 280.0, 260.0, 340.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="CASEB_SHARED_SPAN CASEB_BOT_END",
+                translation_text="B下側。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+        ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_fwd = tmp_path / "partner_rej_fwd.pdf"
+    res_fwd, iss_fwd = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=_make_blocks(),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_fwd,
+        dual_output_path=None,
+        job_id="job-pr-fwd",
+    )
+    res_rev, iss_rev = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=list(reversed(_make_blocks())),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=tmp_path / "partner_rej_rev.pdf",
+        dual_output_path=None,
+        job_id="job-pr-rev",
+    )
+
+    map_fwd = {b.id: (b.status, tuple(b.warnings)) for b in res_fwd}
+    map_rev = {b.id: (b.status, tuple(b.warnings)) for b in res_rev}
+    assert map_fwd == map_rev
+
+    assert not any(iss.code == "OVERLAP_SEAM_SPLIT" for iss in iss_fwd)
+    assert not any(iss.code == "OVERLAP_SEAM_SPLIT" for iss in iss_rev)
+
+    assert map_fwd["ca-top"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("PROTECTED_REGION_OVERLAP_FALLBACK",),
+    )
+    assert map_fwd["ca-bot"] == (
+        BlockStatus.TRANSLATED,
+        ("PROTECTED_OVERLAP_TRIMMED",),
+    )
+    ca_bot_trim_iss = [
+        iss for iss in iss_fwd
+        if iss.block_id == "ca-bot" and iss.code == "PROTECTED_OVERLAP_TRIMMED"
+    ]
+    assert len(ca_bot_trim_iss) == 1
+    assert ca_bot_trim_iss[0].details["trimmed_bbox"][1] >= 96.0
+
+    assert map_fwd["cb-top"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("PROTECTED_REGION_OVERLAP_FALLBACK",),
+    )
+    assert map_fwd["cb-bot"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("PROTECTED_REGION_OVERLAP_FALLBACK",),
+    )
+    cb_bot_iss = [
+        iss for iss in iss_fwd
+        if iss.block_id == "cb-bot" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(cb_bot_iss) == 1
+    assert cb_bot_iss[0].details.get("reason") == "double_printing_risk"
+
+    out_doc = pymupdf.open(str(mono_fwd))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "CASEA_FORMULA" in out_txt
+    assert "CASEA_TOP_ORIG" in out_txt
+    assert "A下側の生存訳文" in out_txt
+    assert "CASEA_BOT_ORIG" not in out_txt
+    assert "CASEB_SHARED_SPAN" in out_txt
+    assert "CASEB_BOT_END" in out_txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_fwd,
+        blocks=res_fwd,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_phase2_double_printing_risk_exception_and_dehyphenated_source_match() -> None:
+    """`_phase2_trim_has_double_printing_risk` fails closed (`True`) on PyMuPDF extraction
+    errors, and `_span_belongs_to_source_text` matches line-end hyphenated spans with
+    NFKC and soft/unicode hyphen normalization.
+    """
+    class _FailingPage:
+        def get_text(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("boom")
+
+    assert (
+        _phase2_trim_has_double_printing_risk(
+            src_page=_FailingPage(),  # type: ignore[arg-type]
+            source_text="Some text",
+            orig_bbox=[0.0, 0.0, 100.0, 100.0],
+            trimmed_bbox=[0.0, 20.0, 100.0, 100.0],
+            trimmed_top=True,
+            trimmed_bottom=False,
+            overlapping_prot_entries=[],
+        )
+        is True
+    )
+
+    assert _span_belongs_to_source_text(
+        "algo-",
+        "This is an algo-",
+        "This is an algo-\nrithmic method.",
+    )
+    assert _span_belongs_to_source_text(
+        "algo\u2010",
+        "This is an algo\u2010",
+        "This is an algorithmic method.",
+    )
+    assert _span_belongs_to_source_text(
+        "ﬁlter\u00ad-",
+        "A ﬁlter\u00ad-",
+        "A filter-\ning pipeline.",
+    )
+    assert not _span_belongs_to_source_text(
+        "E = mc^2",
+        "E = mc^2",
+        "This is an algorithmic method.",
+    )
+
+
+def test_seam_split_three_block_chain_all_render_and_fallbacks(tmp_path: Path) -> None:
+    """Round 2 Pass 3 Requirement 1:
+    - 3-block chain where all members satisfy <=40% height loss, font-floor, and no exposed spans
+      renders all 3 with `OVERLAP_SEAM_SPLIT` (order-independent, no original fragments left).
+    - 3-block chain where one member violates height loss (>40%) or refit/exposed-span constraints
+      falls back the entire component to traditional one-sided logic (no `OVERLAP_SEAM_SPLIT`).
+    - 3-block chain where top member is rejected in Phase 2 re-trims the middle member against
+      top's fallback bbox while preserving the seam with the bottom member.
+    """
+    pdf_path = tmp_path / "chain3_seam.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Component 1: 3-block chain all pass (staggered with corner protected boxes blocking merge)
+    page.insert_text(pymupdf.Point(50, 58), "C1_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(85, 100), "C1_MID_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(115, 145), "C1_BOT_ORIG", fontsize=10.0)
+    # Component 2: 3-block chain where middle loses >40% height -> entire component falls back to one-sided
+    page.insert_text(pymupdf.Point(50, 225), "C2_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(95, 275), "C2_MID_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(125, 325), "C2_BOT_ORIG", fontsize=10.0)
+    # Component 3: 3-block chain where top is rejected in Phase 2 due to protected formula -> mid re-trims & stays seam-split with bot
+    page.insert_text(pymupdf.Point(50, 415), "C3_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 442), "C3_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 488), "C3_MID_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 540), "C3_BOT_ORIG", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-chain3-seam",
+        original_filename="chain3_seam.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    def _make_blocks() -> list[Block]:
+        return [
+            # Component 1: C1_TOP [40..90] (h=50), C1_MID [80..120] (h=40), C1_BOT [110..160] (h=50).
+            # Seams: y=85.0 and y=115.0 -> trimmed [40..85] (loss 10%), [85..115] (loss 25%), [115..160] (loss 10%).
+            Block(
+                id="c1-prot-tr",
+                page_index=0,
+                bbox=[215.0, 40.0, 270.0, 78.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c1-prot-bl",
+                page_index=0,
+                bbox=[50.0, 122.0, 105.0, 160.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c1-top",
+                page_index=0,
+                bbox=[50.0, 40.0, 210.0, 90.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C1_TOP_ORIG",
+                translation_text="連鎖1の上段翻訳。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c1-mid",
+                page_index=0,
+                bbox=[80.0, 80.0, 240.0, 120.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C1_MID_ORIG",
+                translation_text="連鎖1の中段翻訳。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c1-bot",
+                page_index=0,
+                bbox=[110.0, 110.0, 270.0, 160.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C1_BOT_ORIG",
+                translation_text="連鎖1の下段翻訳。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            # Component 2: C2_TOP [200..270] (h=70), C2_MID [250..290] (h=40), C2_BOT [270..340] (h=70).
+            # Seams: y=260.0 and y=280.0 -> C2_MID [260..280] (h=20, loss=50% > 40%!) -> one-sided!
+            Block(
+                id="c2-prot-tr",
+                page_index=0,
+                bbox=[215.0, 200.0, 280.0, 248.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c2-prot-bl",
+                page_index=0,
+                bbox=[50.0, 292.0, 115.0, 340.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c2-top",
+                page_index=0,
+                bbox=[50.0, 200.0, 210.0, 270.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C2_TOP_ORIG",
+                translation_text="連鎖2の上段勝者訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c2-mid",
+                page_index=0,
+                bbox=[90.0, 250.0, 250.0, 290.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C2_MID_ORIG",
+                translation_text="連鎖2の中段訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c2-bot",
+                page_index=0,
+                bbox=[120.0, 270.0, 280.0, 340.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C2_BOT_ORIG",
+                translation_text="連鎖2の下段勝者訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            # Component 3: C3_FORMULA [400..430], C3_TOP [400..455] (h=55), C3_MID [448..508] (h=60), C3_BOT [498..555] (h=57).
+            # Phase 1 seams: y=451.5 and y=503.0.
+            # Phase 2 Pass 0: C3_TOP vs C3_FORMULA -> [431..451.5] (h=20.5, loss=62.7% > 40%) -> REJECTED!
+            # Phase 2 Pass 1: C3_MID re-trims against C3_TOP [400..455] and bottom seam y=503 -> [456..503] (h=47, loss=21.7% <= 40%), survives with PROTECTED_OVERLAP_TRIMMED + OVERLAP_SEAM_SPLIT (bottom partner C3_BOT).
+            Block(
+                id="c3-formula",
+                page_index=0,
+                bbox=[50.0, 400.0, 260.0, 430.0],
+                kind=BlockKind.ISOLATED_FORMULA,
+                source_text="C3_FORMULA",
+                status=BlockStatus.PROTECTED_SKIP,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c3-top",
+                page_index=0,
+                bbox=[50.0, 400.0, 260.0, 455.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C3_TOP_ORIG",
+                translation_text="連鎖3上段。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c3-mid",
+                page_index=0,
+                bbox=[50.0, 448.0, 260.0, 508.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C3_MID_ORIG",
+                translation_text="連鎖3中段の生存訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="c3-bot",
+                page_index=0,
+                bbox=[50.0, 498.0, 260.0, 555.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="C3_BOT_ORIG",
+                translation_text="連鎖3下段の生存訳文。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+        ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_fwd = tmp_path / "chain3_fwd.pdf"
+    res_fwd, iss_fwd = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=_make_blocks(),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_fwd,
+        dual_output_path=None,
+        job_id="job-chain3-fwd",
+    )
+    res_rev, _ = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=list(reversed(_make_blocks())),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=tmp_path / "chain3_rev.pdf",
+        dual_output_path=None,
+        job_id="job-chain3-rev",
+    )
+
+    map_fwd = {b.id: (b.status, tuple(b.warnings)) for b in res_fwd}
+    map_rev = {b.id: (b.status, tuple(b.warnings)) for b in res_rev}
+    assert map_fwd == map_rev
+
+    # Component 1: all 3 rendered with OVERLAP_SEAM_SPLIT
+    assert map_fwd["c1-top"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    assert map_fwd["c1-mid"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    assert map_fwd["c1-bot"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+    c1_mid_iss = [iss for iss in iss_fwd if iss.block_id == "c1-mid" and iss.code == "OVERLAP_SEAM_SPLIT"]
+    assert len(c1_mid_iss) == 1
+    assert c1_mid_iss[0].details.get("seam_role") == "middle"
+    assert c1_mid_iss[0].details.get("partner_block_ids") == ["c1-top", "c1-bot"]
+
+    # Component 2: height loss > 40% on c2-mid -> entire component fell back to one-sided
+    assert map_fwd["c2-top"] == (BlockStatus.TRANSLATED, ())
+    assert map_fwd["c2-mid"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("TRANSLATED_BLOCK_OVERLAP_FALLBACK",),
+    )
+    assert map_fwd["c2-bot"] == (BlockStatus.TRANSLATED, ())
+    assert not any(
+        iss.block_id in {"c2-top", "c2-mid", "c2-bot"} and iss.code == "OVERLAP_SEAM_SPLIT"
+        for iss in iss_fwd
+    )
+
+    # Component 3: c3-top rejected in Phase 2, c3-mid re-trimmed & kept seam with c3-bot
+    assert map_fwd["c3-top"] == (
+        BlockStatus.FALLBACK_ORIGINAL,
+        ("PROTECTED_REGION_OVERLAP_FALLBACK",),
+    )
+    assert map_fwd["c3-mid"][0] == BlockStatus.TRANSLATED
+    assert "OVERLAP_SEAM_SPLIT" in map_fwd["c3-mid"][1]
+    assert "PROTECTED_OVERLAP_TRIMMED" in map_fwd["c3-mid"][1]
+    assert map_fwd["c3-bot"] == (BlockStatus.TRANSLATED, ("OVERLAP_SEAM_SPLIT",))
+
+    out_doc = pymupdf.open(str(mono_fwd))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "連鎖1の上段翻訳" in out_txt
+    assert "連鎖1の中段翻訳" in out_txt
+    assert "連鎖1の下段翻訳" in out_txt
+    assert "C1_TOP_ORIG" not in out_txt
+    assert "C1_MID_ORIG" not in out_txt
+    assert "C1_BOT_ORIG" not in out_txt
+
+    assert "連鎖2の上段勝者訳文" in out_txt
+    assert "連鎖2の下段勝者訳文" in out_txt
+    assert "C2_TOP_ORIG" not in out_txt
+    assert "C2_MID_ORIG" in out_txt
+    assert "C2_BOT_ORIG" not in out_txt
+
+    assert "C3_FORMULA" in out_txt
+    assert "C3_TOP_ORIG" in out_txt
+    assert "連鎖3中段の生存訳文" in out_txt
+    assert "連鎖3下段の生存訳文" in out_txt
+    assert "C3_MID_ORIG" not in out_txt
+    assert "C3_BOT_ORIG" not in out_txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_fwd,
+        blocks=res_fwd,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_phase2_double_printing_whiteout_approval_and_50pct_rejection(tmp_path: Path) -> None:
+    """Round 2 Pass 3 Requirement 2:
+    - Own span in trimmed band outside protected boxes (0% or <=50% covered) is approved with
+      `PROTECTED_OVERLAP_TRIMMED`, and its exterior is whiteout-erased after redaction without
+      erasing adjacent protected glyphs (`_subtract_protected_boxes(..., margin=0.25)`).
+    - Own span in trimmed band with >50% of its area inside protected boxes is rejected with
+      `PROTECTED_REGION_OVERLAP_FALLBACK` (`reason="double_printing_risk"`).
+    """
+    pdf_path = tmp_path / "whiteout_guard.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Case A: narrow protected formula on right, own prose span completely on left (0% inside prot)
+    page.insert_text(pymupdf.Point(50, 58), "LEFT_PROSE_SPAN", fontsize=10.0)
+    page.insert_text(pymupdf.Point(200, 58), "RIGHT_FORMULA", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 88), "BODY_KEEP_LINE", fontsize=10.0)
+    # Case B: partial overlap (<=50% inside protected box) -> approved + exterior whiteout
+    page.insert_text(pymupdf.Point(50, 160), "PARTIAL_SPAN", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 190), "PARTIAL_BODY", fontsize=10.0)
+    # Case C: heavy overlap (>50% inside protected box) -> rejected with double_printing_risk
+    page.insert_text(pymupdf.Point(50, 260), "HEAVY_SPAN_TEXT", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 290), "HEAVY_BODY_TEXT", fontsize=10.0)
+
+    spans_all = [
+        sp
+        for b in page.get_text("dict")["blocks"]
+        for ln in b.get("lines", [])
+        for sp in ln.get("spans", [])
+    ]
+    left_span_bbox = next(s["bbox"] for s in spans_all if "LEFT_PROSE_SPAN" in s["text"])
+    right_span_bbox = next(s["bbox"] for s in spans_all if "RIGHT_FORMULA" in s["text"])
+    partial_span_bbox = next(s["bbox"] for s in spans_all if "PARTIAL_SPAN" in s["text"])
+    heavy_span_bbox = next(s["bbox"] for s in spans_all if "HEAVY_SPAN_TEXT" in s["text"])
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-whiteout-guard",
+        original_filename="whiteout_guard.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    p_sx0, p_sy0, p_sx1, p_sy1 = partial_span_bbox
+    p_sw = p_sx1 - p_sx0
+    partial_prot_x0 = round(p_sx0 + 0.65 * p_sw, 2)  # 35% of PARTIAL_SPAN inside prot (<= 50%)
+
+    h_sx0, h_sy0, h_sx1, h_sy1 = heavy_span_bbox
+    h_sw = h_sx1 - h_sx0
+    heavy_prot_x0 = round(h_sx0 + 0.30 * h_sw, 2)  # 70% of HEAVY_SPAN_TEXT inside prot (> 50%)
+
+    blocks = [
+        # Case A
+        Block(
+            id="wo-prot-a",
+            page_index=0,
+            bbox=[195.0, 45.0, 290.0, 62.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="RIGHT_FORMULA",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="wo-prose-a",
+            page_index=0,
+            bbox=[50.0, 45.0, 290.0, 105.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="LEFT_PROSE_SPAN BODY_KEEP_LINE",
+            translation_text="左側の原文を白塗り消去して承認される本文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Case B
+        Block(
+            id="wo-prot-b",
+            page_index=0,
+            bbox=[partial_prot_x0, 148.0, 280.0, 164.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="PARTIAL_PROT",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="wo-prose-b",
+            page_index=0,
+            bbox=[50.0, 148.0, 280.0, 210.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="PARTIAL_SPAN PARTIAL_BODY",
+            translation_text="部分重複で白塗り承認される本文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Case C
+        Block(
+            id="wo-prot-c",
+            page_index=0,
+            bbox=[heavy_prot_x0, 248.0, 280.0, 264.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="HEAVY_SPAN_TEXT",
+            status=BlockStatus.FALLBACK_ORIGINAL,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="wo-prose-c",
+            page_index=0,
+            bbox=[50.0, 248.0, 280.0, 310.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="HEAVY_SPAN_TEXT HEAVY_BODY_TEXT",
+            translation_text="過半数重複のため棄却される本文です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "whiteout_guard_mono.pdf"
+    res, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-wo-guard",
+    )
+    by_id = {b.id: b for b in res}
+
+    assert by_id["wo-prose-a"].status == BlockStatus.TRANSLATED
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id["wo-prose-a"].warnings
+    assert by_id["wo-prose-b"].status == BlockStatus.TRANSLATED
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id["wo-prose-b"].warnings
+
+    assert by_id["wo-prose-c"].status == BlockStatus.FALLBACK_ORIGINAL
+    assert "PROTECTED_REGION_OVERLAP_FALLBACK" in by_id["wo-prose-c"].warnings
+    c_issues = [
+        iss for iss in issues
+        if iss.block_id == "wo-prose-c" and iss.code == "PROTECTED_REGION_OVERLAP_FALLBACK"
+    ]
+    assert len(c_issues) == 1
+    assert c_issues[0].details.get("reason") == "double_printing_risk"
+
+    out_doc = pymupdf.open(str(mono_out))
+    out_page = out_doc[0]
+    out_txt = unicodedata.normalize("NFKC", out_page.get_text("text"))
+
+    assert "左側の原文を白塗り消去して承認される本文です" in out_txt
+    assert "BODY_KEEP_LINE" not in out_txt
+    assert "RIGHT_FORMULA" in out_txt
+    assert "部分重複で白塗り承認される本文です" in out_txt
+    assert "PARTIAL_BODY" not in out_txt
+    assert "HEAVY_SPAN_TEXT" in out_txt
+    assert "HEAVY_BODY_TEXT" in out_txt
+
+    def _count_dark_pixels(clip_rect: pymupdf.Rect) -> int:
+        pix = out_page.get_pixmap(clip=clip_rect, dpi=200)
+        samples = pix.samples
+        n_comp = pix.n
+        return sum(
+            1
+            for idx in range(0, len(samples), n_comp)
+            if samples[idx] < 245 or samples[idx + 1] < 245 or samples[idx + 2] < 245
+        )
+
+    # Case A: LEFT_PROSE_SPAN visually erased (0 dark pixels), RIGHT_FORMULA preserved
+    assert _count_dark_pixels(pymupdf.Rect(left_span_bbox)) == 0
+    assert _count_dark_pixels(pymupdf.Rect(right_span_bbox)) > 0
+
+    # Case B: exterior of PARTIAL_SPAN visually erased, protected interior preserved
+    assert _count_dark_pixels(
+        pymupdf.Rect(p_sx0, p_sy0, partial_prot_x0 - 0.5, p_sy1)
+    ) == 0
+    assert _count_dark_pixels(
+        pymupdf.Rect(partial_prot_x0 + 0.5, p_sy0, p_sx1, p_sy1)
+    ) > 0
+    out_doc.close()
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_out,
+        blocks=res,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_merged_fragment_render_three_block_chain_and_duplicate_dedup(
+    tmp_path: Path,
+) -> None:
+    """Round 2 Pass 4:
+    - 3-fragment overlapping chain (even where middle fragment would lose >40% height in
+      seam split) merges into 1 representative rendering in union bbox with
+      `MERGED_FRAGMENT_RENDER` (`fallback_applied=False`), order-independent, leaving zero
+      original fragments in output PDF.
+    - Contained-source fragments (`inner.source_text` contained in `outer.source_text`) are
+      deduplicated so their translation is not concatenated twice.
+    """
+    pdf_path = tmp_path / "pass4_chain_dedup.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Group 1: 3-fragment chain
+    page.insert_text(pymupdf.Point(50, 58), "FRAG_CHAIN_ONE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 108), "FRAG_CHAIN_TWO", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 152), "FRAG_CHAIN_THREE", fontsize=10.0)
+    # Group 2: Contained duplicate fragment + tail fragment
+    page.insert_text(pymupdf.Point(50, 260), "We study stochastic gradient descent convergence.", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 285), "stochastic gradient descent", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 315), "TAIL_SENTENCE_END", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-pass4-chain",
+        original_filename="pass4_chain_dedup.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    def _make_blocks() -> list[Block]:
+        return [
+            # Group 1: middle [85..125] (h=40) would lose 50% in seam split [95..115],
+            # so seam split failed; Pass 4 merges all 3 into [40..170]!
+            Block(
+                id="m3-top",
+                page_index=0,
+                bbox=[50.0, 40.0, 280.0, 105.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="FRAG_CHAIN_ONE",
+                translation_text="第一断片の文章です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="m3-mid",
+                page_index=0,
+                bbox=[50.0, 85.0, 280.0, 125.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="FRAG_CHAIN_TWO",
+                translation_text="第二断片の文章です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="m3-bot",
+                page_index=0,
+                bbox=[50.0, 105.0, 280.0, 170.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="FRAG_CHAIN_THREE",
+                translation_text="第三断片の文章です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            # Group 2: dup-inner's source_text is strictly contained in dup-outer's source_text
+            Block(
+                id="dup-outer",
+                page_index=0,
+                bbox=[50.0, 240.0, 320.0, 295.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="We study stochastic gradient descent convergence.",
+                translation_text="確率的勾配降下法の収束性を解析する。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="dup-inner",
+                page_index=0,
+                bbox=[50.0, 270.0, 260.0, 295.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="stochastic gradient descent",
+                translation_text="重複抽出の確率的勾配降下法。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+            Block(
+                id="dup-tail",
+                page_index=0,
+                bbox=[50.0, 285.0, 320.0, 330.0],
+                kind=BlockKind.PARAGRAPH,
+                source_text="TAIL_SENTENCE_END",
+                translation_text="末尾断片の文章です。",
+                status=BlockStatus.TRANSLATED,
+                font_size_pt=10.0,
+            ),
+        ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_fwd = tmp_path / "pass4_fwd.pdf"
+    res_fwd, iss_fwd = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=_make_blocks(),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_fwd,
+        dual_output_path=None,
+        job_id="job-p4-fwd",
+    )
+    res_rev, _ = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=list(reversed(_make_blocks())),
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=tmp_path / "pass4_rev.pdf",
+        dual_output_path=None,
+        job_id="job-p4-rev",
+    )
+
+    map_fwd = {b.id: (b.status, tuple(b.warnings)) for b in res_fwd}
+    map_rev = {b.id: (b.status, tuple(b.warnings)) for b in res_rev}
+    assert map_fwd == map_rev
+
+    for bid in ("m3-top", "m3-mid", "m3-bot", "dup-outer", "dup-inner", "dup-tail"):
+        assert map_fwd[bid] == (BlockStatus.TRANSLATED, ("MERGED_FRAGMENT_RENDER",))
+
+    merged_iss = [iss for iss in iss_fwd if iss.code == "MERGED_FRAGMENT_RENDER"]
+    assert len(merged_iss) == 6
+    assert all(iss.fallback_applied is False and iss.severity == IssueSeverity.WARNING for iss in merged_iss)
+    assert not any(iss.code == "OVERLAP_SEAM_SPLIT" for iss in iss_fwd)
+
+    dup_outer_iss = [iss for iss in merged_iss if iss.block_id == "dup-outer"][0]
+    assert dup_outer_iss.details.get("excluded_duplicate_block_ids") == ["dup-inner"]
+
+    out_doc = pymupdf.open(str(mono_fwd))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    out_nowhitespace = re.sub(r"\s+", "", out_txt)
+    assert "第一断片の文章です。第二断片の文章です。第三断片の文章です。" in out_nowhitespace
+    assert "第一断片の文章です。 第二断片の文章です。" in re.sub(r"\n+", "", out_txt)
+    assert "FRAG_CHAIN_ONE" not in out_txt
+    assert "FRAG_CHAIN_TWO" not in out_txt
+    assert "FRAG_CHAIN_THREE" not in out_txt
+
+    assert out_nowhitespace.count("確率的勾配降下法の収束性を解析する。") == 1
+    assert "重複抽出の確率的勾配降下法" not in out_nowhitespace
+    assert "末尾断片の文章です。" in out_nowhitespace
+    assert "We study stochastic gradient descent convergence." not in out_txt
+    assert "TAIL_SENTENCE_END" not in out_txt
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_fwd,
+        blocks=res_fwd,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_merged_fragment_blocks_display_math_and_allows_shallow_edge_phase2_trim(
+    tmp_path: Path,
+) -> None:
+    """Round 2 Pass 4 Safety Conditions:
+    - Union spanning an interior display formula (`ISOLATED_FORMULA`) MUST NOT merge.
+    - Shallow top-edge protected formula (<15% union occupancy, not strictly interior)
+      allows merging AND runs Phase 2 trim rescue (`PROTECTED_OVERLAP_TRIMMED`), preserving
+      100% of protected glyphs.
+    - Own source span protruding outside `union_bbox` blocks merging.
+    """
+    pdf_path = tmp_path / "pass4_safety.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Case A: Display formula sandwiched inside union
+    page.insert_text(pymupdf.Point(50, 62), "CASEA_TOP_PROSE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(90, 128), "E_disp = sum_i x_i^2", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 190), "CASEA_BOT_PROSE", fontsize=10.0)
+    # Case B: Shallow top-edge formula + merged prose below
+    page.insert_text(pymupdf.Point(50, 302), "SHALLOW_TOP_EQ", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 330), "CASEB_UPPER_LINE", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 385), "CASEB_LOWER_LINE", fontsize=10.0)
+    # Case C: Protruding span outside union_bbox
+    page.insert_text(pymupdf.Point(50, 500), "PROTRUDING_SPAN_TEXT_OUTSIDE_UNION", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 530), "CASEC_LOWER_LINE", fontsize=10.0)
+
+    spans_all = [
+        sp
+        for b in page.get_text("dict")["blocks"]
+        for ln in b.get("lines", [])
+        for sp in ln.get("spans", [])
+    ]
+    disp_bbox = next(s["bbox"] for s in spans_all if "E_disp" in s["text"])
+    shallow_eq_bbox = next(s["bbox"] for s in spans_all if "SHALLOW_TOP_EQ" in s["text"])
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-pass4-safety",
+        original_filename="pass4_safety.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    blocks = [
+        # Case A: display formula [80, 114, 270, 136] sandwiched inside [50, 45, 300, 210]
+        Block(
+            id="ca-disp-eq",
+            page_index=0,
+            bbox=[80.0, 114.0, 270.0, 136.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="E_disp = sum_i x_i^2",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="ca-top",
+            page_index=0,
+            bbox=[50.0, 45.0, 300.0, 140.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="CASEA_TOP_PROSE",
+            translation_text="数式の上側段落。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="ca-bot",
+            page_index=0,
+            bbox=[50.0, 120.0, 300.0, 210.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="CASEA_BOT_PROSE",
+            translation_text="数式の下側段落。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Case B: shallow edge overlap with formula [50, 290, 300, 308] (8pt of 120pt = 6.7% < 15%)
+        Block(
+            id="cb-edge-eq",
+            page_index=0,
+            bbox=[50.0, 290.0, 300.0, 308.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="SHALLOW_TOP_EQ",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="cb-top",
+            page_index=0,
+            bbox=[50.0, 300.0, 300.0, 360.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="CASEB_UPPER_LINE",
+            translation_text="浅い重なりの上側断片です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="cb-bot",
+            page_index=0,
+            bbox=[50.0, 345.0, 300.0, 420.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="CASEB_LOWER_LINE",
+            translation_text="浅い重なりの下側断片です。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Case C: first block's bbox [50..160] leaves "OUTSIDE_UNION" protruding past x1=160
+        Block(
+            id="cc-top",
+            page_index=0,
+            bbox=[50.0, 480.0, 160.0, 520.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="PROTRUDING_SPAN_TEXT_OUTSIDE_UNION",
+            translation_text="露出スパンありの上側。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="cc-bot",
+            page_index=0,
+            bbox=[50.0, 510.0, 160.0, 550.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="CASEC_LOWER_LINE",
+            translation_text="露出スパンありの下側。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "pass4_safety_mono.pdf"
+    res, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-p4-safety",
+    )
+    by_id = {b.id: b for b in res}
+
+    # Case A: MUST NOT merge across interior display formula
+    assert "MERGED_FRAGMENT_RENDER" not in by_id["ca-top"].warnings
+    assert "MERGED_FRAGMENT_RENDER" not in by_id["ca-bot"].warnings
+
+    # Case B: shallow edge overlap merges AND undergoes Phase 2 trim rescue
+    assert by_id["cb-top"].status == BlockStatus.TRANSLATED
+    assert by_id["cb-bot"].status == BlockStatus.TRANSLATED
+    assert "MERGED_FRAGMENT_RENDER" in by_id["cb-top"].warnings
+    assert "MERGED_FRAGMENT_RENDER" in by_id["cb-bot"].warnings
+    assert "PROTECTED_OVERLAP_TRIMMED" in by_id["cb-top"].warnings
+    cb_trim_iss = [
+        iss for iss in issues
+        if iss.block_id == "cb-top" and iss.code == "PROTECTED_OVERLAP_TRIMMED"
+    ]
+    assert len(cb_trim_iss) == 1
+    assert cb_trim_iss[0].details["trimmed_bbox"][1] >= 309.0
+
+    # Case C: protruding span outside union blocks merge
+    assert "MERGED_FRAGMENT_RENDER" not in by_id["cc-top"].warnings
+    assert "MERGED_FRAGMENT_RENDER" not in by_id["cc-bot"].warnings
+
+    out_doc = pymupdf.open(str(mono_out))
+    out_page = out_doc[0]
+    out_txt = unicodedata.normalize("NFKC", out_page.get_text("text"))
+    out_nowhitespace = re.sub(r"\s+", "", out_txt)
+
+    assert "E_disp = sum_i x_i^2" in out_txt
+    assert "SHALLOW_TOP_EQ" in out_txt
+    assert "浅い重なりの上側断片です。浅い重なりの下側断片です。" in out_nowhitespace
+    assert "CASEB_UPPER_LINE" not in out_txt
+    assert "CASEB_LOWER_LINE" not in out_txt
+
+    def _has_dark_pixels(clip_rect: pymupdf.Rect) -> bool:
+        pix = out_page.get_pixmap(clip=clip_rect, dpi=200)
+        samples = pix.samples
+        n_comp = pix.n
+        return any(
+            samples[idx] < 245 or samples[idx + 1] < 245 or samples[idx + 2] < 245
+            for idx in range(0, len(samples), n_comp)
+        )
+
+    assert _has_dark_pixels(pymupdf.Rect(disp_bbox))
+    assert _has_dark_pixels(pymupdf.Rect(shallow_eq_bbox))
+    out_doc.close()
+
+    pres_reports = adapter.verify_preservation(
+        document=doc_model,
+        output_pdf_path=mono_out,
+        blocks=res,
+        page_indices=[0],
+    )
+    assert len(pres_reports) == 1
+    assert pres_reports[0].all_protected_regions_preserved is True
+
+
+def test_merged_fragment_relaxed_threshold_and_no_new_fallback_regression(
+    tmp_path: Path,
+) -> None:
+    """Round 2 Pass 4 Requirement 3:
+    - Relaxed overlap pair (`x_ov > 5.0, y_ov >= 4.5, iou=0.077 < 0.08, ir=0.143 < 0.20`)
+      merges cleanly with `MERGED_FRAGMENT_RENDER` (`fallback_applied=False`).
+    - When merge is disallowed (split siblings or blocked by protected interior/corner),
+      relaxed-only pairs fall through without newly triggering `TRANSLATED_BLOCK_OVERLAP_FALLBACK`.
+    """
+    pdf_path = tmp_path / "pass4_relaxed.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    # Pair A: iou ~ 0.077 (h=70, overlap=10 -> ir=0.143, iou=0.0769) -> merges!
+    page.insert_text(pymupdf.Point(50, 75), "RELAXED_TOP_ORIG", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 155), "RELAXED_BOT_ORIG", fontsize=10.0)
+    # Pair B: split siblings with iou ~ 0.077 -> excluded from merge AND no new sibling fallback!
+    page.insert_text(pymupdf.Point(50, 245), "SIB_RELAX_TOP", fontsize=10.0)
+    page.insert_text(pymupdf.Point(50, 325), "SIB_RELAX_BOT", fontsize=10.0)
+    # Pair C: relaxed non-sibling pair (iou ~ 0.050, ir=0.112) where corner protected box blocks merge
+    # -> both still render as TRANSLATED without entering strict one-sided fallback!
+    page.insert_text(pymupdf.Point(50, 415), "BLOCKED_RELAX_TOP", fontsize=10.0)
+    page.insert_text(pymupdf.Point(95, 495), "BLOCKED_RELAX_BOT", fontsize=10.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc_model = Document(
+        id="doc-pass4-relaxed",
+        original_filename="pass4_relaxed.pdf",
+        safe_storage_path=str(pdf_path),
+        sha256_hash=compute_sha256(pdf_path),
+        file_size_bytes=pdf_path.stat().st_size,
+        page_count=1,
+    )
+
+    blocks = [
+        # Pair A: [50, 50, 300, 120] & [50, 110, 300, 180] -> ir=0.143, iou=0.0769
+        Block(
+            id="rx-top",
+            page_index=0,
+            bbox=[50.0, 50.0, 300.0, 120.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="RELAXED_TOP_ORIG",
+            translation_text="緩和閾値ペアの上側断片。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="rx-bot",
+            page_index=0,
+            bbox=[50.0, 110.0, 300.0, 180.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="RELAXED_BOT_ORIG",
+            translation_text="緩和閾値ペアの下側断片。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        # Pair B: split siblings at iou=0.0769 -> both stay TRANSLATED
+        Block(
+            id="sib-rx-top",
+            page_index=0,
+            bbox=[50.0, 220.0, 300.0, 290.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SIB_RELAX_TOP",
+            translation_text="兄弟上側の訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+            split_spec_id="sp-rx",
+            split_role="top",
+            parent_block_id="parent-rx",
+        ),
+        Block(
+            id="sib-rx-bot",
+            page_index=0,
+            bbox=[50.0, 280.0, 300.0, 350.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="SIB_RELAX_BOT",
+            translation_text="兄弟下側の訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+            split_spec_id="sp-rx",
+            split_role="bottom",
+            parent_block_id="parent-rx",
+        ),
+        # Pair C: relaxed pair [50, 390, 210, 460] & [85, 450, 300, 520]
+        # (x_ov=125, y_ov=10, ir1=0.112, ir2=0.083, iou=0.050) with corner protected [215, 390, 300, 448] (15.2%)
+        Block(
+            id="blk-rx-prot",
+            page_index=0,
+            bbox=[215.0, 390.0, 300.0, 448.0],
+            kind=BlockKind.ISOLATED_FORMULA,
+            source_text="",
+            status=BlockStatus.PROTECTED_SKIP,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="blk-rx-top",
+            page_index=0,
+            bbox=[50.0, 390.0, 210.0, 460.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="BLOCKED_RELAX_TOP",
+            translation_text="非統合上側の独立訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+        Block(
+            id="blk-rx-bot",
+            page_index=0,
+            bbox=[85.0, 450.0, 300.0, 520.0],
+            kind=BlockKind.PARAGRAPH,
+            source_text="BLOCKED_RELAX_BOT",
+            translation_text="非統合下側の独立訳文。",
+            status=BlockStatus.TRANSLATED,
+            font_size_pt=10.0,
+        ),
+    ]
+
+    adapter = NativePreservingAdapter(config=AppConfig(runtime_dir=tmp_path / "rt"))
+    mono_out = tmp_path / "pass4_relaxed_mono.pdf"
+    res, issues = adapter.typeset_and_export(
+        document=doc_model,
+        blocks=blocks,
+        page_indices=[0],
+        job_config=TranslationJobConfig(),
+        mono_output_path=mono_out,
+        dual_output_path=None,
+        job_id="job-p4-relaxed",
+    )
+    by_id = {b.id: b for b in res}
+
+    assert by_id["rx-top"].status == BlockStatus.TRANSLATED
+    assert by_id["rx-bot"].status == BlockStatus.TRANSLATED
+    assert "MERGED_FRAGMENT_RENDER" in by_id["rx-top"].warnings
+    assert "MERGED_FRAGMENT_RENDER" in by_id["rx-bot"].warnings
+
+    for bid in ("sib-rx-top", "sib-rx-bot", "blk-rx-top", "blk-rx-bot"):
+        assert by_id[bid].status == BlockStatus.TRANSLATED
+        assert "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in by_id[bid].warnings
+        assert "MERGED_FRAGMENT_RENDER" not in by_id[bid].warnings
+
+    assert not any(iss.code == "TRANSLATED_BLOCK_OVERLAP_FALLBACK" for iss in issues)
+
+    out_doc = pymupdf.open(str(mono_out))
+    out_txt = unicodedata.normalize("NFKC", out_doc[0].get_text("text"))
+    out_doc.close()
+    assert "緩和閾値ペアの上側断片" in out_txt
+    assert "緩和閾値ペアの下側断片" in out_txt
+    assert "RELAXED_TOP_ORIG" not in out_txt
+    assert "RELAXED_BOT_ORIG" not in out_txt
+    assert "兄弟上側の訳文" in out_txt
+    assert "兄弟下側の訳文" in out_txt
+    assert "非統合上側の独立訳文" in out_txt
+    assert "非統合下側の独立訳文" in out_txt
+
+
 
 
 

@@ -25,9 +25,11 @@ import shutil
 import statistics
 import unicodedata
 import uuid
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pymupdf
 
@@ -661,6 +663,733 @@ def _trim_bbox_avoiding_y_overlap(
     if wy1 <= wy0 or wx1 <= wx0:
         return None, trimmed_top, trimmed_bottom
     return [round(wx0, 2), round(wy0, 2), round(wx1, 2), round(wy1, 2)], trimmed_top, trimmed_bottom
+
+
+ProtectedOrigin = Literal["formula", "figure", "table", "manual", "fallback_text"]
+
+_MERGE_X_OVERLAP_MIN_PT: float = 5.0
+_MERGE_Y_OVERLAP_MIN_PT: float = 4.5
+_MERGE_INTERSECTION_RATIO_MIN: float = 0.10
+_MERGE_IOU_MIN: float = 0.05
+_STRICT_OVERLAP_INTERSECTION_RATIO_MIN: float = 0.20
+_STRICT_OVERLAP_IOU_MIN: float = 0.08
+_MERGE_PROTECTED_UNION_OCCUPANCY_MAX: float = 0.15
+_MERGE_PROTECTED_INTERIOR_RATIO_MIN: float = 0.50
+_MERGE_PROTECTED_EDGE_TOL_PT: float = 4.0
+_MERGE_MIN_FONT_FLOOR_PT: float = 8.0
+
+
+@dataclass(frozen=True)
+class _ProtectedBoxEntry:
+    """Protected bounding box tracked with its provenance for double-printing checks."""
+
+    bbox: list[float]
+    origin: ProtectedOrigin
+
+
+@dataclass
+class _IntrinsicBlockEval:
+    """Order-independent intrinsic extraction/glyph/math evaluation of a block."""
+
+    render_ready_text: str
+    dropped_ctrl_records: list[dict[str, str]]
+    source_ref_font_size: float | None
+    active_math_spans: list[InlineMathSpan]
+    effective_min_font: float
+    fit_initial_font: float
+
+
+@dataclass
+class _MergedComponentPlan:
+    """Precomputed fragment-merge rendering plan for an overlapping non-sibling component."""
+
+    ordered_blocks: list[Block]
+    representative_block: Block
+    excluded_duplicate_ids: set[str]
+    union_bbox: list[float]
+    merged_text: str
+    merged_source_text: str
+    active_math_spans: list[InlineMathSpan]
+    fitted_size: float
+    wrapped_lines: list[str]
+    first_baseline_em: float
+    vertical_slack_em: float
+    effective_min_font: float
+    fit_initial_font: float
+    source_ref_font_size: float | None
+    dropped_ctrl_by_block_id: dict[str, list[dict[str, str]]]
+
+
+@dataclass
+class _SeamSplitPlan:
+    """Precomputed seam-split trimming and fitting plan for one block in a component."""
+
+    fit_bbox: list[float]
+    trimmed_top: bool
+    trimmed_bot: bool
+    seam_top_y: float | None
+    seam_top_partner_id: str | None
+    seam_bot_y: float | None
+    seam_bot_partner_id: str | None
+    fitted_size: float
+    wrapped_lines: list[str]
+    first_baseline_em: float
+    vertical_slack_em: float
+    phase1_fitted_size: float
+
+
+@dataclass
+class _ProvisionalTypesetItem:
+    """Phase 1/2 provisional typesetting state with full re-fit metadata."""
+
+    blk: Block
+    fitted_size: float
+    wrapped_lines: list[str]
+    active_math_spans: list[InlineMathSpan]
+    fit_bbox: list[float]
+    first_baseline_em: float
+    vertical_slack_em: float
+    trimmed_top: bool
+    trimmed_bot: bool
+    orig_bbox: list[float]
+    render_ready_text: str
+    fit_initial_font: float
+    phase1_fitted_size: float
+    effective_min_font: float
+    source_ref_font_size: float | None
+    seam_top_y: float | None = None
+    seam_top_partner_id: str | None = None
+    seam_bot_y: float | None = None
+    seam_bot_partner_id: str | None = None
+    precheck0_obstacle_boxes: list[list[float]] = field(default_factory=list)
+    was_protected_trimmed: bool = False
+    protected_overlap_details: dict[str, Any] = field(default_factory=dict)
+    trim_whiteout_rects: list[tuple[float, float, float, float]] = field(default_factory=list)
+    source_text_for_checks: str | None = None
+    merged_member_blocks: list[Block] = field(default_factory=list)
+    merged_excluded_dup_ids: list[str] = field(default_factory=list)
+    merged_union_bbox: list[float] | None = None
+
+
+def _union_bboxes(bboxes: Sequence[Sequence[float]]) -> list[float]:
+    """Return the tight [x0, y0, x1, y1] union of one or more bounding boxes."""
+    return [
+        round(min(float(b[0]) for b in bboxes), 2),
+        round(min(float(b[1]) for b in bboxes), 2),
+        round(max(float(b[2]) for b in bboxes), 2),
+        round(max(float(b[3]) for b in bboxes), 2),
+    ]
+
+
+def _normalize_ws_source_for_containment(text: str) -> str:
+    """Normalize source text whitespace, NFKC, and hyphen variants for containment checks."""
+    norm = unicodedata.normalize("NFKC", text or "")
+    norm = norm.replace("\u00ad", "").replace("\u2010", "-").replace("\u2011", "-")
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _filter_contained_source_fragments(
+    ordered_blocks: list[Block],
+) -> tuple[list[Block], set[str]]:
+    """Drop fragments whose `source_text` is contained in another fragment of the component.
+
+    Preserves the y-order of surviving fragments; on exact duplicates keeps only the
+    largest-area (then earliest) fragment so duplicate extractions are never double-joined.
+    """
+    if len(ordered_blocks) <= 1:
+        return list(ordered_blocks), set()
+
+    ws_forms = [_normalize_ws_source_for_containment(b.source_text) for b in ordered_blocks]
+    compact_forms = [_normalize_for_source_match(b.source_text) for b in ordered_blocks]
+    areas = [
+        max(0.0, float(b.bbox[2]) - float(b.bbox[0]))
+        * max(0.0, float(b.bbox[3]) - float(b.bbox[1]))
+        for b in ordered_blocks
+    ]
+
+    excluded_ids: set[str] = set()
+    for i, b_i in enumerate(ordered_blocks):
+        s_i = ws_forms[i]
+        c_i = compact_forms[i]
+        if not s_i and not c_i:
+            continue
+        rank_i = (len(s_i), round(areas[i], 2), -i)
+        for j, b_j in enumerate(ordered_blocks):
+            if i == j:
+                continue
+            s_j = ws_forms[j]
+            c_j = compact_forms[j]
+            if not s_j and not c_j:
+                continue
+            if (s_i and s_i == s_j) or (c_i and c_i == c_j):
+                rank_j = (len(s_j), round(areas[j], 2), -j)
+                if rank_j > rank_i:
+                    excluded_ids.add(b_i.id)
+                    break
+                continue
+            contained_ws = False
+            if s_i and s_j and len(s_i) < len(s_j):
+                if len(s_i) >= 4:
+                    contained_ws = s_i in s_j
+                elif len(s_i) >= 2:
+                    contained_ws = bool(
+                        re.search(rf"(?<!\w){re.escape(s_i)}(?!\w)", s_j)
+                    )
+                elif bbox_intersection_ratio(b_i.bbox, b_j.bbox) >= 0.50:
+                    contained_ws = bool(
+                        re.search(rf"(?<!\w){re.escape(s_i)}(?!\w)", s_j)
+                    )
+            contained_compact = (
+                bool(c_i and c_j)
+                and len(c_i) < len(c_j)
+                and len(c_i) >= 6
+                and (c_i in c_j)
+            )
+            if contained_ws or contained_compact:
+                excluded_ids.add(b_i.id)
+                break
+
+    kept = [b for b in ordered_blocks if b.id not in excluded_ids]
+    if not kept:
+        kept = [ordered_blocks[0]]
+        excluded_ids.discard(ordered_blocks[0].id)
+    return kept, excluded_ids
+
+
+def _union_has_blocking_protected_overlap(
+    union_bbox: Sequence[float],
+    protected_entries: Sequence[_ProtectedBoxEntry],
+) -> bool:
+    """Return True if protected regions occupy a substantial portion or interior of `union_bbox`.
+
+    Shallow boundary overlaps (<15% union area and not strictly interior) are permitted so
+    Phase 2 can trim and rescue the merged box; interior or high-occupancy overlaps abort
+    merging so display math/figures/tables are never spanned across or erased.
+    """
+    ux0, uy0, ux1, uy1 = (
+        float(union_bbox[0]),
+        float(union_bbox[1]),
+        float(union_bbox[2]),
+        float(union_bbox[3]),
+    )
+    union_area = max(0.0, ux1 - ux0) * max(0.0, uy1 - uy0)
+    if union_area <= 0.0:
+        return True
+
+    intersecting_boxes: list[list[float]] = []
+    for pe in protected_entries:
+        px0, py0, px1, py1 = (
+            float(pe.bbox[0]),
+            float(pe.bbox[1]),
+            float(pe.bbox[2]),
+            float(pe.bbox[3]),
+        )
+        if min(ux1, px1) - max(ux0, px0) > 0.0 and min(uy1, py1) - max(uy0, py0) > 0.0:
+            intersecting_boxes.append([px0, py0, px1, py1])
+
+    if not intersecting_boxes:
+        return False
+
+    remaining_rects = _subtract_protected_boxes(
+        [ux0, uy0, ux1, uy1],
+        intersecting_boxes,
+        margin=0.0,
+    )
+    remaining_area = sum(
+        max(0.0, rx1 - rx0) * max(0.0, ry1 - ry0)
+        for rx0, ry0, rx1, ry1 in remaining_rects
+    )
+    occupancy_ratio = max(0.0, union_area - remaining_area) / union_area
+    if occupancy_ratio >= _MERGE_PROTECTED_UNION_OCCUPANCY_MAX - 1e-9:
+        return True
+
+    u_list = [ux0, uy0, ux1, uy1]
+    for pb in intersecting_boxes:
+        if bbox_intersection_ratio(pb, u_list) >= _MERGE_PROTECTED_INTERIOR_RATIO_MIN - 1e-9:
+            iy0 = max(pb[1], uy0)
+            iy1 = min(pb[3], uy1)
+            if (
+                iy0 > uy0 + _MERGE_PROTECTED_EDGE_TOL_PT
+                and iy1 < uy1 - _MERGE_PROTECTED_EDGE_TOL_PT
+            ):
+                return True
+
+    return False
+
+
+def _merged_union_has_exposed_spans(
+    src_page: pymupdf.Page,
+    comp_blocks: Sequence[Block],
+    union_bbox: Sequence[float],
+    protected_boxes: Sequence[Sequence[float]],
+) -> bool:
+    """Return True if any own source span of `comp_blocks` extends outside `union_bbox`."""
+    ux0, uy0, ux1, uy1 = (
+        float(union_bbox[0]),
+        float(union_bbox[1]),
+        float(union_bbox[2]),
+        float(union_bbox[3]),
+    )
+    for blk in comp_blocks:
+        bx0, by0, bx1, by1 = (
+            float(blk.bbox[0]),
+            float(blk.bbox[1]),
+            float(blk.bbox[2]),
+            float(blk.bbox[3]),
+        )
+        try:
+            clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(blk.bbox))
+        except Exception:
+            return True
+        for b_item in clip_dict.get("blocks", []):
+            if b_item.get("type", 0) != 0:
+                continue
+            for ln in b_item.get("lines", []):
+                spans_in_box: list[tuple[float, float, float, float, str]] = []
+                for sp in ln.get("spans", []):
+                    raw_txt = str(sp.get("text", ""))
+                    if not raw_txt.strip():
+                        continue
+                    sb = sp.get("bbox")
+                    if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                        continue
+                    sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                    mid_x = (sx0 + sx1) * 0.5
+                    mid_y = (sy0 + sy1) * 0.5
+                    if mid_x < bx0 - 0.5 or mid_x > bx1 + 0.5:
+                        continue
+                    if mid_y < by0 - 0.5 or mid_y > by1 + 0.5:
+                        continue
+                    norm_sp = _normalize_extracted_span_text(
+                        raw_txt, str(sp.get("font", ""))
+                    ).strip()
+                    spans_in_box.append((sx0, sy0, sx1, sy1, norm_sp))
+
+                if not spans_in_box:
+                    continue
+                line_norm_text = re.sub(
+                    r"\s+",
+                    " ",
+                    " ".join(item[4] for item in spans_in_box if item[4]),
+                ).strip()
+                for sx0, sy0, sx1, sy1, norm_sp in spans_in_box:
+                    protrudes = (
+                        sx0 < ux0 - 1.5
+                        or sx1 > ux1 + 1.5
+                        or sy0 < uy0 - 1.5
+                        or sy1 > uy1 + 1.5
+                    )
+                    if not protrudes:
+                        continue
+                    covered_by_prot = any(
+                        float(pb[0]) - 1.0 <= sx0
+                        and sx1 <= float(pb[2]) + 1.0
+                        and float(pb[1]) - 1.0 <= sy0
+                        and sy1 <= float(pb[3]) + 1.0
+                        for pb in protected_boxes
+                    )
+                    if covered_by_prot:
+                        continue
+                    if not blk.source_text or _span_belongs_to_source_text(
+                        norm_sp, line_norm_text, blk.source_text
+                    ):
+                        return True
+    return False
+
+
+def _classify_block_protected_origin(blk: Block) -> ProtectedOrigin:
+    """Classify the origin of a protected/fallback Block into one of the five tracked kinds."""
+    if blk.kind == BlockKind.ISOLATED_FORMULA or blk.semantic_category == "formula":
+        return "formula"
+    if blk.kind == BlockKind.FIGURE or blk.semantic_category == "figure":
+        return "figure"
+    if blk.kind == BlockKind.TABLE or blk.semantic_category == "table":
+        return "table"
+    if blk.protection_source == "manual":
+        return "manual"
+    return "fallback_text"
+
+
+def _trim_bbox_max_free_y_interval(
+    orig_bbox: list[float],
+    obstacle_bboxes: list[list[float]],
+    margin: float = 1.0,
+) -> tuple[list[float] | None, bool, bool]:
+    """Deterministically subtract all overlapping `obstacle_bboxes` from `orig_bbox` in y
+    and return the tallest remaining free y-interval (tie-break: topmost interval).
+
+    Unlike sequential trimming, this interval-union subtraction is strictly order-independent
+    and monotonic: adding obstacles can never increase the returned free height.
+    Returns `(trimmed_bbox_or_None, trimmed_top, trimmed_bottom)`.
+    """
+    wx0, wy0, wx1, wy1 = (
+        float(orig_bbox[0]),
+        float(orig_bbox[1]),
+        float(orig_bbox[2]),
+        float(orig_bbox[3]),
+    )
+    if wx1 <= wx0 or wy1 <= wy0:
+        return None, False, False
+
+    blocked: list[tuple[float, float]] = []
+    for ob in obstacle_bboxes:
+        ox0, oy0, ox1, oy1 = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])
+        if min(wx1, ox1) - max(wx0, ox0) <= 0.0:
+            continue
+        if min(wy1, oy1) - max(wy0, oy0) <= 0.0:
+            continue
+        b0 = max(wy0, oy0 - margin)
+        b1 = min(wy1, oy1 + margin)
+        if b1 > b0:
+            blocked.append((b0, b1))
+
+    if not blocked:
+        return [round(wx0, 2), round(wy0, 2), round(wx1, 2), round(wy1, 2)], False, False
+
+    blocked.sort(key=lambda iv: (iv[0], iv[1]))
+    merged: list[list[float]] = [[blocked[0][0], blocked[0][1]]]
+    for b0, b1 in blocked[1:]:
+        if b0 <= merged[-1][1] + 1e-9:
+            if b1 > merged[-1][1]:
+                merged[-1][1] = b1
+        else:
+            merged.append([b0, b1])
+
+    free_intervals: list[tuple[float, float]] = []
+    cursor = wy0
+    for b0, b1 in merged:
+        if b0 > cursor + 1e-6:
+            free_intervals.append((cursor, b0))
+        if b1 > cursor:
+            cursor = b1
+    if wy1 > cursor + 1e-6:
+        free_intervals.append((cursor, wy1))
+
+    valid_intervals = [
+        (fy0, fy1)
+        for fy0, fy1 in free_intervals
+        if round(fy1, 2) > round(fy0, 2)
+    ]
+    if not valid_intervals:
+        return None, False, False
+
+    # Tallest interval wins; ties break toward the topmost interval (smallest fy0).
+    best_y0, best_y1 = max(
+        valid_intervals,
+        key=lambda iv: (round(iv[1] - iv[0], 6), -iv[0]),
+    )
+    rx0 = round(wx0, 2)
+    ry0 = round(best_y0, 2)
+    rx1 = round(wx1, 2)
+    ry1 = round(best_y1, 2)
+    if ry1 <= ry0 or rx1 <= rx0:
+        return None, False, False
+    trimmed_top = best_y0 > wy0 + 1e-6
+    trimmed_bot = best_y1 < wy1 - 1e-6
+    return [rx0, ry0, rx1, ry1], trimmed_top, trimmed_bot
+
+
+def _normalize_for_source_match(text: str, *, strip_trailing_hyphen: bool = False) -> str:
+    """Normalize text with NFKC, soft/unicode-hyphen handling, line-break dehyphenation,
+    and whitespace compaction for source-span ownership matching.
+    """
+    norm = unicodedata.normalize("NFKC", text or "")
+    norm = norm.replace("\u00ad", "")
+    norm = norm.replace("\u2010", "-").replace("\u2011", "-")
+    norm = re.sub(r"([A-Za-z0-9])-\s*\r?\n\s*([A-Za-z0-9])", r"\1\2", norm)
+    compact = re.sub(r"\s+", "", norm)
+    if strip_trailing_hyphen:
+        compact = re.sub(r"(?<=[A-Za-z0-9])-+$", "", compact)
+    return compact
+
+
+def _span_belongs_to_source_text(
+    span_norm_text: str,
+    line_norm_text: str,
+    source_text: str,
+) -> bool:
+    """Return True if a PDF text span inside a trimmed band belongs to `source_text`."""
+    src_dehyphen = _normalize_for_source_match(source_text)
+    src_raw_norm = unicodedata.normalize("NFKC", source_text or "").replace("\u00ad", "")
+    src_raw_norm = src_raw_norm.replace("\u2010", "-").replace("\u2011", "-")
+    src_raw_compact = re.sub(r"\s+", "", src_raw_norm)
+    src_forms = tuple(s for s in (src_dehyphen, src_raw_compact) if s)
+    if not src_forms:
+        return False
+
+    sp_compact = _normalize_for_source_match(span_norm_text, strip_trailing_hyphen=True)
+    ln_compact = _normalize_for_source_match(line_norm_text, strip_trailing_hyphen=True)
+    if not sp_compact:
+        return False
+
+    for src_compact in src_forms:
+        if len(ln_compact) >= 3 and ln_compact in src_compact:
+            return True
+        if len(sp_compact) >= 3 and sp_compact in src_compact:
+            return True
+        if len(ln_compact) >= 2 and (
+            src_compact.startswith(ln_compact) or src_compact.endswith(ln_compact)
+        ):
+            return True
+        if len(ln_compact) >= 1 and ln_compact == src_compact:
+            return True
+    return False
+
+
+def _evaluate_phase2_trim_double_printing(
+    src_page: pymupdf.Page,
+    source_text: str,
+    orig_bbox: list[float],
+    trimmed_bbox: list[float],
+    trimmed_top: bool,
+    trimmed_bottom: bool,
+    overlapping_prot_entries: list[_ProtectedBoxEntry],
+    extra_covered_bboxes: list[list[float]] | None = None,
+) -> tuple[bool, list[tuple[float, float, float, float]]]:
+    """Evaluate double-printing risk in trimmed-off bands and collect whiteout rects.
+
+    Returns `(has_risk, whiteout_rects)`:
+    - Fail closed (`(True, [])`) on PyMuPDF text extraction errors.
+    - Spans wholly inside an active seam partner (`extra_covered_bboxes`) or a non-fallback
+      protected box (`formula`/`figure`/`table`/`manual`) are kept without whiteout.
+    - For own spans (and completely uncovered spans) in the trimmed-off band, compute the
+      fraction of span area covered by `overlapping_prot_entries`:
+      - If >50% of an own span's area lies inside protected boxes (cannot be erased safely),
+        return `(True, [])` to prevent double printing.
+      - Otherwise, the exterior portion can be erased via `_subtract_protected_boxes(..., margin=0.25)`
+        after redaction; append those whiteout rects and approve (`has_risk=False`).
+    """
+    if not (trimmed_top or trimmed_bottom):
+        return False, []
+    wx0, wy0, wx1, wy1 = (
+        float(orig_bbox[0]),
+        float(orig_bbox[1]),
+        float(orig_bbox[2]),
+        float(orig_bbox[3]),
+    )
+    ty0, ty1 = float(trimmed_bbox[1]), float(trimmed_bbox[3])
+    try:
+        clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(orig_bbox))
+    except Exception:
+        return True, []
+
+    all_prot_boxes = [list(pe.bbox) for pe in overlapping_prot_entries]
+    whiteout_rects: list[tuple[float, float, float, float]] = []
+
+    for b_item in clip_dict.get("blocks", []):
+        if b_item.get("type", 0) != 0:
+            continue
+        for ln in b_item.get("lines", []):
+            spans_in_box: list[tuple[dict[str, Any], float, float, float, float, float, float, str]] = []
+            for sp in ln.get("spans", []):
+                raw_txt = str(sp.get("text", ""))
+                if not raw_txt.strip():
+                    continue
+                sb = sp.get("bbox")
+                if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                    continue
+                sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                mid_x = (sx0 + sx1) * 0.5
+                mid_y = (sy0 + sy1) * 0.5
+                if mid_x < wx0 - 0.5 or mid_x > wx1 + 0.5:
+                    continue
+                if mid_y < wy0 - 0.5 or mid_y > wy1 + 0.5:
+                    continue
+                norm_sp = _normalize_extracted_span_text(
+                    raw_txt, str(sp.get("font", ""))
+                ).strip()
+                spans_in_box.append((sp, sx0, sy0, sx1, sy1, mid_x, mid_y, norm_sp))
+
+            if not spans_in_box:
+                continue
+            line_norm_text = re.sub(
+                r"\s+",
+                " ",
+                " ".join(item[7] for item in spans_in_box if item[7]),
+            ).strip()
+
+            for _sp, sx0, sy0, sx1, sy1, _mid_x, mid_y, norm_sp in spans_in_box:
+                in_top_band = trimmed_top and mid_y <= ty0
+                in_bot_band = trimmed_bottom and mid_y >= ty1
+                if not (in_top_band or in_bot_band):
+                    continue
+                covering_extra = any(
+                    (float(eb[0]) - 1.0 <= sx0 and sx1 <= float(eb[2]) + 1.0)
+                    and (float(eb[1]) - 1.0 <= mid_y <= float(eb[3]) + 1.0)
+                    for eb in (extra_covered_bboxes or [])
+                )
+                if covering_extra:
+                    continue
+                covering_non_fb = any(
+                    pe.origin != "fallback_text"
+                    and (float(pe.bbox[0]) - 1.0 <= sx0 and sx1 <= float(pe.bbox[2]) + 1.0)
+                    and (float(pe.bbox[1]) - 1.0 <= mid_y <= float(pe.bbox[3]) + 1.0)
+                    for pe in overlapping_prot_entries
+                )
+                if covering_non_fb:
+                    continue
+
+                if (sx1 - sx0) <= 0.1 or (sy1 - sy0) <= 0.1:
+                    continue
+                span_rect = [sx0, sy0, sx1, sy1]
+                span_area = (sx1 - sx0) * (sy1 - sy0)
+                if all_prot_boxes:
+                    outside_no_margin = _subtract_protected_boxes(
+                        span_rect, all_prot_boxes, margin=0.0
+                    )
+                    outside_area = sum(
+                        (rx1 - rx0) * (ry1 - ry0)
+                        for rx0, ry0, rx1, ry1 in outside_no_margin
+                    )
+                    inside_area = max(0.0, span_area - outside_area)
+                else:
+                    inside_area = 0.0
+                inside_ratio = inside_area / span_area
+
+                is_own_span = _span_belongs_to_source_text(
+                    norm_sp, line_norm_text, source_text
+                )
+                if is_own_span:
+                    if inside_ratio > 0.50 + 1e-9:
+                        return True, []
+                    whiteout_rects.extend(
+                        _subtract_protected_boxes(
+                            [sx0 - 0.5, sy0 - 0.5, sx1 + 0.5, sy1 + 0.5],
+                            all_prot_boxes,
+                            margin=0.25,
+                        )
+                    )
+                elif inside_area <= 1e-6:
+                    whiteout_rects.extend(
+                        _subtract_protected_boxes(
+                            [sx0 - 0.5, sy0 - 0.5, sx1 + 0.5, sy1 + 0.5],
+                            all_prot_boxes,
+                            margin=0.25,
+                        )
+                    )
+    return False, whiteout_rects
+
+
+def _phase2_trim_has_double_printing_risk(
+    src_page: pymupdf.Page,
+    source_text: str,
+    orig_bbox: list[float],
+    trimmed_bbox: list[float],
+    trimmed_top: bool,
+    trimmed_bottom: bool,
+    overlapping_prot_entries: list[_ProtectedBoxEntry],
+    extra_covered_bboxes: list[list[float]] | None = None,
+) -> bool:
+    """Return True if trimming `orig_bbox` -> `trimmed_bbox` risks un-erasable double printing."""
+    has_risk, _ = _evaluate_phase2_trim_double_printing(
+        src_page=src_page,
+        source_text=source_text,
+        orig_bbox=orig_bbox,
+        trimmed_bbox=trimmed_bbox,
+        trimmed_top=trimmed_top,
+        trimmed_bottom=trimmed_bottom,
+        overlapping_prot_entries=overlapping_prot_entries,
+        extra_covered_bboxes=extra_covered_bboxes,
+    )
+    return has_risk
+
+
+def _seam_split_has_exposed_spans(
+    src_page: pymupdf.Page,
+    trimmed_items: Sequence[tuple[list[float], list[float]]],
+) -> bool:
+    """Return True if seam-splitting `trimmed_items` (`[(orig_bbox, trimmed_bbox), ...]`)
+    would leave any non-whitespace span protruding outside the union of trimmed redaction rects.
+    """
+    all_trims = [t for _, t in trimmed_items]
+    for own_idx, (orig_box, own_trim) in enumerate(trimmed_items):
+        wx0, wy0, wx1, wy1 = (
+            float(orig_box[0]),
+            float(orig_box[1]),
+            float(orig_box[2]),
+            float(orig_box[3]),
+        )
+        try:
+            clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(orig_box))
+        except Exception:
+            return True
+        partner_trims = [t for j, t in enumerate(all_trims) if j != own_idx]
+        for b_item in clip_dict.get("blocks", []):
+            if b_item.get("type", 0) != 0:
+                continue
+            for ln in b_item.get("lines", []):
+                for sp in ln.get("spans", []):
+                    if not str(sp.get("text", "")).strip():
+                        continue
+                    sb = sp.get("bbox")
+                    if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                        continue
+                    sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                    mid_x = (sx0 + sx1) * 0.5
+                    mid_y = (sy0 + sy1) * 0.5
+                    if mid_x < wx0 - 0.5 or mid_x > wx1 + 0.5:
+                        continue
+                    if mid_y < wy0 - 0.5 or mid_y > wy1 + 0.5:
+                        continue
+
+                    needed_y: list[tuple[float, float]] = []
+                    if sy0 < float(own_trim[1]) - 0.5:
+                        needed_y.append((sy0, min(sy1, float(own_trim[1]))))
+                    if sy1 > float(own_trim[3]) + 0.5:
+                        needed_y.append((max(sy0, float(own_trim[3])), sy1))
+                    if not needed_y:
+                        continue
+
+                    x_covering = sorted(
+                        (float(pt[1]), float(pt[3]))
+                        for pt in partner_trims
+                        if float(pt[0]) - 1.0 <= sx0 and sx1 <= float(pt[2]) + 1.0
+                    )
+                    if not x_covering:
+                        return True
+                    merged_y: list[list[float]] = [[x_covering[0][0], x_covering[0][1]]]
+                    for py0, py1 in x_covering[1:]:
+                        if py0 <= merged_y[-1][1] + 1e-6:
+                            if py1 > merged_y[-1][1]:
+                                merged_y[-1][1] = py1
+                        else:
+                            merged_y.append([py0, py1])
+                    for ny0, ny1 in needed_y:
+                        if not any(
+                            my0 - 1.0 <= ny0 and ny1 <= my1 + 1.0
+                            for my0, my1 in merged_y
+                        ):
+                            return True
+    return False
+
+
+def _has_broken_nested_math(
+    blk: Block,
+    render_ready_text: str,
+    wrapped_lines: list[str],
+) -> list[str]:
+    """Return sorted nested inline-math context strings broken across wrapped line boundaries."""
+    compact_render = re.sub(r"\s+", "", render_ready_text)
+    return sorted(
+        {
+            ms.context_text
+            for ms in blk.inline_math_spans
+            if not ms.ambiguous
+            and any(sr.level >= 2 for sr in ms.sub_runs)
+            and (
+                ms.context_text in render_ready_text
+                or (
+                    len(re.sub(r"\s+", "", normalize_for_pdf_rendering(ms.context_text))) >= 4
+                    and ms.context_text in blk.source_text
+                    and re.sub(r"\s+", "", normalize_for_pdf_rendering(ms.context_text)) in compact_render
+                )
+            )
+            and not any(
+                normalize_for_pdf_rendering(ms.context_text) in wline
+                for wline in wrapped_lines
+            )
+        }
+    )
 
 
 def _trimmed_band_has_exposed_winner_spans(
@@ -5698,6 +6427,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                 ]
                 colliding_block_ids: dict[str, set[str]] = {}
                 sibling_colliding_ids: dict[str, set[str]] = {}
+                merge_candidate_ids: dict[str, set[str]] = {}
                 for i_b, b1 in enumerate(candidate_trans_blocks):
                     for b2 in candidate_trans_blocks[i_b + 1 :]:
                         x_ov = min(float(b1.bbox[2]), float(b2.bbox[2])) - max(
@@ -5706,16 +6436,27 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         y_ov = min(float(b1.bbox[3]), float(b2.bbox[3])) - max(
                             float(b1.bbox[1]), float(b2.bbox[1])
                         )
-                        if x_ov > 5.0 and y_ov >= 4.5:
+                        if x_ov > _MERGE_X_OVERLAP_MIN_PT and y_ov >= _MERGE_Y_OVERLAP_MIN_PT:
                             ir1 = bbox_intersection_ratio(b1.bbox, b2.bbox)
                             ir2 = bbox_intersection_ratio(b2.bbox, b1.bbox)
-                            if max(ir1, ir2) >= 0.20 or bbox_iou(b1.bbox, b2.bbox) >= 0.08:
-                                if _are_split_siblings(b1, b2):
+                            iou_val = bbox_iou(b1.bbox, b2.bbox)
+                            is_sib = _are_split_siblings(b1, b2)
+                            if (
+                                max(ir1, ir2) >= _STRICT_OVERLAP_INTERSECTION_RATIO_MIN
+                                or iou_val >= _STRICT_OVERLAP_IOU_MIN
+                            ):
+                                if is_sib:
                                     sibling_colliding_ids.setdefault(b1.id, set()).add(b2.id)
                                     sibling_colliding_ids.setdefault(b2.id, set()).add(b1.id)
                                 else:
                                     colliding_block_ids.setdefault(b1.id, set()).add(b2.id)
                                     colliding_block_ids.setdefault(b2.id, set()).add(b1.id)
+                            if not is_sib and (
+                                max(ir1, ir2) >= _MERGE_INTERSECTION_RATIO_MIN
+                                or iou_val >= _MERGE_IOU_MIN
+                            ):
+                                merge_candidate_ids.setdefault(b1.id, set()).add(b2.id)
+                                merge_candidate_ids.setdefault(b2.id, set()).add(b1.id)
 
                 both_fallback_ids: set[str] = set(sibling_colliding_ids.keys())
                 for b_sib in candidate_trans_blocks:
@@ -5747,6 +6488,664 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         )
                     )
 
+                src_page = src_doc[p_idx]
+
+                def _evaluate_intrinsic_block(
+                    blk_obj: Block,
+                ) -> tuple[
+                    _IntrinsicBlockEval | None,
+                    tuple[str, str, dict[str, Any]] | None,
+                ]:
+                    effective_txt = blk_obj.effective_translation
+                    if not effective_txt:
+                        return None, None
+
+                    restored_text = unmask_inline_protected_elements(
+                        effective_txt, blk_obj.protected_items
+                    )
+
+                    unresolved_phs = _find_unresolved_placeholders(
+                        restored_text, blk_obj.source_text
+                    )
+                    if unresolved_phs:
+                        return None, (
+                            "UNRESOLVED_PLACEHOLDER_FALLBACK",
+                            (
+                                f"未解決の保護プレースホルダー（{unresolved_phs}）が残存しているため、"
+                                "不完全な出力を避けて原文要素を保持しました。"
+                            ),
+                            {"unresolved_placeholders": unresolved_phs},
+                        )
+
+                    raw_clip_lines: list[dict] = []
+                    try:
+                        clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(blk_obj.bbox))
+                        for b_item in clip_dict.get("blocks", []):
+                            if b_item.get("type", 0) != 0:
+                                continue
+                            for ln in b_item.get("lines", []):
+                                lb = ln.get("bbox")
+                                if isinstance(lb, (list, tuple)) and len(lb) == 4:
+                                    mid_y = (float(lb[1]) + float(lb[3])) * 0.5
+                                    if (
+                                        mid_y < float(blk_obj.bbox[1]) - 0.5
+                                        or mid_y > float(blk_obj.bbox[3]) + 0.5
+                                    ):
+                                        continue
+                                raw_clip_lines.append(ln)
+                    except Exception:
+                        raw_clip_lines = []
+
+                    preserved_tex_ctrls: set[str] = set()
+                    if any(_is_disallowed_control_codepoint(ord(c)) for c in restored_text):
+                        for ln in raw_clip_lines:
+                            for sp in ln.get("spans", []):
+                                font_name = str(sp.get("font", ""))
+                                if not _is_tex_math_ctrl_preserved_font(font_name):
+                                    continue
+                                norm_sp = _normalize_extracted_span_text(
+                                    str(sp.get("text", "")),
+                                    font_name,
+                                )
+                                for ch in norm_sp:
+                                    if _is_disallowed_control_codepoint(ord(ch)):
+                                        preserved_tex_ctrls.add(ch)
+
+                    restored_text, dropped_ctrl_records = _sanitize_minority_control_chars(
+                        restored_text,
+                        preserved_chars=preserved_tex_ctrls,
+                    )
+
+                    missing_glyphs = _find_unrenderable_chars(
+                        restored_text,
+                        ja_font_tag,
+                        ja_font_obj,
+                        math_font_tag,
+                        math_font_obj,
+                        symbol_font_tag,
+                        symbol_font_obj,
+                    )
+                    if missing_glyphs:
+                        return None, (
+                            "UNRENDERABLE_GLYPH_FALLBACK",
+                            (
+                                f"利用可能なフォントにグリフが存在しない文字（{missing_glyphs}）が含まれるため、"
+                                "文字欠け（.notdef）を防ぎ原文要素を保持しました。"
+                            ),
+                            {"missing_glyphs": missing_glyphs},
+                        )
+
+                    render_ready_text = normalize_for_pdf_rendering(restored_text)
+                    source_ref_font_size = (
+                        _estimate_non_subscript_mode_font_size(raw_clip_lines)
+                        if raw_clip_lines
+                        else None
+                    )
+
+                    if not blk_obj.inline_math_spans and raw_clip_lines:
+                        try:
+                            blk_obj.inline_math_spans = extract_inline_math_spans(
+                                _merge_horizontal_visual_lines(raw_clip_lines),
+                                src_page.get_drawings(),
+                            )
+                        except Exception:
+                            pass
+
+                    if blk_obj.status == BlockStatus.MANUALLY_EDITED:
+                        all_prot_texts = [
+                            normalize_for_pdf_rendering(it.original_text)
+                            for it in blk_obj.protected_items
+                        ]
+                        kept_orig_texts = [
+                            normalize_for_pdf_rendering(it.original_text)
+                            for it in blk_obj.protected_items
+                            if it.placeholder in effective_txt
+                        ]
+                        stripped_manual = normalize_for_pdf_rendering(
+                            re.sub(r"\{v\d+\}", " ", effective_txt)
+                        )
+                        active_math_spans = [
+                            ms
+                            for ms in blk_obj.inline_math_spans
+                            if ms.role != "standalone_var"
+                            and ms.context_text in render_ready_text
+                            and (
+                                (
+                                    any(ms.context_text in orig_t for orig_t in kept_orig_texts)
+                                    and ms.context_text not in stripped_manual
+                                )
+                                or (
+                                    not any(ms.context_text in orig_t for orig_t in all_prot_texts)
+                                    and ms.context_text in stripped_manual
+                                )
+                            )
+                        ]
+                    else:
+                        active_math_spans = [
+                            ms
+                            for ms in blk_obj.inline_math_spans
+                            if ms.role != "standalone_var"
+                            and ms.context_text in render_ready_text
+                        ]
+
+                    ambiguous_ctxs = sorted(
+                        {
+                            ms.context_text
+                            for ms in active_math_spans
+                            if ms.ambiguous and ms.context_text in render_ready_text
+                        }
+                    )
+                    if ambiguous_ctxs:
+                        if blk_obj.status == BlockStatus.MANUALLY_EDITED:
+                            amb_set = set(ambiguous_ctxs)
+                            active_math_spans = [
+                                ms for ms in active_math_spans if ms.context_text not in amb_set
+                            ]
+                        else:
+                            return None, (
+                                "AMBIGUOUS_INLINE_MATH_FALLBACK",
+                                (
+                                    f"同一ブロック内で上付き・下付き・通常表記が競合する数式表現（{ambiguous_ctxs}）があり、"
+                                    "意味を損なわず安全に組版できないため原文要素を保持しました。"
+                                ),
+                                {"ambiguous_contexts": ambiguous_ctxs},
+                            )
+
+                    unrep_ctxs = sorted(
+                        {
+                            ms.context_text
+                            for ms in active_math_spans
+                            if ms.unrepresentable_reason and ms.context_text in render_ready_text
+                        }
+                    )
+                    if unrep_ctxs:
+                        if blk_obj.status == BlockStatus.MANUALLY_EDITED:
+                            unrep_set = set(unrep_ctxs)
+                            active_math_spans = [
+                                ms for ms in active_math_spans if ms.context_text not in unrep_set
+                            ]
+                        else:
+                            return None, (
+                                "UNREPRESENTABLE_DEEP_NESTED_MATH_FALLBACK",
+                                (
+                                    f"安全に表現できない多重ネスト添字（{unrep_ctxs}）を含むため、"
+                                    "階層構造を潰さず原文要素を保持しました（要手動確認）。"
+                                ),
+                                {"unrepresentable_contexts": unrep_ctxs},
+                            )
+
+                    effective_min_font = resolve_effective_min_font_size(
+                        job_config.min_font_size_pt,
+                        source_ref_font_size,
+                    )
+                    fit_initial_font = min(
+                        source_ref_font_size
+                        if source_ref_font_size is not None
+                        else blk_obj.font_size_pt,
+                        11.0,
+                    )
+                    return (
+                        _IntrinsicBlockEval(
+                            render_ready_text=render_ready_text,
+                            dropped_ctrl_records=dropped_ctrl_records,
+                            source_ref_font_size=source_ref_font_size,
+                            active_math_spans=active_math_spans,
+                            effective_min_font=effective_min_font,
+                            fit_initial_font=fit_initial_font,
+                        ),
+                        None,
+                    )
+
+                block_by_id_page = {b.id: b for b in candidate_trans_blocks}
+                intrinsic_cache: dict[
+                    str,
+                    tuple[
+                        _IntrinsicBlockEval | None,
+                        tuple[str, str, dict[str, Any]] | None,
+                    ],
+                ] = {}
+
+                precheck0_protected_entries: list[_ProtectedBoxEntry] = [
+                    _ProtectedBoxEntry(
+                        bbox=b.bbox,
+                        origin=_classify_block_protected_origin(b),
+                    )
+                    for b in page_blocks
+                    if b.status in (BlockStatus.PROTECTED_SKIP, BlockStatus.FALLBACK_ORIGINAL)
+                    or b.kind in (BlockKind.ISOLATED_FORMULA, BlockKind.FIGURE, BlockKind.TABLE)
+                ]
+                for reg in page_manual:
+                    if reg.mode in (
+                        ProtectionMode.DO_NOT_TRANSLATE,
+                        ProtectionMode.PROTECT_AS_FORMULA,
+                        ProtectionMode.PROTECT_AS_FIGURE,
+                    ):
+                        precheck0_protected_entries.append(
+                            _ProtectedBoxEntry(bbox=reg.bbox, origin="manual")
+                        )
+
+                def _try_plan_merged_component(
+                    comp_ids: Sequence[str],
+                ) -> _MergedComponentPlan | None:
+                    if len(comp_ids) < 2:
+                        return None
+                    ordered_blocks = sorted(
+                        (block_by_id_page[cid] for cid in comp_ids),
+                        key=lambda b: (
+                            round(float(b.bbox[1]), 3),
+                            round(float(b.bbox[3]), 3),
+                            round(float(b.bbox[0]), 3),
+                            round(float(b.bbox[2]), 3),
+                            b.id,
+                        ),
+                    )
+                    comp_id_set = {b.id for b in ordered_blocks}
+                    union_bbox = _union_bboxes([b.bbox for b in ordered_blocks])
+                    ux0, uy0, ux1, uy1 = union_bbox
+                    if ux1 <= ux0 or uy1 <= uy0:
+                        return None
+
+                    # Do not merge across unrelated outside translatable blocks on the page
+                    for b_out in candidate_trans_blocks:
+                        if b_out.id in comp_id_set or b_out.id in both_fallback_ids:
+                            continue
+                        ox0, oy0, ox1, oy1 = (
+                            float(b_out.bbox[0]),
+                            float(b_out.bbox[1]),
+                            float(b_out.bbox[2]),
+                            float(b_out.bbox[3]),
+                        )
+                        x_ov_out = min(ux1, ox1) - max(ux0, ox0)
+                        y_ov_out = min(uy1, oy1) - max(uy0, oy0)
+                        if x_ov_out > _MERGE_X_OVERLAP_MIN_PT and y_ov_out >= _MERGE_Y_OVERLAP_MIN_PT:
+                            if (
+                                max(
+                                    bbox_intersection_ratio(b_out.bbox, union_bbox),
+                                    bbox_intersection_ratio(union_bbox, b_out.bbox),
+                                )
+                                >= _MERGE_INTERSECTION_RATIO_MIN
+                                or bbox_iou(b_out.bbox, union_bbox) >= _MERGE_IOU_MIN
+                            ):
+                                return None
+
+                    if _union_has_blocking_protected_overlap(
+                        union_bbox, precheck0_protected_entries
+                    ):
+                        return None
+                    if _merged_union_has_exposed_spans(
+                        src_page,
+                        ordered_blocks,
+                        union_bbox,
+                        [pe.bbox for pe in precheck0_protected_entries],
+                    ):
+                        return None
+
+                    evals_by_id: dict[str, _IntrinsicBlockEval] = {}
+                    dropped_ctrl_by_id: dict[str, list[dict[str, str]]] = {}
+                    for blk_m in ordered_blocks:
+                        if blk_m.id not in intrinsic_cache:
+                            intrinsic_cache[blk_m.id] = _evaluate_intrinsic_block(blk_m)
+                        blk_eval, blk_err = intrinsic_cache[blk_m.id]
+                        if blk_eval is None or blk_err is not None:
+                            return None
+                        evals_by_id[blk_m.id] = blk_eval
+                        if blk_eval.dropped_ctrl_records:
+                            dropped_ctrl_by_id[blk_m.id] = blk_eval.dropped_ctrl_records
+
+                    kept_blocks, excluded_dup_ids = _filter_contained_source_fragments(
+                        ordered_blocks
+                    )
+                    merged_parts = [
+                        evals_by_id[b.id].render_ready_text.strip()
+                        for b in kept_blocks
+                        if evals_by_id[b.id].render_ready_text.strip()
+                    ]
+                    if not merged_parts:
+                        return None
+                    merged_text = " ".join(merged_parts)
+                    merged_source_text = " ".join(
+                        b.source_text.strip()
+                        for b in ordered_blocks
+                        if b.source_text and b.source_text.strip()
+                    )
+
+                    # Merge inline math spans across kept fragments; abort on conflicting structures
+                    merged_math_spans: list[InlineMathSpan] = []
+                    math_sig_by_ctx: dict[str, tuple[Any, ...]] = {}
+                    for kb in kept_blocks:
+                        for ms in evals_by_id[kb.id].active_math_spans:
+                            sig = (
+                                ms.target_text,
+                                ms.role,
+                                ms.overbar,
+                                tuple((sr.text, sr.role, sr.level) for sr in ms.sub_runs),
+                            )
+                            prev_sig = math_sig_by_ctx.get(ms.context_text)
+                            if prev_sig is not None:
+                                if prev_sig != sig:
+                                    return None
+                                continue
+                            math_sig_by_ctx[ms.context_text] = sig
+                            merged_math_spans.append(ms)
+
+                    src_refs = [
+                        evals_by_id[b.id].source_ref_font_size
+                        for b in kept_blocks
+                        if evals_by_id[b.id].source_ref_font_size is not None
+                    ]
+                    merged_source_ref = max(src_refs) if src_refs else None
+                    merged_effective_min = max(
+                        max(evals_by_id[b.id].effective_min_font for b in kept_blocks),
+                        _MERGE_MIN_FONT_FLOOR_PT,
+                    )
+                    merged_initial_font = min(
+                        merged_source_ref
+                        if merged_source_ref is not None
+                        else max(b.font_size_pt for b in kept_blocks),
+                        11.0,
+                    )
+                    fb_em = 1.20 if ordered_blocks[0].split_role == "bottom" else 0.95
+                    vs_em = 0.15 if ordered_blocks[-1].split_role == "top" else 0.45
+
+                    fitted_sz, wrapped_lines, fits = fit_japanese_text_in_bbox(
+                        text=merged_text,
+                        bbox=union_bbox,
+                        initial_font_size=merged_initial_font,
+                        min_font_size=max(job_config.min_font_size_pt, _MERGE_MIN_FONT_FLOOR_PT),
+                        ja_font=ja_font_obj,
+                        math_font=math_font_obj,
+                        inline_math_spans=merged_math_spans,
+                        first_baseline_em=fb_em,
+                        vertical_slack_em=vs_em,
+                        symbol_font=symbol_font_obj,
+                        source_font_size=merged_source_ref,
+                    )
+                    if not fits or fitted_sz + 1e-6 < merged_effective_min:
+                        return None
+                    if any(
+                        _has_broken_nested_math(kb, merged_text, wrapped_lines)
+                        for kb in kept_blocks
+                    ):
+                        return None
+
+                    return _MergedComponentPlan(
+                        ordered_blocks=ordered_blocks,
+                        representative_block=ordered_blocks[0],
+                        excluded_duplicate_ids=excluded_dup_ids,
+                        union_bbox=union_bbox,
+                        merged_text=merged_text,
+                        merged_source_text=merged_source_text,
+                        active_math_spans=merged_math_spans,
+                        fitted_size=fitted_sz,
+                        wrapped_lines=wrapped_lines,
+                        first_baseline_em=fb_em,
+                        vertical_slack_em=vs_em,
+                        effective_min_font=merged_effective_min,
+                        fit_initial_font=merged_initial_font,
+                        source_ref_font_size=merged_source_ref,
+                        dropped_ctrl_by_block_id=dropped_ctrl_by_id,
+                    )
+
+                # Step 0a: Attempt merged-fragment rendering on non-sibling overlapping components
+                # (including relaxed overlap candidates) BEFORE seam-split or one-sided fallback.
+                merged_plan_by_rep_id: dict[str, _MergedComponentPlan] = {}
+                merged_member_to_rep: dict[str, str] = {}
+                merge_nodes = [
+                    b.id
+                    for b in candidate_trans_blocks
+                    if b.id in merge_candidate_ids and b.id not in both_fallback_ids
+                ]
+                visited_merge: set[str] = set()
+                for start_id in merge_nodes:
+                    if start_id in visited_merge:
+                        continue
+                    m_comp: list[str] = []
+                    m_queue = deque([start_id])
+                    visited_merge.add(start_id)
+                    while m_queue:
+                        cur_id = m_queue.popleft()
+                        m_comp.append(cur_id)
+                        for nbr_id in sorted(merge_candidate_ids.get(cur_id, set())):
+                            if nbr_id in both_fallback_ids or nbr_id in visited_merge:
+                                continue
+                            visited_merge.add(nbr_id)
+                            m_queue.append(nbr_id)
+
+                    m_plan = _try_plan_merged_component(m_comp)
+                    if m_plan is not None:
+                        rep_id = m_plan.representative_block.id
+                        merged_plan_by_rep_id[rep_id] = m_plan
+                        for mb in m_plan.ordered_blocks:
+                            merged_member_to_rep[mb.id] = rep_id
+                    elif any(cid in colliding_block_ids for cid in m_comp):
+                        # If a mixed strict+relaxed component failed to merge as a whole,
+                        # retry merge on any strictly smaller strict-collision sub-components.
+                        visited_sub: set[str] = set()
+                        for sub_start in m_comp:
+                            if (
+                                sub_start not in colliding_block_ids
+                                or sub_start in visited_sub
+                            ):
+                                continue
+                            sub_comp: list[str] = []
+                            sub_q = deque([sub_start])
+                            visited_sub.add(sub_start)
+                            while sub_q:
+                                cur_sub = sub_q.popleft()
+                                sub_comp.append(cur_sub)
+                                for nbr_sub in sorted(colliding_block_ids.get(cur_sub, set())):
+                                    if (
+                                        nbr_sub in both_fallback_ids
+                                        or nbr_sub in visited_sub
+                                        or nbr_sub in merged_member_to_rep
+                                    ):
+                                        continue
+                                    visited_sub.add(nbr_sub)
+                                    sub_q.append(nbr_sub)
+                            if 2 <= len(sub_comp) < len(m_comp):
+                                sub_plan = _try_plan_merged_component(sub_comp)
+                                if sub_plan is not None:
+                                    rep_id = sub_plan.representative_block.id
+                                    merged_plan_by_rep_id[rep_id] = sub_plan
+                                    for mb in sub_plan.ordered_blocks:
+                                        merged_member_to_rep[mb.id] = rep_id
+
+                # Step 0b: Build connected components of remaining strict non-sibling colliding blocks:
+                # - Components of size >= 2 attempt seam-split rendering ordered by bbox top y0,
+                #   splitting consecutive y-overlap bands at their midpoint y.
+                #   If ALL blocks satisfy <=40% height loss, font-floor, and no exposed spans,
+                #   all render with OVERLAP_SEAM_SPLIT; otherwise the entire component falls back
+                #   to the traditional one-sided logic.
+                non_sib_nodes = [
+                    b.id
+                    for b in candidate_trans_blocks
+                    if b.id in colliding_block_ids
+                    and b.id not in both_fallback_ids
+                    and b.id not in merged_member_to_rep
+                ]
+                visited_comp: set[str] = set()
+                one_sided_colliding_ids: dict[str, set[str]] = {}
+                seam_split_by_id: dict[str, _SeamSplitPlan] = {}
+
+                for start_id in non_sib_nodes:
+                    if start_id in visited_comp:
+                        continue
+                    comp: list[str] = []
+                    queue = deque([start_id])
+                    visited_comp.add(start_id)
+                    while queue:
+                        cur_id = queue.popleft()
+                        comp.append(cur_id)
+                        for nbr_id in sorted(colliding_block_ids.get(cur_id, set())):
+                            if (
+                                nbr_id in both_fallback_ids
+                                or nbr_id in merged_member_to_rep
+                                or nbr_id in visited_comp
+                            ):
+                                continue
+                            visited_comp.add(nbr_id)
+                            queue.append(nbr_id)
+
+                    if len(comp) >= 2:
+                        ordered_blocks = sorted(
+                            (block_by_id_page[cid] for cid in comp),
+                            key=lambda b: (
+                                round(float(b.bbox[1]), 3),
+                                round(float(b.bbox[3]), 3),
+                                round(float(b.bbox[0]), 3),
+                                round(float(b.bbox[2]), 3),
+                                b.id,
+                            ),
+                        )
+                        seams: list[float] = []
+                        chain_valid = True
+                        for idx_c in range(len(ordered_blocks) - 1):
+                            b_cur = ordered_blocks[idx_c]
+                            b_nxt = ordered_blocks[idx_c + 1]
+                            x_ov = min(float(b_cur.bbox[2]), float(b_nxt.bbox[2])) - max(
+                                float(b_cur.bbox[0]), float(b_nxt.bbox[0])
+                            )
+                            ov_y0 = max(float(b_cur.bbox[1]), float(b_nxt.bbox[1]))
+                            ov_y1 = min(float(b_cur.bbox[3]), float(b_nxt.bbox[3]))
+                            if x_ov <= 0.0 or ov_y1 <= ov_y0:
+                                chain_valid = False
+                                break
+                            seams.append(round((ov_y0 + ov_y1) * 0.5, 2))
+
+                        if chain_valid:
+                            trimmed_list: list[tuple[Block, list[float], bool, bool]] = []
+                            n_comp = len(ordered_blocks)
+                            for idx_c, blk_c in enumerate(ordered_blocks):
+                                y0_trim = (
+                                    seams[idx_c - 1]
+                                    if idx_c > 0
+                                    else round(float(blk_c.bbox[1]), 2)
+                                )
+                                y1_trim = (
+                                    seams[idx_c]
+                                    if idx_c < n_comp - 1
+                                    else round(float(blk_c.bbox[3]), 2)
+                                )
+                                t_box = [
+                                    round(float(blk_c.bbox[0]), 2),
+                                    y0_trim,
+                                    round(float(blk_c.bbox[2]), 2),
+                                    y1_trim,
+                                ]
+                                orig_h = float(blk_c.bbox[3]) - float(blk_c.bbox[1])
+                                new_h = float(t_box[3]) - float(t_box[1])
+                                loss_ratio = (
+                                    (orig_h - new_h) / orig_h if orig_h > 0.0 else 1.0
+                                )
+                                if (
+                                    t_box[3] <= t_box[1]
+                                    or orig_h <= 0.0
+                                    or loss_ratio > 0.40 + 1e-9
+                                ):
+                                    chain_valid = False
+                                    break
+                                trimmed_list.append(
+                                    (blk_c, t_box, idx_c > 0, idx_c < n_comp - 1)
+                                )
+
+                        if chain_valid and not _seam_split_has_exposed_spans(
+                            src_page,
+                            [(blk_c.bbox, t_box) for blk_c, t_box, _, _ in trimmed_list],
+                        ):
+                            pending_plans: dict[str, _SeamSplitPlan] = {}
+                            all_fit_ok = True
+                            for idx_c, (blk_c, t_box, t_top, t_bot) in enumerate(trimmed_list):
+                                if blk_c.id not in intrinsic_cache:
+                                    intrinsic_cache[blk_c.id] = _evaluate_intrinsic_block(blk_c)
+                                blk_eval, blk_err = intrinsic_cache[blk_c.id]
+                                if blk_eval is None or blk_err is not None:
+                                    all_fit_ok = False
+                                    break
+                                p1_fb_em = 1.20 if blk_c.split_role == "bottom" else 0.95
+                                p1_vs_em = 0.15 if blk_c.split_role == "top" else 0.45
+                                p1_sz, _, p1_fits = fit_japanese_text_in_bbox(
+                                    text=blk_eval.render_ready_text,
+                                    bbox=blk_c.bbox,
+                                    initial_font_size=blk_eval.fit_initial_font,
+                                    min_font_size=job_config.min_font_size_pt,
+                                    ja_font=ja_font_obj,
+                                    math_font=math_font_obj,
+                                    inline_math_spans=blk_eval.active_math_spans,
+                                    first_baseline_em=p1_fb_em,
+                                    vertical_slack_em=p1_vs_em,
+                                    symbol_font=symbol_font_obj,
+                                    source_font_size=blk_eval.source_ref_font_size,
+                                )
+                                if not p1_fits:
+                                    all_fit_ok = False
+                                    break
+                                fb_em = (
+                                    1.20 if (blk_c.split_role == "bottom" or t_top) else 0.95
+                                )
+                                vs_em = (
+                                    0.15 if (blk_c.split_role == "top" or t_bot) else 0.45
+                                )
+                                sz, lines, fits = fit_japanese_text_in_bbox(
+                                    text=blk_eval.render_ready_text,
+                                    bbox=t_box,
+                                    initial_font_size=blk_eval.fit_initial_font,
+                                    min_font_size=job_config.min_font_size_pt,
+                                    ja_font=ja_font_obj,
+                                    math_font=math_font_obj,
+                                    inline_math_spans=blk_eval.active_math_spans,
+                                    first_baseline_em=fb_em,
+                                    vertical_slack_em=vs_em,
+                                    symbol_font=symbol_font_obj,
+                                    source_font_size=blk_eval.source_ref_font_size,
+                                )
+                                min_allowed = max(
+                                    blk_eval.effective_min_font,
+                                    p1_sz - 1.0,
+                                )
+                                if (
+                                    not fits
+                                    or sz + 1e-6 < min_allowed
+                                    or _has_broken_nested_math(
+                                        blk_c, blk_eval.render_ready_text, lines
+                                    )
+                                ):
+                                    all_fit_ok = False
+                                    break
+                                pending_plans[blk_c.id] = _SeamSplitPlan(
+                                    fit_bbox=t_box,
+                                    trimmed_top=t_top,
+                                    trimmed_bot=t_bot,
+                                    seam_top_y=seams[idx_c - 1] if idx_c > 0 else None,
+                                    seam_top_partner_id=(
+                                        ordered_blocks[idx_c - 1].id if idx_c > 0 else None
+                                    ),
+                                    seam_bot_y=(
+                                        seams[idx_c] if idx_c < len(ordered_blocks) - 1 else None
+                                    ),
+                                    seam_bot_partner_id=(
+                                        ordered_blocks[idx_c + 1].id
+                                        if idx_c < len(ordered_blocks) - 1
+                                        else None
+                                    ),
+                                    fitted_size=sz,
+                                    wrapped_lines=lines,
+                                    first_baseline_em=fb_em,
+                                    vertical_slack_em=vs_em,
+                                    phase1_fitted_size=p1_sz,
+                                )
+                            if all_fit_ok and len(pending_plans) == len(ordered_blocks):
+                                seam_split_by_id.update(pending_plans)
+                                continue
+
+                    for cid in comp:
+                        peers = {
+                            nbr
+                            for nbr in colliding_block_ids.get(cid, set())
+                            if nbr not in both_fallback_ids
+                        }
+                        if peers:
+                            one_sided_colliding_ids[cid] = peers
+
                 def _overlap_keep_sort_key(
                     b: Block,
                 ) -> tuple[float, int, int, float, float, str]:
@@ -5764,7 +7163,6 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         b.id,
                     )
 
-                block_by_id_page = {b.id: b for b in candidate_trans_blocks}
                 kept_overlap_ids: set[str] = set()
                 loser_bboxes_by_winner: dict[str, list[list[float]]] = {}
                 loser_ids_by_winner: dict[str, list[str]] = {}
@@ -5772,13 +7170,15 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     (
                         b
                         for b in candidate_trans_blocks
-                        if b.id in colliding_block_ids and b.id not in both_fallback_ids
+                        if b.id in one_sided_colliding_ids
+                        and b.id not in both_fallback_ids
+                        and b.id not in merged_member_to_rep
                     ),
                     key=_overlap_keep_sort_key,
                 ):
                     kept_peers = sorted(
                         pid
-                        for pid in colliding_block_ids[b_col.id]
+                        for pid in one_sided_colliding_ids[b_col.id]
                         if pid in kept_overlap_ids and pid not in both_fallback_ids
                     )
                     if not kept_peers:
@@ -5811,7 +7211,6 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         loser_ids_by_winner.setdefault(pid, []).append(b_col.id)
 
                 render_bbox_by_id: dict[str, tuple[list[float], bool, bool]] = {}
-                src_page = src_doc[p_idx]
                 for winner_id, loser_boxes in loser_bboxes_by_winner.items():
                     w_blk = block_by_id_page[winner_id]
                     trimmed_bbox, trimmed_top, trimmed_bot = _trim_bbox_avoiding_y_overlap(
@@ -5866,10 +7265,18 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         continue
                     render_bbox_by_id[winner_id] = (trimmed_bbox, trimmed_top, trimmed_bot)
 
-                # Collect all initial protected bounding boxes on this page (including all
-                # FALLBACK_ORIGINAL blocks so overlap losers are never redacted or overwritten).
-                protected_boxes: list[list[float]] = [
-                    b.bbox
+                # Collect all initial protected bounding boxes on this page with origin tracking
+                # so overlap losers & protected elements are never redacted or overwritten.
+                protected_entries: list[_ProtectedBoxEntry] = list(precheck0_protected_entries)
+                for b in page_blocks:
+                    if b.id in loser_ids_by_winner or b.status == BlockStatus.FALLBACK_ORIGINAL:
+                        pass
+                # Refresh protected_entries after one-sided loser & winner fallbacks in Pre-check 0
+                protected_entries = [
+                    _ProtectedBoxEntry(
+                        bbox=b.bbox,
+                        origin=_classify_block_protected_origin(b),
+                    )
                     for b in page_blocks
                     if b.status in (BlockStatus.PROTECTED_SKIP, BlockStatus.FALLBACK_ORIGINAL)
                     or b.kind in (BlockKind.ISOLATED_FORMULA, BlockKind.FIGURE, BlockKind.TABLE)
@@ -5880,7 +7287,9 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         ProtectionMode.PROTECT_AS_FORMULA,
                         ProtectionMode.PROTECT_AS_FIGURE,
                     ):
-                        protected_boxes.append(reg.bbox)
+                        protected_entries.append(
+                            _ProtectedBoxEntry(bbox=reg.bbox, origin="manual")
+                        )
 
                 def _record_fallback(
                     blk_obj: Block,
@@ -5892,7 +7301,9 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     blk_obj.translation_provenance = "fallback_original"
                     if code not in blk_obj.warnings:
                         blk_obj.warnings.append(code)
-                    protected_boxes.append(blk_obj.bbox)
+                    protected_entries.append(
+                        _ProtectedBoxEntry(bbox=blk_obj.bbox, origin="fallback_text")
+                    )
                     issues.append(
                         ValidationIssue(
                             id=f"iss-{uuid.uuid4().hex[:10]}",
@@ -5910,9 +7321,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     )
 
                 # Phase 1: Intrinsic per-block checks (order-independent) before spatial convergence
-                provisional_items: list[
-                    tuple[Block, float, list[str], list[InlineMathSpan], list[float], float]
-                ] = []
+                provisional_items: list[_ProvisionalTypesetItem] = []
                 for blk in page_blocks:
                     if blk.status not in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED):
                         continue
@@ -5921,98 +7330,77 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     if not effective_txt:
                         continue
 
-                    # Restore `{v1}`, `{v2}` inline formulas/symbols into final display string
-                    restored_text = unmask_inline_protected_elements(
-                        effective_txt, blk.protected_items
-                    )
-
-                    # Pre-redaction check 1: Never allow unresolved placeholders into final PDF
-                    unresolved_phs = _find_unresolved_placeholders(restored_text, blk.source_text)
-                    if unresolved_phs:
-                        _record_fallback(
-                            blk,
-                            "UNRESOLVED_PLACEHOLDER_FALLBACK",
-                            (
-                                f"未解決の保護プレースホルダー（{unresolved_phs}）が残存しているため、"
-                                "不完全な出力を避けて原文要素を保持しました。"
-                            ),
-                            {"unresolved_placeholders": unresolved_phs},
-                        )
-                        continue
-
-                    # Helper to lazily inspect original PDF lines inside `blk.bbox` once
-                    raw_clip_lines_cache: list[dict] | None = None
-
-                    def _get_raw_clip_lines() -> list[dict]:
-                        nonlocal raw_clip_lines_cache
-                        if raw_clip_lines_cache is not None:
-                            return raw_clip_lines_cache
-                        lines_found: list[dict] = []
-                        try:
-                            clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(blk.bbox))
-                            for b_item in clip_dict.get("blocks", []):
-                                if b_item.get("type", 0) != 0:
-                                    continue
-                                for ln in b_item.get("lines", []):
-                                    lb = ln.get("bbox")
-                                    if isinstance(lb, (list, tuple)) and len(lb) == 4:
-                                        mid_y = (float(lb[1]) + float(lb[3])) * 0.5
-                                        if mid_y < float(blk.bbox[1]) - 0.5 or mid_y > float(blk.bbox[3]) + 0.5:
-                                            continue
-                                    lines_found.append(ln)
-                        except Exception:
-                            lines_found = []
-                        raw_clip_lines_cache = lines_found
-                        return raw_clip_lines_cache
-
-                    preserved_tex_ctrls: set[str] = set()
-                    if any(_is_disallowed_control_codepoint(ord(c)) for c in restored_text):
-                        for ln in _get_raw_clip_lines():
-                            for sp in ln.get("spans", []):
-                                font_name = str(sp.get("font", ""))
-                                if not _is_tex_math_ctrl_preserved_font(font_name):
-                                    continue
-                                norm_sp = _normalize_extracted_span_text(
-                                    str(sp.get("text", "")),
-                                    font_name,
+                    if blk.id in merged_member_to_rep:
+                        if blk.id in merged_plan_by_rep_id:
+                            m_plan = merged_plan_by_rep_id[blk.id]
+                            for m_blk in m_plan.ordered_blocks:
+                                dropped_recs = m_plan.dropped_ctrl_by_block_id.get(m_blk.id)
+                                if dropped_recs:
+                                    dropped_cps = [rec["codepoint"] for rec in dropped_recs]
+                                    if "CONTROL_CHAR_DROPPED" not in m_blk.warnings:
+                                        m_blk.warnings.append("CONTROL_CHAR_DROPPED")
+                                    issues.append(
+                                        ValidationIssue(
+                                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                                            job_id=job_id,
+                                            document_id=document.id,
+                                            page_index=p_idx,
+                                            block_id=m_blk.id,
+                                            bbox=m_blk.bbox,
+                                            code="CONTROL_CHAR_DROPPED",
+                                            severity=IssueSeverity.WARNING,
+                                            message=(
+                                                f"空白に隣接する未マップ制御文字（{', '.join(dropped_cps)}）を除去して組版しました。"
+                                            ),
+                                            details={
+                                                "dropped_codepoints": dropped_cps,
+                                                "dropped_chars": dropped_recs,
+                                            },
+                                            fallback_applied=False,
+                                        )
+                                    )
+                            blk.fitted_font_size_pt = m_plan.fitted_size
+                            provisional_items.append(
+                                _ProvisionalTypesetItem(
+                                    blk=blk,
+                                    fitted_size=m_plan.fitted_size,
+                                    wrapped_lines=m_plan.wrapped_lines,
+                                    active_math_spans=m_plan.active_math_spans,
+                                    fit_bbox=list(m_plan.union_bbox),
+                                    first_baseline_em=m_plan.first_baseline_em,
+                                    vertical_slack_em=m_plan.vertical_slack_em,
+                                    trimmed_top=False,
+                                    trimmed_bot=False,
+                                    orig_bbox=list(m_plan.union_bbox),
+                                    render_ready_text=m_plan.merged_text,
+                                    fit_initial_font=m_plan.fit_initial_font,
+                                    phase1_fitted_size=m_plan.fitted_size,
+                                    effective_min_font=m_plan.effective_min_font,
+                                    source_ref_font_size=m_plan.source_ref_font_size,
+                                    source_text_for_checks=m_plan.merged_source_text,
+                                    merged_member_blocks=list(m_plan.ordered_blocks),
+                                    merged_excluded_dup_ids=sorted(m_plan.excluded_duplicate_ids),
+                                    merged_union_bbox=list(m_plan.union_bbox),
                                 )
-                                for ch in norm_sp:
-                                    if _is_disallowed_control_codepoint(ord(ch)):
-                                        preserved_tex_ctrls.add(ch)
-
-                    # Sanitize minority isolated (whitespace-adjacent) control characters
-                    # without dropping the entire paragraph; TeX math font glyphs,
-                    # math-internal, or majority-garbled control characters remain untouched
-                    # so pre-redaction glyph checks fall back cleanly.
-                    restored_text, dropped_ctrl_records = _sanitize_minority_control_chars(
-                        restored_text,
-                        preserved_chars=preserved_tex_ctrls,
-                    )
-
-                    # Pre-redaction check 2: Verify all characters have glyphs in active rendering fonts
-                    missing_glyphs = _find_unrenderable_chars(
-                        restored_text,
-                        ja_font_tag,
-                        ja_font_obj,
-                        math_font_tag,
-                        math_font_obj,
-                        symbol_font_tag,
-                        symbol_font_obj,
-                    )
-                    if missing_glyphs:
-                        _record_fallback(
-                            blk,
-                            "UNRENDERABLE_GLYPH_FALLBACK",
-                            (
-                                f"利用可能なフォントにグリフが存在しない文字（{missing_glyphs}）が含まれるため、"
-                                "文字欠け（.notdef）を防ぎ原文要素を保持しました。"
-                            ),
-                            {"missing_glyphs": missing_glyphs},
-                        )
+                            )
                         continue
 
-                    if dropped_ctrl_records:
-                        dropped_cps = [rec["codepoint"] for rec in dropped_ctrl_records]
+                    if blk.id in intrinsic_cache:
+                        intrinsic_eval, intrinsic_err = intrinsic_cache[blk.id]
+                    else:
+                        intrinsic_eval, intrinsic_err = _evaluate_intrinsic_block(blk)
+
+                    if intrinsic_err is not None:
+                        err_code, err_msg, err_details = intrinsic_err
+                        _record_fallback(blk, err_code, err_msg, err_details)
+                        continue
+                    if intrinsic_eval is None:
+                        continue
+
+                    if intrinsic_eval.dropped_ctrl_records:
+                        dropped_cps = [
+                            rec["codepoint"] for rec in intrinsic_eval.dropped_ctrl_records
+                        ]
                         if "CONTROL_CHAR_DROPPED" not in blk.warnings:
                             blk.warnings.append("CONTROL_CHAR_DROPPED")
                         issues.append(
@@ -6030,137 +7418,40 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 ),
                                 details={
                                     "dropped_codepoints": dropped_cps,
-                                    "dropped_chars": dropped_ctrl_records,
+                                    "dropped_chars": intrinsic_eval.dropped_ctrl_records,
                                 },
                                 fallback_applied=False,
                             )
                         )
 
-                    # Normalize known TeX operator variation selectors before width measurement & rendering
-                    render_ready_text = normalize_for_pdf_rendering(restored_text)
-
-                    # Inspect original PDF lines inside `blk.bbox` to compute non-subscript
-                    # character-weighted mode font size (never relying on span-averaged
-                    # `blk.font_size_pt`, which drops below 8pt on subscript-heavy 10pt prose)
-                    # and refresh inline math spans when not yet populated.
-                    raw_clip_lines = _get_raw_clip_lines()
-
-                    source_ref_font_size = (
-                        _estimate_non_subscript_mode_font_size(raw_clip_lines)
-                        if raw_clip_lines
-                        else None
-                    )
-
-                    if not blk.inline_math_spans and raw_clip_lines:
-                        try:
-                            blk.inline_math_spans = extract_inline_math_spans(
-                                _merge_horizontal_visual_lines(raw_clip_lines),
-                                src_page.get_drawings(),
-                            )
-                        except Exception:
-                            pass
-
-                    # For MANUALLY_EDITED blocks, only apply InlineMathSpan items that belong to
-                    # protected `{vN}` placeholders still present in the manual translation text
-                    # (or legacy unmasked math already in `blk.translation_text`), and never apply
-                    # source inline_math_spans onto new plain text typed outside `{vN}`.
-                    if blk.status == BlockStatus.MANUALLY_EDITED:
-                        all_prot_texts = [
-                            normalize_for_pdf_rendering(it.original_text)
-                            for it in blk.protected_items
-                        ]
-                        kept_orig_texts = [
-                            normalize_for_pdf_rendering(it.original_text)
-                            for it in blk.protected_items
-                            if it.placeholder in effective_txt
-                        ]
-                        stripped_manual = normalize_for_pdf_rendering(
-                            re.sub(
-                                r"\{v\d+\}",
-                                " ",
-                                effective_txt,
+                    if blk.id in seam_split_by_id:
+                        s_plan = seam_split_by_id[blk.id]
+                        blk.fitted_font_size_pt = s_plan.fitted_size
+                        provisional_items.append(
+                            _ProvisionalTypesetItem(
+                                blk=blk,
+                                fitted_size=s_plan.fitted_size,
+                                wrapped_lines=s_plan.wrapped_lines,
+                                active_math_spans=intrinsic_eval.active_math_spans,
+                                fit_bbox=s_plan.fit_bbox,
+                                first_baseline_em=s_plan.first_baseline_em,
+                                vertical_slack_em=s_plan.vertical_slack_em,
+                                trimmed_top=s_plan.trimmed_top,
+                                trimmed_bot=s_plan.trimmed_bot,
+                                orig_bbox=list(blk.bbox),
+                                render_ready_text=intrinsic_eval.render_ready_text,
+                                fit_initial_font=intrinsic_eval.fit_initial_font,
+                                phase1_fitted_size=s_plan.phase1_fitted_size,
+                                effective_min_font=intrinsic_eval.effective_min_font,
+                                source_ref_font_size=intrinsic_eval.source_ref_font_size,
+                                seam_top_y=s_plan.seam_top_y,
+                                seam_top_partner_id=s_plan.seam_top_partner_id,
+                                seam_bot_y=s_plan.seam_bot_y,
+                                seam_bot_partner_id=s_plan.seam_bot_partner_id,
                             )
                         )
-                        active_math_spans = [
-                            ms
-                            for ms in blk.inline_math_spans
-                            if ms.role != "standalone_var"
-                            and ms.context_text in render_ready_text
-                            and (
-                                (
-                                    any(ms.context_text in orig_t for orig_t in kept_orig_texts)
-                                    and ms.context_text not in stripped_manual
-                                )
-                                or (
-                                    not any(ms.context_text in orig_t for orig_t in all_prot_texts)
-                                    and ms.context_text in stripped_manual
-                                )
-                            )
-                        ]
-                    else:
-                        active_math_spans = [
-                            ms
-                            for ms in blk.inline_math_spans
-                            if ms.role != "standalone_var"
-                            and ms.context_text in render_ready_text
-                        ]
+                        continue
 
-                    # Pre-redaction check 3: Refuse to flatten conflicting super/sub/normal math roles
-                    ambiguous_ctxs = sorted(
-                        {
-                            ms.context_text
-                            for ms in active_math_spans
-                            if ms.ambiguous and ms.context_text in render_ready_text
-                        }
-                    )
-                    if ambiguous_ctxs:
-                        if blk.status == BlockStatus.MANUALLY_EDITED:
-                            amb_set = set(ambiguous_ctxs)
-                            active_math_spans = [
-                                ms for ms in active_math_spans if ms.context_text not in amb_set
-                            ]
-                        else:
-                            _record_fallback(
-                                blk,
-                                "AMBIGUOUS_INLINE_MATH_FALLBACK",
-                                (
-                                    f"同一ブロック内で上付き・下付き・通常表記が競合する数式表現（{ambiguous_ctxs}）があり、"
-                                    "意味を損なわず安全に組版できないため原文要素を保持しました。"
-                                ),
-                                {"ambiguous_contexts": ambiguous_ctxs},
-                            )
-                            continue
-
-                    # Pre-redaction check 3b: Refuse to flatten depth >= 3 or unrepresentable nested math
-                    unrep_ctxs = sorted(
-                        {
-                            ms.context_text
-                            for ms in active_math_spans
-                            if ms.unrepresentable_reason and ms.context_text in render_ready_text
-                        }
-                    )
-                    if unrep_ctxs:
-                        if blk.status == BlockStatus.MANUALLY_EDITED:
-                            unrep_set = set(unrep_ctxs)
-                            active_math_spans = [
-                                ms for ms in active_math_spans if ms.context_text not in unrep_set
-                            ]
-                        else:
-                            _record_fallback(
-                                blk,
-                                "UNREPRESENTABLE_DEEP_NESTED_MATH_FALLBACK",
-                                (
-                                    f"安全に表現できない多重ネスト添字（{unrep_ctxs}）を含むため、"
-                                    "階層構造を潰さず原文要素を保持しました（要手動確認）。"
-                                ),
-                                {"unrepresentable_contexts": unrep_ctxs},
-                            )
-                            continue
-
-                    # Fit Japanese lines within bbox respecting effective_min_font (Section 12).
-                    # For split siblings or overlap-trimmed blocks adjacent to a protected seam,
-                    # shift line 1 baseline down slightly (accounting for CJK ascender ~1.14em) and
-                    # tighten vertical slack so rendered glyph boxes never protrude across the seam.
                     fit_bbox, trimmed_top, trimmed_bot = render_bbox_by_id.get(
                         blk.id, (blk.bbox, False, False)
                     )
@@ -6170,26 +7461,18 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     vertical_slack_em = (
                         0.15 if (blk.split_role == "top" or trimmed_bot) else 0.45
                     )
-                    effective_min_font = resolve_effective_min_font_size(
-                        job_config.min_font_size_pt,
-                        source_ref_font_size,
-                    )
-                    fit_initial_font = min(
-                        source_ref_font_size if source_ref_font_size is not None else blk.font_size_pt,
-                        11.0,
-                    )
                     fitted_size, wrapped_lines, fits = fit_japanese_text_in_bbox(
-                        text=render_ready_text,
+                        text=intrinsic_eval.render_ready_text,
                         bbox=fit_bbox,
-                        initial_font_size=fit_initial_font,
+                        initial_font_size=intrinsic_eval.fit_initial_font,
                         min_font_size=job_config.min_font_size_pt,
                         ja_font=ja_font_obj,
                         math_font=math_font_obj,
-                        inline_math_spans=active_math_spans,
+                        inline_math_spans=intrinsic_eval.active_math_spans,
                         first_baseline_em=first_baseline_em,
                         vertical_slack_em=vertical_slack_em,
                         symbol_font=symbol_font_obj,
-                        source_font_size=source_ref_font_size,
+                        source_font_size=intrinsic_eval.source_ref_font_size,
                     )
                     if not fits:
                         if blk.id in render_bbox_by_id:
@@ -6199,51 +7482,33 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 "TRANSLATED_BLOCK_OVERLAP_FALLBACK",
                                 (
                                     f"重複ブロック（{loser_peers}）を回避した残り領域に最小フォントサイズ"
-                                    f"（{effective_min_font}pt）でも収まらないため、両方とも原文要素を保持しました。"
+                                    f"（{intrinsic_eval.effective_min_font}pt）でも収まらないため、両方とも原文要素を保持しました。"
                                 ),
                                 {
                                     "colliding_block_ids": loser_peers,
                                     "trimmed_bbox": fit_bbox,
-                                    "min_font_size_pt": effective_min_font,
+                                    "min_font_size_pt": intrinsic_eval.effective_min_font,
                                 },
                             )
                         else:
-                            # Section 12: Never shrink below effective_min_font, never delete text,
-                            # never move figures/formulas; keep original and emit overflow warning.
                             _record_fallback(
                                 blk,
                                 "TYPESETTING_OVERFLOW_FALLBACK",
                                 (
-                                    f"最小フォントサイズ（{effective_min_font}pt）でも枠内に収まらないため、"
+                                    f"最小フォントサイズ（{intrinsic_eval.effective_min_font}pt）でも枠内に収まらないため、"
                                     "訳文の切り捨てや数式への重なりを避けて原文要素を保持しました（要手動確認）。"
                                 ),
                                 {
-                                    "min_font_size_pt": effective_min_font,
-                                    "restored_text": restored_text,
+                                    "min_font_size_pt": intrinsic_eval.effective_min_font,
+                                    "restored_text": unmask_inline_protected_elements(
+                                        effective_txt, blk.protected_items
+                                    ),
                                 },
                             )
                         continue
 
-                    compact_render = re.sub(r"\s+", "", render_ready_text)
-                    broken_nested_ctxs = sorted(
-                        {
-                            ms.context_text
-                            for ms in blk.inline_math_spans
-                            if not ms.ambiguous
-                            and any(sr.level >= 2 for sr in ms.sub_runs)
-                            and (
-                                ms.context_text in render_ready_text
-                                or (
-                                    len(re.sub(r"\s+", "", normalize_for_pdf_rendering(ms.context_text))) >= 4
-                                    and ms.context_text in blk.source_text
-                                    and re.sub(r"\s+", "", normalize_for_pdf_rendering(ms.context_text)) in compact_render
-                                )
-                            )
-                            and not any(
-                                normalize_for_pdf_rendering(ms.context_text) in wline
-                                for wline in wrapped_lines
-                            )
-                        }
+                    broken_nested_ctxs = _has_broken_nested_math(
+                        blk, intrinsic_eval.render_ready_text, wrapped_lines
                     )
                     if broken_nested_ctxs:
                         _record_fallback(
@@ -6259,18 +7524,46 @@ class NativePreservingAdapter(PdfEngineAdapter):
 
                     blk.fitted_font_size_pt = fitted_size
                     provisional_items.append(
-                        (blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em)
+                        _ProvisionalTypesetItem(
+                            blk=blk,
+                            fitted_size=fitted_size,
+                            wrapped_lines=wrapped_lines,
+                            active_math_spans=intrinsic_eval.active_math_spans,
+                            fit_bbox=list(fit_bbox),
+                            first_baseline_em=first_baseline_em,
+                            vertical_slack_em=vertical_slack_em,
+                            trimmed_top=trimmed_top,
+                            trimmed_bot=trimmed_bot,
+                            orig_bbox=list(blk.bbox),
+                            render_ready_text=intrinsic_eval.render_ready_text,
+                            fit_initial_font=intrinsic_eval.fit_initial_font,
+                            phase1_fitted_size=fitted_size,
+                            effective_min_font=intrinsic_eval.effective_min_font,
+                            source_ref_font_size=intrinsic_eval.source_ref_font_size,
+                            precheck0_obstacle_boxes=[
+                                list(lb) for lb in loser_bboxes_by_winner.get(blk.id, [])
+                            ],
+                        )
                     )
 
-                # Phase 2: Fixed-point convergence so all approved blocks & overbar clear rects
-                # are re-evaluated whenever `protected_boxes` grows, guaranteeing order independence.
+                # Phase 2: Order-independent fixed-point convergence with monotonic y-trim rescue.
+                # Each pass freezes `protected_entries` at pass start and applies rejections
+                # together at pass end; trims always start from `item.orig_bbox`.
+                prev_prot_count = len(protected_entries)
+                pass_idx = 0
                 while provisional_items:
-                    newly_rejected = False
-                    next_provisional: list[
-                        tuple[Block, float, list[str], list[InlineMathSpan], list[float], float]
-                    ] = []
+                    pass_protected_entries = list(protected_entries)
+                    pass_protected_boxes = [pe.bbox for pe in pass_protected_entries]
+                    newly_added_entries = (
+                        pass_protected_entries[prev_prot_count:] if pass_idx > 0 else []
+                    )
+                    prev_prot_count = len(pass_protected_entries)
+
+                    active_items_by_id = {it.blk.id: it for it in provisional_items}
+                    rejected_in_pass: list[tuple[Block, str, str, dict[str, Any] | None]] = []
+                    next_provisional: list[_ProvisionalTypesetItem] = []
+
                     for item in provisional_items:
-                        blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em = item
                         overbar_boxes = [
                             [
                                 float(ms.orig_overbar_bbox[0]),
@@ -6278,35 +7571,412 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 float(ms.orig_overbar_bbox[2]),
                                 float(ms.orig_overbar_bbox[3]),
                             ]
-                            for ms in active_math_spans
+                            for ms in item.active_math_spans
                             if ms.orig_overbar_bbox and len(ms.orig_overbar_bbox) == 4
                         ]
-                        check_boxes = [fit_bbox] + overbar_boxes
-                        overlapping_prot = any(
-                            bbox_iou(cb, pb) > 0.02
-                            or bbox_intersection_ratio(pb, cb) > 0.05
-                            or bbox_intersection_ratio(cb, pb) > 0.05
-                            for cb in check_boxes
-                            for pb in protected_boxes
+                        overbar_overlaps = any(
+                            bbox_iou(ob_box, pb) > 0.02
+                            or bbox_intersection_ratio(pb, ob_box) > 0.05
+                            or bbox_intersection_ratio(ob_box, pb) > 0.05
+                            for ob_box in overbar_boxes
+                            for pb in pass_protected_boxes
                         )
-                        if overlapping_prot:
-                            _record_fallback(
-                                blk,
-                                "PROTECTED_REGION_OVERLAP_FALLBACK",
-                                "翻訳領域が保護対象（数式・図）と近接・重複するため、数式保護を優先して原文要素を保持しました。",
+                        if overbar_overlaps:
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "翻訳領域内の数式オーバーバーが保護対象（数式・図）と近接・重複するため、数式保護を優先して原文要素を保持しました。",
+                                    {"reason": "overbar_protected_overlap"},
+                                )
                             )
-                            newly_rejected = True
-                        else:
+                            continue
+
+                        overlapping_prot_entries = [
+                            pe
+                            for pe in pass_protected_entries
+                            if (
+                                bbox_iou(item.fit_bbox, pe.bbox) > 0.02
+                                or bbox_intersection_ratio(pe.bbox, item.fit_bbox) > 0.05
+                                or bbox_intersection_ratio(item.fit_bbox, pe.bbox) > 0.05
+                            )
+                        ]
+                        needs_retrim_on_growth = item.was_protected_trimmed and any(
+                            min(float(item.orig_bbox[2]), float(pe.bbox[2]))
+                            - max(float(item.orig_bbox[0]), float(pe.bbox[0]))
+                            > 0.0
+                            and min(float(item.orig_bbox[3]), float(pe.bbox[3]))
+                            - max(float(item.orig_bbox[1]), float(pe.bbox[1]))
+                            > 0.0
+                            for pe in newly_added_entries
+                        )
+                        top_partner_lost = (
+                            item.seam_top_partner_id is not None
+                            and item.seam_top_partner_id not in active_items_by_id
+                        )
+                        bot_partner_lost = (
+                            item.seam_bot_partner_id is not None
+                            and item.seam_bot_partner_id not in active_items_by_id
+                        )
+                        seam_partner_lost = top_partner_lost or bot_partner_lost
+                        if (
+                            not overlapping_prot_entries
+                            and not needs_retrim_on_growth
+                            and not seam_partner_lost
+                        ):
                             next_provisional.append(item)
+                            continue
+
+                        obstacle_boxes = list(pass_protected_boxes) + list(
+                            item.precheck0_obstacle_boxes
+                        )
+                        extra_covered_bboxes: list[list[float]] = []
+                        wx0, wy0, wx1, wy1 = (
+                            float(item.orig_bbox[0]),
+                            float(item.orig_bbox[1]),
+                            float(item.orig_bbox[2]),
+                            float(item.orig_bbox[3]),
+                        )
+                        if (
+                            item.seam_top_partner_id is not None
+                            and item.seam_top_partner_id in active_items_by_id
+                            and item.seam_top_y is not None
+                        ):
+                            obstacle_boxes.append(
+                                [wx0, min(wy0, item.seam_top_y - 2.0), wx1, item.seam_top_y - 1.0]
+                            )
+                            extra_covered_bboxes.append(
+                                active_items_by_id[item.seam_top_partner_id].fit_bbox
+                            )
+                        if (
+                            item.seam_bot_partner_id is not None
+                            and item.seam_bot_partner_id in active_items_by_id
+                            and item.seam_bot_y is not None
+                        ):
+                            obstacle_boxes.append(
+                                [wx0, item.seam_bot_y + 1.0, wx1, max(wy1, item.seam_bot_y + 2.0)]
+                            )
+                            extra_covered_bboxes.append(
+                                active_items_by_id[item.seam_bot_partner_id].fit_bbox
+                            )
+
+                        new_bbox, new_trimmed_top, new_trimmed_bot = _trim_bbox_max_free_y_interval(
+                            item.orig_bbox,
+                            obstacle_boxes,
+                            margin=1.0,
+                        )
+                        if new_bbox is None:
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "翻訳領域が保護対象（数式・図）と重複し、回避後に利用可能な空き領域が残らないため原文要素を保持しました。",
+                                    {"reason": "no_free_y_interval"},
+                                )
+                            )
+                            continue
+
+                        orig_h = float(item.orig_bbox[3]) - float(item.orig_bbox[1])
+                        new_h = float(new_bbox[3]) - float(new_bbox[1])
+                        height_loss_ratio = (
+                            (orig_h - new_h) / orig_h if orig_h > 0.0 else 1.0
+                        )
+                        if orig_h <= 0.0 or height_loss_ratio > 0.40 + 1e-9:
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "保護対象（数式・図）を回避してトリムすると高さ損失が40%を超えるため、原文要素を保持しました。",
+                                    {
+                                        "reason": "height_loss_exceeded",
+                                        "height_loss_ratio": round(height_loss_ratio, 4),
+                                        "trimmed_bbox": new_bbox,
+                                    },
+                                )
+                            )
+                            continue
+
+                        orig_overlapping_entries = [
+                            pe
+                            for pe in pass_protected_entries
+                            if min(float(item.orig_bbox[2]), float(pe.bbox[2]))
+                            - max(float(item.orig_bbox[0]), float(pe.bbox[0]))
+                            > 0.0
+                            and min(float(item.orig_bbox[3]), float(pe.bbox[3]))
+                            - max(float(item.orig_bbox[1]), float(pe.bbox[1]))
+                            > 0.0
+                        ] + [
+                            _ProtectedBoxEntry(bbox=lb, origin="fallback_text")
+                            for lb in item.precheck0_obstacle_boxes
+                        ]
+
+                        has_dbl_risk, trim_whiteout_rects = _evaluate_phase2_trim_double_printing(
+                            src_page=src_page,
+                            source_text=item.source_text_for_checks or item.blk.source_text,
+                            orig_bbox=item.orig_bbox,
+                            trimmed_bbox=new_bbox,
+                            trimmed_top=new_trimmed_top,
+                            trimmed_bottom=new_trimmed_bot,
+                            overlapping_prot_entries=orig_overlapping_entries,
+                            extra_covered_bboxes=extra_covered_bboxes,
+                        )
+                        if has_dbl_risk:
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "保護対象との重複回避トリム帯に自身の原文スパンが過半数残存するため、二重印字を防ぎ原文要素を保持しました。",
+                                    {
+                                        "reason": "double_printing_risk",
+                                        "trimmed_bbox": new_bbox,
+                                    },
+                                )
+                            )
+                            continue
+
+                        new_first_baseline_em = (
+                            1.20 if (item.blk.split_role == "bottom" or new_trimmed_top) else 0.95
+                        )
+                        new_vertical_slack_em = (
+                            0.15 if (item.blk.split_role == "top" or new_trimmed_bot) else 0.45
+                        )
+                        new_fitted_size, new_wrapped_lines, new_fits = fit_japanese_text_in_bbox(
+                            text=item.render_ready_text,
+                            bbox=new_bbox,
+                            initial_font_size=item.fit_initial_font,
+                            min_font_size=job_config.min_font_size_pt,
+                            ja_font=ja_font_obj,
+                            math_font=math_font_obj,
+                            inline_math_spans=item.active_math_spans,
+                            first_baseline_em=new_first_baseline_em,
+                            vertical_slack_em=new_vertical_slack_em,
+                            symbol_font=symbol_font_obj,
+                            source_font_size=item.source_ref_font_size,
+                        )
+                        min_allowed_sz = max(
+                            item.effective_min_font,
+                            item.phase1_fitted_size - 1.0,
+                        )
+                        if not new_fits or new_fitted_size + 1e-6 < min_allowed_sz:
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "保護対象との重複を回避した空き領域に許容フォントサイズで収まらないため、原文要素を保持しました。",
+                                    {
+                                        "reason": "refit_failed",
+                                        "trimmed_bbox": new_bbox,
+                                        "new_fitted_size": new_fitted_size,
+                                        "new_fits": new_fits,
+                                        "min_allowed_size": round(min_allowed_sz, 2),
+                                        "phase1_fitted_size": item.phase1_fitted_size,
+                                    },
+                                )
+                            )
+                            continue
+
+                        if any(
+                            _has_broken_nested_math(
+                                mb, item.render_ready_text, new_wrapped_lines
+                            )
+                            for mb in (item.merged_member_blocks or [item.blk])
+                        ):
+                            rejected_in_pass.append(
+                                (
+                                    item.blk,
+                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
+                                    "保護対象を回避して再折り返しするとネスト添字が分断されるため、原文要素を保持しました。",
+                                    {"reason": "nested_math_split", "trimmed_bbox": new_bbox},
+                                )
+                            )
+                            continue
+
+                        item.blk.fitted_font_size_pt = new_fitted_size
+                        next_provisional.append(
+                            _ProvisionalTypesetItem(
+                                blk=item.blk,
+                                fitted_size=new_fitted_size,
+                                wrapped_lines=new_wrapped_lines,
+                                active_math_spans=item.active_math_spans,
+                                fit_bbox=new_bbox,
+                                first_baseline_em=new_first_baseline_em,
+                                vertical_slack_em=new_vertical_slack_em,
+                                trimmed_top=new_trimmed_top,
+                                trimmed_bot=new_trimmed_bot,
+                                orig_bbox=item.orig_bbox,
+                                render_ready_text=item.render_ready_text,
+                                fit_initial_font=item.fit_initial_font,
+                                phase1_fitted_size=item.phase1_fitted_size,
+                                effective_min_font=item.effective_min_font,
+                                source_ref_font_size=item.source_ref_font_size,
+                                seam_top_y=None if top_partner_lost else item.seam_top_y,
+                                seam_top_partner_id=(
+                                    None if top_partner_lost else item.seam_top_partner_id
+                                ),
+                                seam_bot_y=None if bot_partner_lost else item.seam_bot_y,
+                                seam_bot_partner_id=(
+                                    None if bot_partner_lost else item.seam_bot_partner_id
+                                ),
+                                precheck0_obstacle_boxes=item.precheck0_obstacle_boxes,
+                                was_protected_trimmed=bool(
+                                    new_trimmed_top or new_trimmed_bot
+                                ),
+                                protected_overlap_details={
+                                    "orig_bbox": list(item.orig_bbox),
+                                    "trimmed_bbox": list(new_bbox),
+                                    "height_loss_ratio": round(height_loss_ratio, 4),
+                                },
+                                trim_whiteout_rects=trim_whiteout_rects,
+                                source_text_for_checks=item.source_text_for_checks,
+                                merged_member_blocks=item.merged_member_blocks,
+                                merged_excluded_dup_ids=item.merged_excluded_dup_ids,
+                                merged_union_bbox=item.merged_union_bbox,
+                            )
+                        )
+
+                    for fb_blk, fb_code, fb_msg, fb_details in rejected_in_pass:
+                        fb_targets = (
+                            merged_plan_by_rep_id[fb_blk.id].ordered_blocks
+                            if fb_blk.id in merged_plan_by_rep_id
+                            else [fb_blk]
+                        )
+                        for target_fb_blk in fb_targets:
+                            _record_fallback(target_fb_blk, fb_code, fb_msg, fb_details)
                     provisional_items = next_provisional
-                    if not newly_rejected:
+                    pass_idx += 1
+                    if not rejected_in_pass:
                         break
 
                 approved_typeset_items = provisional_items
+                approved_ids = {it.blk.id for it in approved_typeset_items}
+                protected_boxes = [pe.bbox for pe in protected_entries]
+
+                for item in approved_typeset_items:
+                    item.blk.fitted_font_size_pt = item.fitted_size
+                    if item.merged_member_blocks:
+                        merged_ids = [mb.id for mb in item.merged_member_blocks]
+                        union_box = list(item.merged_union_bbox or item.orig_bbox)
+                        for m_blk in item.merged_member_blocks:
+                            m_blk.fitted_font_size_pt = item.fitted_size
+                            if "MERGED_FRAGMENT_RENDER" not in m_blk.warnings:
+                                m_blk.warnings.append("MERGED_FRAGMENT_RENDER")
+                            is_rep = m_blk.id == item.blk.id
+                            issues.append(
+                                ValidationIssue(
+                                    id=f"iss-{uuid.uuid4().hex[:10]}",
+                                    job_id=job_id,
+                                    document_id=document.id,
+                                    page_index=p_idx,
+                                    block_id=m_blk.id,
+                                    bbox=m_blk.bbox,
+                                    code="MERGED_FRAGMENT_RENDER",
+                                    severity=IssueSeverity.WARNING,
+                                    message=(
+                                        f"重なる翻訳断片（{merged_ids}）を統合矩形（union）で代表ブロック（{item.blk.id}）として一括描画しました。"
+                                        if is_rep
+                                        else f"代表ブロック（{item.blk.id}）に統合して描画済みとして処理しました（対象断片: {merged_ids}）。"
+                                    ),
+                                    details={
+                                        "representative_block_id": item.blk.id,
+                                        "merged_block_ids": merged_ids,
+                                        "union_bbox": union_box,
+                                        "render_bbox": list(item.fit_bbox),
+                                        "role": "representative" if is_rep else "fragment",
+                                        "excluded_duplicate_block_ids": list(
+                                            item.merged_excluded_dup_ids
+                                        ),
+                                    },
+                                    fallback_applied=False,
+                                )
+                            )
+                    has_top_seam = (
+                        item.seam_top_partner_id is not None
+                        and item.seam_top_partner_id in approved_ids
+                    )
+                    has_bot_seam = (
+                        item.seam_bot_partner_id is not None
+                        and item.seam_bot_partner_id in approved_ids
+                    )
+                    if has_top_seam or has_bot_seam:
+                        if "OVERLAP_SEAM_SPLIT" not in item.blk.warnings:
+                            item.blk.warnings.append("OVERLAP_SEAM_SPLIT")
+                        if has_top_seam and has_bot_seam:
+                            seam_msg = (
+                                f"重複する翻訳チェーン（上: {item.seam_top_partner_id} at y={item.seam_top_y}, "
+                                f"下: {item.seam_bot_partner_id} at y={item.seam_bot_y}）を重なり帯中心で分割して組版しました。"
+                            )
+                            seam_details: dict[str, Any] = {
+                                "partner_block_ids": [
+                                    item.seam_top_partner_id,
+                                    item.seam_bot_partner_id,
+                                ],
+                                "seam_top_y": item.seam_top_y,
+                                "seam_bot_y": item.seam_bot_y,
+                                "seam_role": "middle",
+                                "trimmed_bbox": list(item.fit_bbox),
+                            }
+                        elif has_bot_seam:
+                            seam_msg = (
+                                f"重複する翻訳ペア（相手: {item.seam_bot_partner_id}）を重なり帯中心y={item.seam_bot_y}で"
+                                "上下に分割して両方組版しました。"
+                            )
+                            seam_details = {
+                                "partner_block_id": item.seam_bot_partner_id,
+                                "seam_y": item.seam_bot_y,
+                                "seam_role": "top",
+                                "trimmed_bbox": list(item.fit_bbox),
+                            }
+                        else:
+                            seam_msg = (
+                                f"重複する翻訳ペア（相手: {item.seam_top_partner_id}）を重なり帯中心y={item.seam_top_y}で"
+                                "上下に分割して両方組版しました。"
+                            )
+                            seam_details = {
+                                "partner_block_id": item.seam_top_partner_id,
+                                "seam_y": item.seam_top_y,
+                                "seam_role": "bottom",
+                                "trimmed_bbox": list(item.fit_bbox),
+                            }
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=item.blk.id,
+                                bbox=item.blk.bbox,
+                                code="OVERLAP_SEAM_SPLIT",
+                                severity=IssueSeverity.WARNING,
+                                message=seam_msg,
+                                details=seam_details,
+                                fallback_applied=False,
+                            )
+                        )
+                    if item.was_protected_trimmed:
+                        if "PROTECTED_OVERLAP_TRIMMED" not in item.blk.warnings:
+                            item.blk.warnings.append("PROTECTED_OVERLAP_TRIMMED")
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=item.blk.id,
+                                bbox=item.blk.bbox,
+                                code="PROTECTED_OVERLAP_TRIMMED",
+                                severity=IssueSeverity.WARNING,
+                                message=(
+                                    "保護対象（数式・図・フォールバック領域）との重複帯をトリムして再組版しました。"
+                                ),
+                                details=dict(item.protected_overlap_details),
+                                fallback_applied=False,
+                            )
+                        )
 
                 if approved_typeset_items:
                     # Redact ONLY the approved translated text bounding boxes while preserving 100% of images & vector line art
-                    for blk, _, _, _, fit_bbox, _ in approved_typeset_items:
+                    for item in approved_typeset_items:
+                        fit_bbox = item.fit_bbox
                         rx0, ry0, rx1, ry1 = (
                             float(fit_bbox[0]),
                             float(fit_bbox[1]),
@@ -6329,8 +7999,20 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 elif px1 <= rx1 and px1 >= rx0 - 1.2 and px1 < (rx0 + rx1) / 2.0:
                                     rx0 = max(rx0, px1 + 1.0)
                         if rx1 > rx0 and ry1 > ry0:
-                            rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
-                            mpage.add_redact_annot(rect, fill=(1, 1, 1))
+                            if item.merged_member_blocks:
+                                safe_rects = _subtract_protected_boxes(
+                                    [rx0, ry0, rx1, ry1],
+                                    protected_boxes,
+                                    margin=1.0,
+                                )
+                                for sx0, sy0, sx1, sy1 in safe_rects:
+                                    mpage.add_redact_annot(
+                                        pymupdf.Rect(sx0, sy0, sx1, sy1),
+                                        fill=(1, 1, 1),
+                                    )
+                            else:
+                                rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
+                                mpage.add_redact_annot(rect, fill=(1, 1, 1))
                     mpage.apply_redactions(
                         images=pymupdf.PDF_REDACT_IMAGE_NONE,
                         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
@@ -6338,10 +8020,10 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     _restore_elided_separation_scn(out_doc, mpage)
 
                     # Clear any inline radical vinculum bar from the original English position
-                    # for blocks that are being re-typeset, subtracting all protected_boxes
-                    # so protected text or vector graphics adjacent to the overbar are never erased.
-                    for blk, _, _, active_math_spans, _, _ in approved_typeset_items:
-                        for mspan in active_math_spans:
+                    # and draw trim-band whiteout rects for outside-protected-box own spans,
+                    # subtracting all protected_boxes so adjacent protected glyphs/lines are never erased.
+                    for item in approved_typeset_items:
+                        for mspan in item.active_math_spans:
                             if mspan.orig_overbar_bbox and len(mspan.orig_overbar_bbox) == 4:
                                 ox0, oy0, ox1, oy1 = (
                                     float(mspan.orig_overbar_bbox[0]),
@@ -6361,6 +8043,19 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                         fill=(1, 1, 1),
                                         overlay=True,
                                     )
+                        for wr in item.trim_whiteout_rects:
+                            final_white_rects = _subtract_protected_boxes(
+                                [float(wr[0]), float(wr[1]), float(wr[2]), float(wr[3])],
+                                protected_boxes,
+                                margin=0.25,
+                            )
+                            for wx0, wy0, wx1, wy1 in final_white_rects:
+                                mpage.draw_rect(
+                                    pymupdf.Rect(wx0, wy0, wx1, wy1),
+                                    color=None,
+                                    fill=(1, 1, 1),
+                                    overlay=True,
+                                )
 
                     page_line_plans: list[
                         tuple[
@@ -6377,17 +8072,17 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         ]
                     ] = []
                     uses_symbol_font = False
-                    for blk, fitted_size, wrapped_lines, active_math_spans, fit_bbox, first_baseline_em in approved_typeset_items:
+                    for item in approved_typeset_items:
                         blk_plans = []
-                        for line_str in wrapped_lines:
+                        for line_str in item.wrapped_lines:
                             styled_runs, overbars, _, _, _ = _build_styled_line_plan(
                                 line_str=line_str,
-                                font_size_pt=fitted_size,
+                                font_size_pt=item.fitted_size,
                                 ja_font_tag=ja_font_tag,
                                 ja_font=ja_font_obj,
                                 math_font_tag=math_font_tag,
                                 math_font=math_font_obj,
-                                inline_math_spans=active_math_spans,
+                                inline_math_spans=item.active_math_spans,
                                 symbol_font_tag=symbol_font_tag,
                                 symbol_font=symbol_font_obj,
                             )
@@ -6396,7 +8091,15 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             ):
                                 uses_symbol_font = True
                             blk_plans.append((styled_runs, overbars))
-                        page_line_plans.append((blk, fitted_size, fit_bbox, first_baseline_em, blk_plans))
+                        page_line_plans.append(
+                            (
+                                item.blk,
+                                item.fitted_size,
+                                item.fit_bbox,
+                                item.first_baseline_em,
+                                blk_plans,
+                            )
+                        )
 
                     if font_path and font_path.exists():
                         mpage.insert_font(fontname=ja_font_tag, fontfile=str(font_path))
@@ -6645,6 +8348,9 @@ TYPESETTING_ISSUE_CODES: frozenset[str] = frozenset(
         "INLINE_MATH_HIERARCHY_FALLBACK",
         "TYPESETTING_OVERFLOW_FALLBACK",
         "PROTECTED_REGION_OVERLAP_FALLBACK",
+        "PROTECTED_OVERLAP_TRIMMED",
+        "OVERLAP_SEAM_SPLIT",
+        "MERGED_FRAGMENT_RENDER",
         "CONTROL_CHAR_DROPPED",
     }
 )
