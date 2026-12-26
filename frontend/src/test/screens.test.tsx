@@ -1346,6 +1346,76 @@ describe("Screen 3: 13-Stage Progress, Cancel Distinction, Manual Edit & Retypes
     expect(attnChip).toHaveClass("badge-warning");
     expect(attnChip).toHaveTextContent("原文のまま 25か所（25%）");
     expect(attnChip).toHaveAttribute("aria-label", "原文のまま 25か所（25%）");
+
+    rerender(
+      <Screen3ProgressReview
+        document={SAMPLE_DOC}
+        originalPdfBytes={null}
+        translatedPdfBytes={null}
+        job={{
+          ...sampleJob,
+          id: "job-completed-breakdown",
+          document_id: "doc-warn-3",
+          state: "completed_with_warnings",
+          current_stage: "completed",
+          total_pages: 8,
+          processed_pages: 8,
+          total_blocks: 100,
+          processed_blocks: 100,
+          retry_count: 0,
+          warning_count: 5,
+          cancel_requested: false,
+          execution_provenance: {
+            total_blocks: 100,
+            fallback_original_blocks: 5,
+            protected_skip_blocks: 10,
+            fallback_breakdown: {
+              total_fallback_blocks: 5,
+              large_paragraph: 1,
+              heading_or_fragment: 1,
+              harmless: 2,
+              other_small: 1,
+              actionable_fallback_blocks: 3,
+              visual_review_recommended_blocks: 1,
+            },
+            layout_summary: {
+              total_pages_evaluated: 8,
+              flagged_page_count: 2,
+              flagged_pages: [4, 7],
+              formula_count_mismatch_pages: [],
+              min_numeric_preservation_ratio: 0.99,
+              total_column_order_inversions: 0,
+              total_protected_misaligned: 0,
+              total_protected_overlaps: 0,
+              total_protected_order_inversions: 0,
+              total_protected_abnormal_gaps: 0,
+            },
+          },
+        }}
+        blocks={[fallbackBlock]}
+        issues={[]}
+        artifacts={[]}
+        isCanceling={false}
+        isResuming={false}
+        isRetypesetting={false}
+        isRetranslatingBlock={false}
+        retypesetMessage={null}
+        retypesetError={null}
+        onCancelJob={vi.fn()}
+        onResumeJob={vi.fn()}
+        onSaveManualEdit={vi.fn()}
+        onRetranslateBlock={vi.fn()}
+        onRetypesetJob={vi.fn()}
+        onDownloadArtifact={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("job-fallback-breakdown")).toHaveTextContent(
+      "本文大段落 1 / 見出し・断片 1 / 無害(数値等) 2 / その他小ブロック 1"
+    );
+    expect(screen.getByTestId("job-layout-summary")).toHaveTextContent(
+      "目視確認推奨ページ数: 2ページ（P.4, P.7）"
+    );
   });
 });
 

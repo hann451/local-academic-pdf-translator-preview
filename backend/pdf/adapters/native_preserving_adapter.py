@@ -26,7 +26,7 @@ import statistics
 import unicodedata
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -685,6 +685,7 @@ class _ProtectedBoxEntry:
 
     bbox: list[float]
     origin: ProtectedOrigin
+    source_block_id: str | None = None
 
 
 @dataclass
@@ -769,6 +770,12 @@ class _ProvisionalTypesetItem:
     merged_member_blocks: list[Block] = field(default_factory=list)
     merged_excluded_dup_ids: list[str] = field(default_factory=list)
     merged_union_bbox: list[float] | None = None
+    line_height_factor: float = 1.32
+    heading_rescue_details: dict[str, Any] | None = None
+    paragraph_expand_details: dict[str, Any] | None = None
+    paragraph_rescue_details: dict[str, Any] | None = None
+    dropped_ctrl_records: list[dict[str, str]] = field(default_factory=list)
+    joint_group_id: str | None = None
 
 
 def _union_bboxes(bboxes: Sequence[Sequence[float]]) -> list[float]:
@@ -1089,6 +1096,131 @@ def _trim_bbox_max_free_y_interval(
     return [rx0, ry0, rx1, ry1], trimmed_top, trimmed_bot
 
 
+def _trim_joint_rescue_bbox(
+    orig_bbox: list[float],
+    obstacle_boxes: list[list[float]],
+    margin: float = 1.0,
+) -> tuple[list[float] | None, bool, bool, bool, bool, float, float, str | None]:
+    """Trim `orig_bbox` in y, falling back to left/right x-trim when an edge-only obstacle blocks full height.
+
+    Returns `(trimmed_bbox_or_None, trimmed_top, trimmed_bot, trimmed_left, trimmed_right,
+    height_loss_ratio, width_loss_ratio, fail_reason_or_None)`.
+    """
+    wx0, wy0, wx1, wy1 = (
+        float(orig_bbox[0]),
+        float(orig_bbox[1]),
+        float(orig_bbox[2]),
+        float(orig_bbox[3]),
+    )
+    orig_w = wx1 - wx0
+    orig_h = wy1 - wy0
+    t_box, t_top, t_bot = _trim_bbox_max_free_y_interval(
+        orig_bbox, obstacle_boxes, margin=margin
+    )
+    if t_box is not None:
+        new_h = float(t_box[3]) - float(t_box[1])
+        loss_ratio = (orig_h - new_h) / orig_h if orig_h > 0.0 else 1.0
+        if orig_h <= 0.0 or loss_ratio > 0.40 + 1e-9:
+            return None, False, False, False, False, loss_ratio, 0.0, "trim_height_loss_exceeded"
+        return t_box, t_top, t_bot, False, False, loss_ratio, 0.0, None
+
+    if orig_w <= 0.0 or orig_h <= 0.0:
+        return None, False, False, False, False, 1.0, 1.0, "trim_no_free_y_interval"
+
+    ov_obs: list[list[float]] = []
+    full_width_obs: list[list[float]] = []
+    for ob in obstacle_boxes:
+        ox0, oy0, ox1, oy1 = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])
+        if min(wx1, ox1) - max(wx0, ox0) <= 0.0 or min(wy1, oy1) - max(wy0, oy0) <= 0.0:
+            continue
+        ov_obs.append([ox0, oy0, ox1, oy1])
+        if ox0 <= wx0 + 0.5 and ox1 >= wx1 - 0.5:
+            full_width_obs.append([ox0, oy0, ox1, oy1])
+
+    if full_width_obs:
+        fw_box, _, _ = _trim_bbox_max_free_y_interval(
+            orig_bbox, full_width_obs, margin=margin
+        )
+        if fw_box is None:
+            return None, False, False, False, False, 1.0, 0.0, "trim_no_free_y_interval"
+        req_y0, req_y1 = float(fw_box[1]), float(fw_box[3])
+    else:
+        req_y0, req_y1 = wy0, wy1
+
+    left_full_obs = [
+        ob
+        for ob in ov_obs
+        if ob[0] <= wx0 + 0.5
+        and ob[2] < wx1 - 1.0
+        and ob[1] - margin <= req_y0 + 1e-6
+        and ob[3] + margin >= req_y1 - 1e-6
+    ]
+    right_full_obs = [
+        ob
+        for ob in ov_obs
+        if ob[2] >= wx1 - 0.5
+        and ob[0] > wx0 + 1.0
+        and ob[1] - margin <= req_y0 + 1e-6
+        and ob[3] + margin >= req_y1 - 1e-6
+    ]
+
+    if left_full_obs and not right_full_obs:
+        cand_x0 = round(max(ob[2] + margin for ob in left_full_obs), 2)
+        cand_x1 = round(wx1, 2)
+        t_left, t_right = True, False
+    elif right_full_obs and not left_full_obs:
+        cand_x0 = round(wx0, 2)
+        cand_x1 = round(min(ob[0] - margin for ob in right_full_obs), 2)
+        t_left, t_right = False, True
+    else:
+        return None, False, False, False, False, 1.0, 0.0, "trim_no_free_y_interval"
+
+    new_w = cand_x1 - cand_x0
+    width_loss_ratio = (orig_w - new_w) / orig_w
+    if new_w <= 0.0 or new_w < orig_w * 0.50 - 1e-9:
+        return (
+            None,
+            False,
+            False,
+            False,
+            False,
+            1.0,
+            width_loss_ratio,
+            "trim_width_loss_exceeded",
+        )
+
+    t_box2, t_top2, t_bot2 = _trim_bbox_max_free_y_interval(
+        [cand_x0, wy0, cand_x1, wy1],
+        obstacle_boxes,
+        margin=margin,
+    )
+    if t_box2 is None:
+        return (
+            None,
+            False,
+            False,
+            False,
+            False,
+            1.0,
+            width_loss_ratio,
+            "trim_no_free_y_interval",
+        )
+    new_h2 = float(t_box2[3]) - float(t_box2[1])
+    loss_ratio2 = (orig_h - new_h2) / orig_h
+    if loss_ratio2 > 0.40 + 1e-9:
+        return (
+            None,
+            False,
+            False,
+            False,
+            False,
+            loss_ratio2,
+            width_loss_ratio,
+            "trim_height_loss_exceeded",
+        )
+    return t_box2, t_top2, t_bot2, t_left, t_right, loss_ratio2, width_loss_ratio, None
+
+
 def _normalize_for_source_match(text: str, *, strip_trailing_hyphen: bool = False) -> str:
     """Normalize text with NFKC, soft/unicode-hyphen handling, line-break dehyphenation,
     and whitespace compaction for source-span ownership matching.
@@ -1103,17 +1235,22 @@ def _normalize_for_source_match(text: str, *, strip_trailing_hyphen: bool = Fals
     return compact
 
 
+def _normalized_source_forms(source_text: str) -> tuple[str, ...]:
+    """Return normalized compact source-text variants for span ownership checks."""
+    src_dehyphen = _normalize_for_source_match(source_text)
+    src_raw_norm = unicodedata.normalize("NFKC", source_text or "").replace("\u00ad", "")
+    src_raw_norm = src_raw_norm.replace("\u2010", "-").replace("\u2011", "-")
+    src_raw_compact = re.sub(r"\s+", "", src_raw_norm)
+    return tuple(s for s in (src_dehyphen, src_raw_compact) if s)
+
+
 def _span_belongs_to_source_text(
     span_norm_text: str,
     line_norm_text: str,
     source_text: str,
 ) -> bool:
     """Return True if a PDF text span inside a trimmed band belongs to `source_text`."""
-    src_dehyphen = _normalize_for_source_match(source_text)
-    src_raw_norm = unicodedata.normalize("NFKC", source_text or "").replace("\u00ad", "")
-    src_raw_norm = src_raw_norm.replace("\u2010", "-").replace("\u2011", "-")
-    src_raw_compact = re.sub(r"\s+", "", src_raw_norm)
-    src_forms = tuple(s for s in (src_dehyphen, src_raw_compact) if s)
+    src_forms = _normalized_source_forms(source_text)
     if not src_forms:
         return False
 
@@ -1136,7 +1273,102 @@ def _span_belongs_to_source_text(
     return False
 
 
-def _evaluate_phase2_trim_double_printing(
+def _span_matches_joint_group_member(
+    span_norm_text: str,
+    mid_x: float,
+    mid_y: float,
+    member_orig_bbox: Sequence[float],
+    member_source_text: str,
+) -> bool:
+    """Return True when span center is inside `member_orig_bbox` and normalized span text
+    (whitespace removed, length >= 2) is a substring of normalized `member_source_text`.
+    """
+    if len(member_orig_bbox) != 4:
+        return False
+    ox0, oy0, ox1, oy1 = (
+        float(member_orig_bbox[0]),
+        float(member_orig_bbox[1]),
+        float(member_orig_bbox[2]),
+        float(member_orig_bbox[3]),
+    )
+    if not (ox0 - 0.5 <= mid_x <= ox1 + 0.5 and oy0 - 0.5 <= mid_y <= oy1 + 0.5):
+        return False
+    src_forms = _normalized_source_forms(member_source_text)
+    if not src_forms:
+        return False
+    sp_compact = _normalize_for_source_match(span_norm_text, strip_trailing_hyphen=True)
+    sp_raw_compact = _normalize_for_source_match(span_norm_text, strip_trailing_hyphen=False)
+    sp_forms = tuple(dict.fromkeys(s for s in (sp_compact, sp_raw_compact) if len(s) >= 2))
+    if not sp_forms:
+        return False
+    return any(
+        sp_form in src_compact
+        for sp_form in sp_forms
+        for src_compact in src_forms
+    )
+
+
+def _is_joint_group_originated_span(
+    span_norm_text: str,
+    line_norm_text: str,
+    mid_x: float,
+    mid_y: float,
+    group_source_texts: Sequence[str],
+    group_orig_bboxes: Sequence[Sequence[float]] | None = None,
+) -> bool:
+    """Return True if a span belongs to a joint-rescue group member by standard matching
+    or by geometric member-orig_bbox containment combined with >=2-char substring matching.
+    """
+    if any(
+        _span_belongs_to_source_text(span_norm_text, line_norm_text, g_src)
+        for g_src in group_source_texts
+    ):
+        return True
+    if group_orig_bboxes and len(group_orig_bboxes) == len(group_source_texts):
+        return any(
+            _span_matches_joint_group_member(
+                span_norm_text,
+                mid_x,
+                mid_y,
+                g_bbox,
+                g_src,
+            )
+            for g_bbox, g_src in zip(group_orig_bboxes, group_source_texts)
+        )
+    return False
+
+
+def _build_rejected_span_diag(
+    sx0: float,
+    sy0: float,
+    sx1: float,
+    sy1: float,
+    inside_ratio: float,
+    overlapping_prot_entries: Sequence[_ProtectedBoxEntry],
+    trigger: str,
+) -> dict[str, Any]:
+    """Build non-textual diagnostic payload for a span that triggered double-printing rejection."""
+    covering_origins = sorted(
+        {
+            pe.origin
+            for pe in overlapping_prot_entries
+            if min(sx1, float(pe.bbox[2])) - max(sx0, float(pe.bbox[0])) > 0.0
+            and min(sy1, float(pe.bbox[3])) - max(sy0, float(pe.bbox[1])) > 0.0
+        }
+    )
+    return {
+        "span_bbox": [round(sx0, 2), round(sy0, 2), round(sx1, 2), round(sy1, 2)],
+        "inside_ratio": round(inside_ratio, 4),
+        "covering_origins": covering_origins,
+        "trigger": trigger,
+    }
+
+
+_MATH_GLYPH_REJECT_ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
+_JOINT_RESCUE_KEPT_OUTSIDE_MAX_WIDTH_PT: float = 8.0
+
+
+def _evaluate_phase2_trim_double_printing_with_diag(
     src_page: pymupdf.Page,
     source_text: str,
     orig_bbox: list[float],
@@ -1145,33 +1377,44 @@ def _evaluate_phase2_trim_double_printing(
     trimmed_bottom: bool,
     overlapping_prot_entries: list[_ProtectedBoxEntry],
     extra_covered_bboxes: list[list[float]] | None = None,
-) -> tuple[bool, list[tuple[float, float, float, float]]]:
-    """Evaluate double-printing risk in trimmed-off bands and collect whiteout rects.
+    group_source_texts: Sequence[str] | None = None,
+    group_orig_bboxes: Sequence[Sequence[float]] | None = None,
+    approved_fit_boxes: Sequence[Sequence[float]] | None = None,
+    kept_outside_spans_out: list[list[float]] | None = None,
+    trimmed_left: bool = False,
+    trimmed_right: bool = False,
+) -> tuple[bool, list[tuple[float, float, float, float]], dict[str, Any] | None]:
+    """Evaluate double-printing risk in trimmed-off bands, collecting whiteout rects and span diag.
 
-    Returns `(has_risk, whiteout_rects)`:
-    - Fail closed (`(True, [])`) on PyMuPDF text extraction errors.
+    Returns `(has_risk, whiteout_rects, rejected_span_diag)`:
+    - Fail closed (`(True, [], None)`) on PyMuPDF text extraction errors.
     - Spans wholly inside an active seam partner (`extra_covered_bboxes`) or a non-fallback
       protected box (`formula`/`figure`/`table`/`manual`) are kept without whiteout.
     - For own spans (and completely uncovered spans) in the trimmed-off band, compute the
       fraction of span area covered by `overlapping_prot_entries`:
       - If >50% of an own span's area lies inside protected boxes (cannot be erased safely),
-        return `(True, [])` to prevent double printing.
+        return `(True, [], diag)` to prevent double printing.
       - Otherwise, the exterior portion can be erased via `_subtract_protected_boxes(..., margin=0.25)`
         after redaction; append those whiteout rects and approve (`has_risk=False`).
     """
-    if not (trimmed_top or trimmed_bottom):
-        return False, []
+    if not (trimmed_top or trimmed_bottom or trimmed_left or trimmed_right):
+        return False, [], None
     wx0, wy0, wx1, wy1 = (
         float(orig_bbox[0]),
         float(orig_bbox[1]),
         float(orig_bbox[2]),
         float(orig_bbox[3]),
     )
-    ty0, ty1 = float(trimmed_bbox[1]), float(trimmed_bbox[3])
+    tx0, ty0, tx1, ty1 = (
+        float(trimmed_bbox[0]),
+        float(trimmed_bbox[1]),
+        float(trimmed_bbox[2]),
+        float(trimmed_bbox[3]),
+    )
     try:
         clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(orig_bbox))
     except Exception:
-        return True, []
+        return True, [], None
 
     all_prot_boxes = [list(pe.bbox) for pe in overlapping_prot_entries]
     whiteout_rects: list[tuple[float, float, float, float]] = []
@@ -1208,10 +1451,12 @@ def _evaluate_phase2_trim_double_printing(
                 " ".join(item[7] for item in spans_in_box if item[7]),
             ).strip()
 
-            for _sp, sx0, sy0, sx1, sy1, _mid_x, mid_y, norm_sp in spans_in_box:
+            for _sp, sx0, sy0, sx1, sy1, mid_x, mid_y, norm_sp in spans_in_box:
                 in_top_band = trimmed_top and mid_y <= ty0
                 in_bot_band = trimmed_bottom and mid_y >= ty1
-                if not (in_top_band or in_bot_band):
+                in_left_band = trimmed_left and (mid_x <= tx0 or sx0 < tx0 - 0.5)
+                in_right_band = trimmed_right and (mid_x >= tx1 or sx1 > tx1 + 0.5)
+                if not (in_top_band or in_bot_band or in_left_band or in_right_band):
                     continue
                 covering_extra = any(
                     (float(eb[0]) - 1.0 <= sx0 and sx1 <= float(eb[2]) + 1.0)
@@ -1249,9 +1494,32 @@ def _evaluate_phase2_trim_double_printing(
                 is_own_span = _span_belongs_to_source_text(
                     norm_sp, line_norm_text, source_text
                 )
-                if is_own_span:
+                is_group_span = is_own_span or (
+                    bool(group_source_texts)
+                    and _is_joint_group_originated_span(
+                        norm_sp,
+                        line_norm_text,
+                        mid_x,
+                        mid_y,
+                        group_source_texts or (),
+                        group_orig_bboxes=group_orig_bboxes,
+                    )
+                )
+                if is_group_span:
                     if inside_ratio > 0.50 + 1e-9:
-                        return True, []
+                        return (
+                            True,
+                            [],
+                            _build_rejected_span_diag(
+                                sx0,
+                                sy0,
+                                sx1,
+                                sy1,
+                                inside_ratio,
+                                overlapping_prot_entries,
+                                "inside_ratio_exceeded",
+                            ),
+                        )
                     whiteout_rects.extend(
                         _subtract_protected_boxes(
                             [sx0 - 0.5, sy0 - 0.5, sx1 + 0.5, sy1 + 0.5],
@@ -1259,6 +1527,61 @@ def _evaluate_phase2_trim_double_printing(
                             margin=0.25,
                         )
                     )
+                elif group_source_texts is not None:
+                    # Reject if an unrelated outside span in the trimmed band would be erased,
+                    # except math-glyph-like small spans (no >=2 consecutive ASCII letters, width <= 8pt)
+                    # that do not overlap any approved fit_bbox.
+                    if inside_area <= 1e-6:
+                        raw_sp_txt = str(_sp.get("text", ""))
+                        span_w = sx1 - sx0
+                        has_multi_alpha = bool(
+                            _MATH_GLYPH_REJECT_ALPHA_RE.search(raw_sp_txt)
+                            or _MATH_GLYPH_REJECT_ALPHA_RE.search(norm_sp)
+                        )
+                        if (
+                            not has_multi_alpha
+                            and span_w <= _JOINT_RESCUE_KEPT_OUTSIDE_MAX_WIDTH_PT + 1e-9
+                        ):
+                            if any(
+                                _bboxes_overlap([sx0, sy0, sx1, sy1], fb)
+                                for fb in (approved_fit_boxes or ())
+                            ):
+                                return (
+                                    True,
+                                    [],
+                                    _build_rejected_span_diag(
+                                        sx0,
+                                        sy0,
+                                        sx1,
+                                        sy1,
+                                        inside_ratio,
+                                        overlapping_prot_entries,
+                                        "kept_outside_span_fit_overlap",
+                                    ),
+                                )
+                            if kept_outside_spans_out is not None:
+                                kept_outside_spans_out.append(
+                                    [
+                                        round(sx0, 2),
+                                        round(sy0, 2),
+                                        round(sx1, 2),
+                                        round(sy1, 2),
+                                    ]
+                                )
+                        else:
+                            return (
+                                True,
+                                [],
+                                _build_rejected_span_diag(
+                                    sx0,
+                                    sy0,
+                                    sx1,
+                                    sy1,
+                                    inside_ratio,
+                                    overlapping_prot_entries,
+                                    "outside_span_whiteout",
+                                ),
+                            )
                 elif inside_area <= 1e-6:
                     whiteout_rects.extend(
                         _subtract_protected_boxes(
@@ -1267,7 +1590,35 @@ def _evaluate_phase2_trim_double_printing(
                             margin=0.25,
                         )
                     )
-    return False, whiteout_rects
+    return False, whiteout_rects, None
+
+
+def _evaluate_phase2_trim_double_printing(
+    src_page: pymupdf.Page,
+    source_text: str,
+    orig_bbox: list[float],
+    trimmed_bbox: list[float],
+    trimmed_top: bool,
+    trimmed_bottom: bool,
+    overlapping_prot_entries: list[_ProtectedBoxEntry],
+    extra_covered_bboxes: list[list[float]] | None = None,
+    group_source_texts: Sequence[str] | None = None,
+    group_orig_bboxes: Sequence[Sequence[float]] | None = None,
+) -> tuple[bool, list[tuple[float, float, float, float]]]:
+    """Evaluate double-printing risk in trimmed-off bands and collect whiteout rects."""
+    has_risk, whiteout_rects, _ = _evaluate_phase2_trim_double_printing_with_diag(
+        src_page=src_page,
+        source_text=source_text,
+        orig_bbox=orig_bbox,
+        trimmed_bbox=trimmed_bbox,
+        trimmed_top=trimmed_top,
+        trimmed_bottom=trimmed_bottom,
+        overlapping_prot_entries=overlapping_prot_entries,
+        extra_covered_bboxes=extra_covered_bboxes,
+        group_source_texts=group_source_texts,
+        group_orig_bboxes=group_orig_bboxes,
+    )
+    return has_risk, whiteout_rects
 
 
 def _phase2_trim_has_double_printing_risk(
@@ -1445,6 +1796,751 @@ def _trimmed_band_has_exposed_winner_spans(
                 if not covered_by_loser:
                     return True
     return False
+
+
+_LARGE_PARAGRAPH_MIN_WIDTH_PT: float = 150.0
+_LARGE_PARAGRAPH_MIN_HEIGHT_PT: float = 30.0
+_HEADING_MAX_EXPAND_DOWN_PT: float = 14.0
+_HEADING_RESCUE_MIN_FONT_PT: float = 7.5
+_LARGE_PARAGRAPH_RESCUE_MIN_FONT_FLOOR_PT: float = 7.0
+_LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS: tuple[float, ...] = (1.28, 1.25, 1.22)
+_JOINT_RESCUE_MIN_X_OVERLAP_RATIO: float = 0.70
+
+
+def _is_large_paragraph_bbox(bbox: Sequence[float]) -> bool:
+    """Return True when `bbox` qualifies as a body large paragraph (w > 150pt and h > 30pt)."""
+    return (
+        (float(bbox[2]) - float(bbox[0])) > _LARGE_PARAGRAPH_MIN_WIDTH_PT
+        and (float(bbox[3]) - float(bbox[1])) > _LARGE_PARAGRAPH_MIN_HEIGHT_PT
+    )
+
+
+def _find_band_source_spans(
+    src_page: pymupdf.Page,
+    band_bbox: Sequence[float],
+    exclude_bbox: Sequence[float] | None = None,
+) -> list[tuple[float, float, float, float]]:
+    """Return bounding boxes of non-whitespace spans inside `band_bbox` outside `exclude_bbox`.
+
+    Fails closed by raising or returning a sentinel span on extraction error via caller.
+    """
+    bx0, by0, bx1, by1 = (
+        float(band_bbox[0]),
+        float(band_bbox[1]),
+        float(band_bbox[2]),
+        float(band_bbox[3]),
+    )
+    found: list[tuple[float, float, float, float]] = []
+    clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(bx0, by0, bx1, by1))
+    ex0 = float(exclude_bbox[0]) if exclude_bbox is not None else None
+    ey0 = float(exclude_bbox[1]) if exclude_bbox is not None else None
+    ex1 = float(exclude_bbox[2]) if exclude_bbox is not None else None
+    ey1 = float(exclude_bbox[3]) if exclude_bbox is not None else None
+    for b_item in clip_dict.get("blocks", []):
+        if b_item.get("type", 0) != 0:
+            continue
+        for ln in b_item.get("lines", []):
+            for sp in ln.get("spans", []):
+                if not str(sp.get("text", "")).strip():
+                    continue
+                sb = sp.get("bbox")
+                if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                    continue
+                sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                if min(sx1, bx1) - max(sx0, bx0) <= 0.0 or min(sy1, by1) - max(sy0, by0) <= 0.0:
+                    continue
+                mid_x = (sx0 + sx1) * 0.5
+                mid_y = (sy0 + sy1) * 0.5
+                if (
+                    ex0 is not None
+                    and ey0 is not None
+                    and ex1 is not None
+                    and ey1 is not None
+                    and (ex0 - 0.5 <= mid_x <= ex1 + 0.5)
+                    and (ey0 - 0.5 <= mid_y <= ey1 + 0.5)
+                ):
+                    continue
+                found.append((sx0, sy0, sx1, sy1))
+    return found
+
+
+def _band_has_source_spans(
+    src_page: pymupdf.Page,
+    band_bbox: Sequence[float],
+    exclude_bbox: Sequence[float] | None = None,
+) -> bool:
+    """Return True if any non-whitespace source span sits inside `band_bbox` outside `exclude_bbox`."""
+    try:
+        return bool(_find_band_source_spans(src_page, band_bbox, exclude_bbox=exclude_bbox))
+    except Exception:
+        return True
+
+
+def _resolve_column_right_edge(
+    blk: Block,
+    page_blocks: Sequence[Block],
+    page_w: float,
+) -> float:
+    """Deterministically resolve the column right edge limit for `blk` independent of block order."""
+    x0, x1 = float(blk.bbox[0]), float(blk.bbox[2])
+    if page_w <= 0.0:
+        return x1
+    mid_x = page_w * 0.5
+    narrow_left = [
+        b
+        for b in page_blocks
+        if b.kind in (BlockKind.PARAGRAPH, BlockKind.HEADING)
+        and float(b.bbox[2]) <= mid_x + 15.0
+        and (float(b.bbox[2]) - float(b.bbox[0])) < page_w * 0.48
+    ]
+    narrow_right = [
+        b
+        for b in page_blocks
+        if b.kind in (BlockKind.PARAGRAPH, BlockKind.HEADING)
+        and float(b.bbox[0]) >= mid_x - 15.0
+        and (float(b.bbox[2]) - float(b.bbox[0])) < page_w * 0.48
+    ]
+    is_two_col = len(narrow_left) >= 1 and len(narrow_right) >= 1
+
+    in_left_col = blk.column_index == 1 or (
+        is_two_col
+        and blk.column_index == 0
+        and x1 <= mid_x + 15.0
+        and (x1 - x0) < page_w * 0.48
+    )
+    in_right_col = blk.column_index == 2 or (
+        is_two_col
+        and blk.column_index == 0
+        and x0 >= mid_x - 15.0
+        and (x1 - x0) < page_w * 0.48
+    )
+
+    if in_left_col:
+        right_min_x0 = min((float(b.bbox[0]) for b in narrow_right), default=mid_x + 10.0)
+        gutter_limit = min(mid_x - 4.0, right_min_x0 - 4.0)
+        same_col_x1 = max((float(b.bbox[2]) for b in narrow_left if b.id != blk.id), default=0.0)
+        col_right = max(x1, gutter_limit, min(same_col_x1, right_min_x0 - 4.0))
+        return round(min(col_right, page_w - 10.0), 2)
+
+    if in_right_col:
+        left_min_x0 = min((float(b.bbox[0]) for b in narrow_left), default=36.0)
+        same_col_x1 = max((float(b.bbox[2]) for b in narrow_right if b.id != blk.id), default=0.0)
+        sym_right = page_w - max(12.0, min(left_min_x0, 72.0))
+        col_right = max(x1, same_col_x1, sym_right)
+        return round(min(col_right, page_w - 10.0), 2)
+
+    other_x1 = max(
+        (
+            float(b.bbox[2])
+            for b in page_blocks
+            if b.id != blk.id and float(b.bbox[2]) <= page_w - 5.0
+        ),
+        default=0.0,
+    )
+    sym_right = page_w - max(12.0, min(x0, 72.0))
+    return round(min(max(x1, other_x1, sym_right), page_w - 10.0), 2)
+
+
+def _collect_page_original_obstacles(
+    blk_id: str,
+    page_blocks: Sequence[Block],
+    page_manual: Sequence[ProtectionRegion],
+) -> list[list[float]]:
+    """Collect original bboxes of all other blocks and active protection regions on the page."""
+    obstacles: list[list[float]] = [
+        list(b.bbox) for b in page_blocks if b.id != blk_id
+    ]
+    for reg in page_manual:
+        if reg.mode in (
+            ProtectionMode.DO_NOT_TRANSLATE,
+            ProtectionMode.PROTECT_AS_FORMULA,
+            ProtectionMode.PROTECT_AS_FIGURE,
+        ):
+            obstacles.append(list(reg.bbox))
+    return obstacles
+
+
+def _compute_safe_right_expanded_bbox(
+    blk: Block,
+    page_blocks: Sequence[Block],
+    page_manual: Sequence[ProtectionRegion],
+    src_page: pymupdf.Page,
+) -> list[float] | None:
+    """Expand `blk.bbox` rightward up to the column edge without overlapping obstacles or PDF spans."""
+    x0, y0, x1, y1 = (
+        float(blk.bbox[0]),
+        float(blk.bbox[1]),
+        float(blk.bbox[2]),
+        float(blk.bbox[3]),
+    )
+    col_right = _resolve_column_right_edge(blk, page_blocks, float(src_page.rect.width))
+    if col_right <= x1 + 1.0:
+        return None
+    for ob in _collect_page_original_obstacles(blk.id, page_blocks, page_manual):
+        ox0, oy0, ox1, oy1 = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])
+        if min(y1, oy1) - max(y0, oy0) <= 0.0:
+            continue
+        if ox0 < x1 - 1.0 and ox1 > x1 - 1.0:
+            return None
+        if ox0 >= x1 - 1.0:
+            col_right = min(col_right, ox0 - 1.0)
+    if col_right <= x1 + 1.0:
+        return None
+    try:
+        band_spans = _find_band_source_spans(
+            src_page,
+            [x1, y0, col_right, y1],
+            exclude_bbox=blk.bbox,
+        )
+    except Exception:
+        return None
+    if band_spans:
+        min_span_x0 = min(sp[0] for sp in band_spans)
+        col_right = min(col_right, min_span_x0 - 1.0)
+        if col_right <= x1 + 1.0:
+            return None
+        if _band_has_source_spans(src_page, [x1, y0, col_right, y1], exclude_bbox=blk.bbox):
+            return None
+    return [round(x0, 2), round(y0, 2), round(col_right, 2), round(y1, 2)]
+
+
+def _compute_safe_downward_expanded_bbox(
+    blk_orig_bbox: Sequence[float],
+    cand_x1: float,
+    blk_id: str,
+    page_blocks: Sequence[Block],
+    page_manual: Sequence[ProtectionRegion],
+    src_page: pymupdf.Page,
+) -> list[float] | None:
+    """Expand `blk_orig_bbox` downward by up to `min(height, 14pt)` when obstacle- and span-free."""
+    x0, y0, _, y1 = (
+        float(blk_orig_bbox[0]),
+        float(blk_orig_bbox[1]),
+        float(blk_orig_bbox[2]),
+        float(blk_orig_bbox[3]),
+    )
+    orig_h = y1 - y0
+    if orig_h <= 0.0:
+        return None
+    max_dy = min(orig_h, _HEADING_MAX_EXPAND_DOWN_PT)
+    page_h = float(src_page.rect.height)
+    max_page_y1 = page_h - 6.0 if page_h > 12.0 else page_h
+    cand_y1 = min(max_page_y1, y1 + max_dy)
+    if cand_y1 <= y1 + 0.5:
+        return None
+    for ob in _collect_page_original_obstacles(blk_id, page_blocks, page_manual):
+        ox0, oy0, ox1, oy1 = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])
+        if min(cand_x1, ox1) - max(x0, ox0) <= 0.0:
+            continue
+        if oy0 < y1 - 1.0 and oy1 > y1 - 1.0:
+            return None
+        if oy0 >= y1 - 1.0:
+            cand_y1 = min(cand_y1, oy0 - 1.0)
+    if cand_y1 <= y1 + 0.5:
+        return None
+    if _band_has_source_spans(src_page, [x0, y1, cand_x1, cand_y1], exclude_bbox=blk_orig_bbox):
+        return None
+    return [round(x0, 2), round(y0, 2), round(cand_x1, 2), round(cand_y1, 2)]
+
+
+def _compute_clamped_redaction_rect(
+    fit_bbox: Sequence[float],
+    prot_boxes: Sequence[Sequence[float]],
+) -> list[float] | None:
+    """Clamp `fit_bbox` away from adjacent `prot_boxes` so MuPDF redactions never clip protected glyphs."""
+    rx0, ry0, rx1, ry1 = (
+        float(fit_bbox[0]),
+        float(fit_bbox[1]),
+        float(fit_bbox[2]),
+        float(fit_bbox[3]),
+    )
+    for pb in prot_boxes:
+        px0, py0, px1, py1 = float(pb[0]), float(pb[1]), float(pb[2]), float(pb[3])
+        if min(rx1, px1) - max(rx0, px0) > 0:
+            if py0 >= ry0 and py0 <= ry1 + 1.2 and py0 > (ry0 + ry1) / 2.0:
+                ry1 = min(ry1, py0 - 1.0)
+            elif py1 <= ry1 and py1 >= ry0 - 1.2 and py1 < (ry0 + ry1) / 2.0:
+                ry0 = max(ry0, py1 + 1.0)
+        if min(ry1, py1) - max(ry0, py0) > 0:
+            if px0 >= rx0 and px0 <= rx1 + 1.2 and px0 > (rx0 + rx1) / 2.0:
+                rx1 = min(rx1, px0 - 1.0)
+            elif px1 <= rx1 and px1 >= rx0 - 1.2 and px1 < (rx0 + rx1) / 2.0:
+                rx0 = max(rx0, px1 + 1.0)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    return [rx0, ry0, rx1, ry1]
+
+
+def _verify_joint_rescue_span_coverage(
+    src_page: pymupdf.Page,
+    group_orig_bboxes: Sequence[Sequence[float]],
+    group_source_texts: Sequence[str],
+    group_eval_protected_entries: Sequence[_ProtectedBoxEntry],
+    group_items: Sequence[_ProvisionalTypesetItem],
+) -> bool:
+    """Verify geometrically that every group-originated span inside the group's original bboxes
+    is covered by the group's redaction rects or whiteout rects before any drawing occurs.
+    """
+    if not group_orig_bboxes or not group_items:
+        return False
+    prot_boxes = [pe.bbox for pe in group_eval_protected_entries]
+    eraser_rects: list[list[float]] = []
+    for item in group_items:
+        clamped = _compute_clamped_redaction_rect(item.fit_bbox, prot_boxes)
+        if clamped is not None:
+            eraser_rects.append(clamped)
+        for mspan in item.active_math_spans:
+            if mspan.orig_overbar_bbox and len(mspan.orig_overbar_bbox) == 4:
+                ox0, oy0, ox1, oy1 = (
+                    float(mspan.orig_overbar_bbox[0]),
+                    float(mspan.orig_overbar_bbox[1]),
+                    float(mspan.orig_overbar_bbox[2]),
+                    float(mspan.orig_overbar_bbox[3]),
+                )
+                for wx0, wy0, wx1, wy1 in _subtract_protected_boxes(
+                    [ox0 - 0.5, oy0 - 1.0, ox1 + 0.5, oy1 + 1.0],
+                    prot_boxes,
+                    margin=0.25,
+                ):
+                    eraser_rects.append([wx0, wy0, wx1, wy1])
+        for wr in item.trim_whiteout_rects:
+            for wx0, wy0, wx1, wy1 in _subtract_protected_boxes(
+                [float(wr[0]), float(wr[1]), float(wr[2]), float(wr[3])],
+                prot_boxes,
+                margin=0.25,
+            ):
+                eraser_rects.append([wx0, wy0, wx1, wy1])
+
+    if not eraser_rects:
+        return False
+
+    group_union = _union_bboxes(group_orig_bboxes)
+    try:
+        clip_dict = src_page.get_text("dict", clip=pymupdf.Rect(group_union))
+    except Exception:
+        return False
+
+    for b_item in clip_dict.get("blocks", []):
+        if b_item.get("type", 0) != 0:
+            continue
+        for ln in b_item.get("lines", []):
+            spans_in_group: list[tuple[float, float, float, float, float, float, str]] = []
+            for sp in ln.get("spans", []):
+                raw_txt = str(sp.get("text", ""))
+                if not raw_txt.strip():
+                    continue
+                sb = sp.get("bbox")
+                if not (isinstance(sb, (list, tuple)) and len(sb) == 4):
+                    continue
+                sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                mid_x = (sx0 + sx1) * 0.5
+                mid_y = (sy0 + sy1) * 0.5
+                inside_any_orig = any(
+                    float(ob[0]) - 0.5 <= mid_x <= float(ob[2]) + 0.5
+                    and float(ob[1]) - 0.5 <= mid_y <= float(ob[3]) + 0.5
+                    for ob in group_orig_bboxes
+                )
+                if not inside_any_orig:
+                    continue
+                norm_sp = _normalize_extracted_span_text(
+                    raw_txt, str(sp.get("font", ""))
+                ).strip()
+                spans_in_group.append((sx0, sy0, sx1, sy1, mid_x, mid_y, norm_sp))
+
+            if not spans_in_group:
+                continue
+            line_norm_text = re.sub(
+                r"\s+",
+                " ",
+                " ".join(item[6] for item in spans_in_group if item[6]),
+            ).strip()
+
+            for sx0, sy0, sx1, sy1, mid_x, mid_y, norm_sp in spans_in_group:
+                covering_non_fb = any(
+                    pe.origin != "fallback_text"
+                    and (float(pe.bbox[0]) - 1.0 <= sx0 and sx1 <= float(pe.bbox[2]) + 1.0)
+                    and (float(pe.bbox[1]) - 1.0 <= mid_y <= float(pe.bbox[3]) + 1.0)
+                    for pe in group_eval_protected_entries
+                )
+                if covering_non_fb:
+                    continue
+                is_group_span = _is_joint_group_originated_span(
+                    norm_sp,
+                    line_norm_text,
+                    mid_x,
+                    mid_y,
+                    group_source_texts,
+                    group_orig_bboxes=group_orig_bboxes,
+                )
+                if not is_group_span:
+                    continue
+                span_area = max(0.0, sx1 - sx0) * max(0.0, sy1 - sy0)
+                if span_area <= 0.01:
+                    continue
+                uncovered = _subtract_protected_boxes(
+                    [sx0, sy0, sx1, sy1],
+                    eraser_rects,
+                    margin=0.0,
+                )
+                uncovered_area = sum(
+                    max(0.0, rx1 - rx0) * max(0.0, ry1 - ry0)
+                    for rx0, ry0, rx1, ry1 in uncovered
+                )
+                if uncovered_area / span_area > 0.05 + 1e-9:
+                    return False
+    return True
+
+
+def _bboxes_overlap(b1: Sequence[float], b2: Sequence[float]) -> bool:
+    """Return True when two `[x0, y0, x1, y1]` boxes have positive intersection area."""
+    return (
+        min(float(b1[2]), float(b2[2])) - max(float(b1[0]), float(b2[0])) > 0.0
+        and min(float(b1[3]), float(b2[3])) - max(float(b1[1]), float(b2[1])) > 0.0
+    )
+
+
+def _joint_blocks_overlap_connected(ba: Block, bb: Block) -> bool:
+    """Return True when two blocks share >=70% x-overlap of narrower width and positive y-overlap."""
+    wa = float(ba.bbox[2]) - float(ba.bbox[0])
+    wb = float(bb.bbox[2]) - float(bb.bbox[0])
+    min_w = min(wa, wb)
+    if min_w <= 0.0:
+        return False
+    x_ov = min(float(ba.bbox[2]), float(bb.bbox[2])) - max(
+        float(ba.bbox[0]), float(bb.bbox[0])
+    )
+    y_ov = min(float(ba.bbox[3]), float(bb.bbox[3])) - max(
+        float(ba.bbox[1]), float(bb.bbox[1])
+    )
+    return (
+        x_ov >= _JOINT_RESCUE_MIN_X_OVERLAP_RATIO * min_w - 1e-6
+        and y_ov > 0.0
+    )
+
+
+def _connected_components_by_joint_overlap(
+    node_ids: Sequence[str],
+    blocks_by_id: Mapping[str, Block],
+    *,
+    pre_merged_ids: Sequence[str] = (),
+) -> list[list[str]]:
+    """Group deterministically ordered `node_ids` into connected components via joint overlap."""
+    n = len(node_ids)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    idx_by_id = {nid: i for i, nid in enumerate(node_ids)}
+    if len(pre_merged_ids) >= 2:
+        anchor_idx = idx_by_id[pre_merged_ids[0]]
+        for pid in pre_merged_ids[1:]:
+            _union(anchor_idx, idx_by_id[pid])
+
+    for ia in range(n):
+        ba = blocks_by_id[node_ids[ia]]
+        for ib in range(ia + 1, n):
+            bb = blocks_by_id[node_ids[ib]]
+            if _joint_blocks_overlap_connected(ba, bb):
+                _union(ia, ib)
+
+    comps: dict[int, list[str]] = {}
+    for idx, nid in enumerate(node_ids):
+        comps.setdefault(_find(idx), []).append(nid)
+    return list(comps.values())
+
+
+def _bbox_matches_any_with_tolerance(
+    box: Sequence[float],
+    candidates: Sequence[Sequence[float]],
+    *,
+    tol_pt: float = 1.0,
+) -> bool:
+    """Return True if every coordinate of `box` matches any candidate within `tol_pt`."""
+    if len(box) != 4:
+        return False
+    bx0, by0, bx1, by1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    for cand in candidates:
+        if len(cand) != 4:
+            continue
+        if (
+            abs(bx0 - float(cand[0])) <= tol_pt + 1e-9
+            and abs(by0 - float(cand[1])) <= tol_pt + 1e-9
+            and abs(bx1 - float(cand[2])) <= tol_pt + 1e-9
+            and abs(by1 - float(cand[3])) <= tol_pt + 1e-9
+        ):
+            return True
+    return False
+
+
+def _filter_precheck0_obstacles_outside_group(
+    precheck0_boxes: Sequence[Sequence[float]],
+    group_orig_bboxes: Sequence[Sequence[float]],
+    *,
+    tol_pt: float = 1.0,
+) -> list[list[float]]:
+    """Drop `precheck0_boxes` matching any group member's `orig_bbox` within `tol_pt`."""
+    return [
+        [float(v) for v in lb]
+        for lb in precheck0_boxes
+        if not _bbox_matches_any_with_tolerance(lb, group_orig_bboxes, tol_pt=tol_pt)
+    ]
+
+
+def _evaluate_joint_rescue_group(
+    *,
+    src_page: pymupdf.Page,
+    joint_gid: str,
+    grp_ids: Sequence[str],
+    grp_items_orig: Sequence[_ProvisionalTypesetItem],
+    grp_eval_prot_entries: Sequence[_ProtectedBoxEntry],
+    external_approved_fit_boxes: Sequence[Sequence[float]],
+    try_refit_fn: Callable[
+        [_ProvisionalTypesetItem, list[float], float, float, Sequence[Block]],
+        tuple[tuple[float, list[str], float, float | None, float] | None, float, bool],
+    ],
+    reconcile_rescue_details_fn: Callable[
+        [_ProvisionalTypesetItem, list[float], float],
+        tuple[dict[str, Any] | None, dict[str, Any] | None],
+    ],
+) -> tuple[list[_ProvisionalTypesetItem] | None, str | None, dict[str, Any] | None]:
+    """Evaluate all Track C gates for a candidate sibling group without mutating blocks/issues.
+
+    Returns `(approved_items_or_None, rejection_reason_or_None, rejected_span_or_None)`.
+    """
+    grp_blocks = [it.blk for it in grp_items_orig]
+    grp_source_texts = [
+        it.source_text_for_checks or it.blk.source_text for it in grp_items_orig
+    ]
+    grp_orig_bboxes = [list(it.orig_bbox) for it in grp_items_orig]
+    grp_eval_prot_boxes = [list(pe.bbox) for pe in grp_eval_prot_entries]
+    external_fit_boxes_list = [list(eb) for eb in external_approved_fit_boxes]
+
+    # Check overbar overlap against group_eval_prot_boxes
+    for it in grp_items_orig:
+        for ms in it.active_math_spans:
+            if ms.orig_overbar_bbox and len(ms.orig_overbar_bbox) == 4:
+                ob_box = [float(v) for v in ms.orig_overbar_bbox]
+                if any(
+                    bbox_iou(ob_box, pb) > 0.02
+                    or bbox_intersection_ratio(pb, ob_box) > 0.05
+                    or bbox_intersection_ratio(ob_box, pb) > 0.05
+                    for pb in grp_eval_prot_boxes
+                ):
+                    return None, "overbar_protected_overlap", None
+
+    # Compute consecutive seam boundaries for overlapping consecutive members
+    seam_obs_by_id: dict[str, list[list[float]]] = {bid: [] for bid in grp_ids}
+    for idx_g in range(len(grp_blocks) - 1):
+        b_cur = grp_blocks[idx_g]
+        b_nxt = grp_blocks[idx_g + 1]
+        x_ov = min(float(b_cur.bbox[2]), float(b_nxt.bbox[2])) - max(
+            float(b_cur.bbox[0]), float(b_nxt.bbox[0])
+        )
+        ov_y0 = max(float(b_cur.bbox[1]), float(b_nxt.bbox[1]))
+        ov_y1 = min(float(b_cur.bbox[3]), float(b_nxt.bbox[3]))
+        if x_ov > 0.0 and ov_y1 > ov_y0:
+            seam_y = round((ov_y0 + ov_y1) * 0.5, 2)
+            cx0, cx1 = float(b_cur.bbox[0]), float(b_cur.bbox[2])
+            cy1 = float(b_cur.bbox[3])
+            seam_obs_by_id[b_cur.id].append(
+                [cx0, seam_y + 1.0, cx1, max(cy1, seam_y + 2.0)]
+            )
+            nx0, ny0, nx1 = (
+                float(b_nxt.bbox[0]),
+                float(b_nxt.bbox[1]),
+                float(b_nxt.bbox[2]),
+            )
+            seam_obs_by_id[b_nxt.id].append(
+                [nx0, min(ny0, seam_y - 2.0), nx1, seam_y - 1.0]
+            )
+
+    filtered_precheck0_by_id: dict[str, list[list[float]]] = {
+        it.blk.id: _filter_precheck0_obstacles_outside_group(
+            it.precheck0_obstacle_boxes,
+            grp_orig_bboxes,
+            tol_pt=1.0,
+        )
+        for it in grp_items_orig
+    }
+
+    # First pass: trim all members (y-trim, falling back to x-trim) and verify non-overlap
+    trimmed_by_id: dict[str, tuple[list[float], bool, bool, bool, bool, float, float]] = {}
+    for it in grp_items_orig:
+        obstacles = (
+            list(grp_eval_prot_boxes)
+            + list(filtered_precheck0_by_id[it.blk.id])
+            + external_fit_boxes_list
+            + seam_obs_by_id[it.blk.id]
+        )
+        t_box, t_top, t_bot, t_left, t_right, loss_ratio, width_loss_ratio, trim_fail = (
+            _trim_joint_rescue_bbox(
+                it.orig_bbox,
+                obstacles,
+                margin=1.0,
+            )
+        )
+        if trim_fail is not None or t_box is None:
+            return None, trim_fail or "trim_no_free_y_interval", None
+        trimmed_by_id[it.blk.id] = (
+            t_box,
+            t_top,
+            t_bot,
+            t_left,
+            t_right,
+            loss_ratio,
+            width_loss_ratio,
+        )
+
+    # Approval condition #9 & Mandatory 1: no two fit_bboxes within the group
+    # or against external approved items may overlap
+    grp_fit_boxes = [trimmed_by_id[bid][0] for bid in grp_ids]
+    for ia in range(len(grp_fit_boxes)):
+        for ib in range(ia + 1, len(grp_fit_boxes)):
+            if _bboxes_overlap(grp_fit_boxes[ia], grp_fit_boxes[ib]):
+                return None, "internal_fit_overlap", None
+
+    if any(
+        _bboxes_overlap(gf, eb)
+        for gf in grp_fit_boxes
+        for eb in external_fit_boxes_list
+    ):
+        return None, "external_approved_overlap", None
+
+    # Second pass: double-printing check (with sibling fit_bboxes as extra coverage) + refit
+    approved_fit_boxes = list(grp_fit_boxes) + list(external_fit_boxes_list)
+    candidate_grp_items: list[_ProvisionalTypesetItem] = []
+    for it in grp_items_orig:
+        t_box, t_top, t_bot, t_left, t_right, loss_ratio, width_loss_ratio = trimmed_by_id[
+            it.blk.id
+        ]
+        extra_cov = [
+            trimmed_by_id[oid][0] for oid in grp_ids if oid != it.blk.id
+        ]
+        orig_ov_entries = [
+            pe
+            for pe in grp_eval_prot_entries
+            if min(float(it.orig_bbox[2]), float(pe.bbox[2]))
+            - max(float(it.orig_bbox[0]), float(pe.bbox[0]))
+            > 0.0
+            and min(float(it.orig_bbox[3]), float(pe.bbox[3]))
+            - max(float(it.orig_bbox[1]), float(pe.bbox[1]))
+            > 0.0
+        ] + [
+            _ProtectedBoxEntry(bbox=lb, origin="fallback_text")
+            for lb in filtered_precheck0_by_id[it.blk.id]
+        ]
+        kept_outside_spans: list[list[float]] = []
+        has_dbl, t_whiteouts, dbl_diag = _evaluate_phase2_trim_double_printing_with_diag(
+            src_page=src_page,
+            source_text=it.source_text_for_checks or it.blk.source_text,
+            orig_bbox=it.orig_bbox,
+            trimmed_bbox=t_box,
+            trimmed_top=t_top,
+            trimmed_bottom=t_bot,
+            overlapping_prot_entries=orig_ov_entries,
+            extra_covered_bboxes=extra_cov,
+            group_source_texts=grp_source_texts,
+            group_orig_bboxes=grp_orig_bboxes,
+            approved_fit_boxes=approved_fit_boxes,
+            kept_outside_spans_out=kept_outside_spans,
+            trimmed_left=t_left,
+            trimmed_right=t_right,
+        )
+        if has_dbl:
+            rej_span = (
+                {"block_id": it.blk.id, **dbl_diag}
+                if dbl_diag is not None
+                else None
+            )
+            return None, "double_printing_risk", rej_span
+        n_fb_em = 1.20 if (it.blk.split_role == "bottom" or t_top) else 0.95
+        n_vs_em = 0.15 if (it.blk.split_role == "top" or t_bot) else 0.45
+        refit_res, _, _ = try_refit_fn(
+            it,
+            t_box,
+            n_fb_em,
+            n_vs_em,
+            [it.blk],
+        )
+        if refit_res is None:
+            return None, "refit_failed", None
+        n_sz, n_lines, n_lhf, n_relaxed_pt, _ = refit_res
+        j_details: dict[str, Any] = {
+            "orig_bbox": list(it.orig_bbox),
+            "trimmed_bbox": list(t_box),
+            "height_loss_ratio": round(loss_ratio, 4),
+            "joint_rescue": True,
+            "joint_group_block_ids": list(grp_ids),
+        }
+        if t_left or t_right:
+            j_details["x_trimmed"] = True
+            j_details["width_loss_ratio"] = round(width_loss_ratio, 4)
+        if kept_outside_spans:
+            j_details["joint_rescue_kept_outside_spans"] = [
+                list(kb) for kb in kept_outside_spans
+            ]
+        if n_lhf != 1.32 or n_relaxed_pt is not None:
+            j_details["line_height_factor"] = n_lhf
+        if n_relaxed_pt is not None:
+            j_details["relaxed_min_font_pt"] = n_relaxed_pt
+
+        upd_h_details, upd_p_details = reconcile_rescue_details_fn(
+            it, t_box, n_sz
+        )
+        candidate_grp_items.append(
+            _ProvisionalTypesetItem(
+                blk=it.blk,
+                fitted_size=n_sz,
+                wrapped_lines=n_lines,
+                active_math_spans=it.active_math_spans,
+                fit_bbox=t_box,
+                first_baseline_em=n_fb_em,
+                vertical_slack_em=n_vs_em,
+                trimmed_top=t_top,
+                trimmed_bot=t_bot,
+                orig_bbox=it.orig_bbox,
+                render_ready_text=it.render_ready_text,
+                fit_initial_font=it.fit_initial_font,
+                phase1_fitted_size=it.phase1_fitted_size,
+                effective_min_font=it.effective_min_font,
+                source_ref_font_size=it.source_ref_font_size,
+                precheck0_obstacle_boxes=it.precheck0_obstacle_boxes,
+                was_protected_trimmed=bool(t_top or t_bot or t_left or t_right),
+                protected_overlap_details=j_details,
+                trim_whiteout_rects=t_whiteouts,
+                source_text_for_checks=it.source_text_for_checks,
+                line_height_factor=n_lhf,
+                heading_rescue_details=upd_h_details,
+                paragraph_expand_details=upd_p_details,
+                dropped_ctrl_records=list(it.dropped_ctrl_records),
+                joint_group_id=joint_gid,
+            )
+        )
+
+    if len(candidate_grp_items) != len(grp_ids):
+        return None, "refit_failed", None
+
+    # Approval condition #10: geometric verification that every group-originated
+    # span within the group's original bboxes is covered by redactions or whiteouts.
+    if not _verify_joint_rescue_span_coverage(
+        src_page=src_page,
+        group_orig_bboxes=[list(b.bbox) for b in grp_blocks],
+        group_source_texts=grp_source_texts,
+        group_eval_protected_entries=grp_eval_prot_entries,
+        group_items=candidate_grp_items,
+    ):
+        return None, "span_coverage_insufficient", None
+
+    return candidate_grp_items, None, None
 
 
 def _build_math_span_boundary_regex(cand: str) -> re.Pattern[str]:
@@ -6425,6 +7521,17 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     if b.status in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED)
                     and b.effective_translation
                 ]
+                pre_typeset_state_by_id: dict[
+                    str, tuple[BlockStatus, str, list[str], float | None]
+                ] = {
+                    b.id: (
+                        b.status,
+                        b.translation_provenance,
+                        list(b.warnings),
+                        b.fitted_font_size_pt,
+                    )
+                    for b in candidate_trans_blocks
+                }
                 colliding_block_ids: dict[str, set[str]] = {}
                 sibling_colliding_ids: dict[str, set[str]] = {}
                 merge_candidate_ids: dict[str, set[str]] = {}
@@ -6459,6 +7566,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 merge_candidate_ids.setdefault(b2.id, set()).add(b1.id)
 
                 both_fallback_ids: set[str] = set(sibling_colliding_ids.keys())
+                precheck0_sibling_fallback_info: dict[str, str] = {}
                 for b_sib in candidate_trans_blocks:
                     if b_sib.id not in both_fallback_ids:
                         continue
@@ -6469,9 +7577,11 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     b_sib.translation_provenance = "fallback_original"
                     if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in b_sib.warnings:
                         b_sib.warnings.append("TRANSLATED_BLOCK_OVERLAP_FALLBACK")
+                    sib_iss_id = f"iss-{uuid.uuid4().hex[:10]}"
+                    precheck0_sibling_fallback_info[b_sib.id] = sib_iss_id
                     issues.append(
                         ValidationIssue(
-                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                            id=sib_iss_id,
                             job_id=job_id,
                             document_id=document.id,
                             page_index=p_idx,
@@ -7164,8 +8274,10 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     )
 
                 kept_overlap_ids: set[str] = set()
+                one_sided_loser_ids: set[str] = set()
                 loser_bboxes_by_winner: dict[str, list[list[float]]] = {}
                 loser_ids_by_winner: dict[str, list[str]] = {}
+                winners_by_loser: dict[str, set[str]] = {}
                 for b_col in sorted(
                     (
                         b
@@ -7184,6 +8296,8 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     if not kept_peers:
                         kept_overlap_ids.add(b_col.id)
                         continue
+                    one_sided_loser_ids.add(b_col.id)
+                    winners_by_loser[b_col.id] = set(kept_peers)
                     b_col.status = BlockStatus.FALLBACK_ORIGINAL
                     b_col.translation_provenance = "fallback_original"
                     if "TRANSLATED_BLOCK_OVERLAP_FALLBACK" not in b_col.warnings:
@@ -7211,6 +8325,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         loser_ids_by_winner.setdefault(pid, []).append(b_col.id)
 
                 render_bbox_by_id: dict[str, tuple[list[float], bool, bool]] = {}
+                precheck0_winner_fallback_info: dict[str, str] = {}
                 for winner_id, loser_boxes in loser_bboxes_by_winner.items():
                     w_blk = block_by_id_page[winner_id]
                     trimmed_bbox, trimmed_top, trimmed_bot = _trim_bbox_avoiding_y_overlap(
@@ -7247,9 +8362,11 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         fb_details: dict = {"colliding_block_ids": loser_peers}
                         if exposed_in_band and trimmed_bbox is not None:
                             fb_details["trimmed_bbox"] = trimmed_bbox
+                        w_iss_id = f"iss-{uuid.uuid4().hex[:10]}"
+                        precheck0_winner_fallback_info[w_blk.id] = w_iss_id
                         issues.append(
                             ValidationIssue(
-                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                id=w_iss_id,
                                 job_id=job_id,
                                 document_id=document.id,
                                 page_index=p_idx,
@@ -7276,6 +8393,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     _ProtectedBoxEntry(
                         bbox=b.bbox,
                         origin=_classify_block_protected_origin(b),
+                        source_block_id=b.id,
                     )
                     for b in page_blocks
                     if b.status in (BlockStatus.PROTECTED_SKIP, BlockStatus.FALLBACK_ORIGINAL)
@@ -7296,17 +8414,22 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     code: str,
                     message: str,
                     details: dict | None = None,
-                ) -> None:
+                ) -> str:
                     blk_obj.status = BlockStatus.FALLBACK_ORIGINAL
                     blk_obj.translation_provenance = "fallback_original"
                     if code not in blk_obj.warnings:
                         blk_obj.warnings.append(code)
                     protected_entries.append(
-                        _ProtectedBoxEntry(bbox=blk_obj.bbox, origin="fallback_text")
+                        _ProtectedBoxEntry(
+                            bbox=blk_obj.bbox,
+                            origin="fallback_text",
+                            source_block_id=blk_obj.id,
+                        )
                     )
+                    iss_id = f"iss-{uuid.uuid4().hex[:10]}"
                     issues.append(
                         ValidationIssue(
-                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                            id=iss_id,
                             job_id=job_id,
                             document_id=document.id,
                             page_index=p_idx,
@@ -7319,9 +8442,14 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             fallback_applied=True,
                         )
                     )
+                    return iss_id
 
                 # Phase 1: Intrinsic per-block checks (order-independent) before spatial convergence
                 provisional_items: list[_ProvisionalTypesetItem] = []
+                phase1_overflow_fallback_ids: set[str] = set()
+                phase1_overlap_winner_fallback_info: dict[str, str] = {}
+                intrinsic_error_fallback_ids: set[str] = set()
+                pre_phase2_state_by_id: dict[str, tuple[BlockStatus, str, list[str], float | None]] = {}
                 for blk in page_blocks:
                     if blk.status not in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED):
                         continue
@@ -7392,6 +8520,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
 
                     if intrinsic_err is not None:
                         err_code, err_msg, err_details = intrinsic_err
+                        intrinsic_error_fallback_ids.add(blk.id)
                         _record_fallback(blk, err_code, err_msg, err_details)
                         continue
                     if intrinsic_eval is None:
@@ -7474,10 +8603,300 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         symbol_font=symbol_font_obj,
                         source_font_size=intrinsic_eval.source_ref_font_size,
                     )
+                    heading_rescue_details: dict[str, Any] | None = None
+                    paragraph_expand_details: dict[str, Any] | None = None
+                    paragraph_rescue_details: dict[str, Any] | None = None
+                    item_line_height_factor: float = 1.32
+                    if not fits and blk.id not in render_bbox_by_id:
+                        if blk.semantic_category == "section_heading":
+                            # Track D: section_heading overflow rescue
+                            # 1) Expand rightward up to column edge (respecting original obstacles & PDF spans)
+                            right_box = _compute_safe_right_expanded_bbox(
+                                blk, page_blocks, page_manual, src_page
+                            )
+                            if right_box is not None:
+                                r_sz, r_lines, r_fits = fit_japanese_text_in_bbox(
+                                    text=intrinsic_eval.render_ready_text,
+                                    bbox=right_box,
+                                    initial_font_size=intrinsic_eval.fit_initial_font,
+                                    min_font_size=job_config.min_font_size_pt,
+                                    ja_font=ja_font_obj,
+                                    math_font=math_font_obj,
+                                    inline_math_spans=intrinsic_eval.active_math_spans,
+                                    first_baseline_em=first_baseline_em,
+                                    vertical_slack_em=vertical_slack_em,
+                                    symbol_font=symbol_font_obj,
+                                    source_font_size=intrinsic_eval.source_ref_font_size,
+                                )
+                                if r_fits:
+                                    fit_bbox = right_box
+                                    fitted_size, wrapped_lines, fits = r_sz, r_lines, True
+                                    heading_rescue_details = {
+                                        "rescue_mode": "expand_right",
+                                        "orig_bbox": list(blk.bbox),
+                                        "fit_bbox": list(right_box),
+                                        "fitted_font_size_pt": r_sz,
+                                        "min_font_size_pt": intrinsic_eval.effective_min_font,
+                                    }
+
+                            # 2) Expand downward up to +min(height, 14pt) (respecting original obstacles & spans)
+                            down_box_expanded: list[float] | None = None
+                            if not fits:
+                                cand_down_boxes: list[tuple[str, list[float]]] = []
+                                if right_box is not None:
+                                    db_right = _compute_safe_downward_expanded_bbox(
+                                        blk.bbox,
+                                        right_box[2],
+                                        blk.id,
+                                        page_blocks,
+                                        page_manual,
+                                        src_page,
+                                    )
+                                    if db_right is not None:
+                                        cand_down_boxes.append(("expand_right_and_down", db_right))
+                                db_orig = _compute_safe_downward_expanded_bbox(
+                                    blk.bbox,
+                                    float(blk.bbox[2]),
+                                    blk.id,
+                                    page_blocks,
+                                    page_manual,
+                                    src_page,
+                                )
+                                if db_orig is not None:
+                                    cand_down_boxes.append(("expand_down", db_orig))
+                                if cand_down_boxes:
+                                    down_box_expanded = cand_down_boxes[0][1]
+                                for mode_name, d_box in cand_down_boxes:
+                                    d_sz, d_lines, d_fits = fit_japanese_text_in_bbox(
+                                        text=intrinsic_eval.render_ready_text,
+                                        bbox=d_box,
+                                        initial_font_size=intrinsic_eval.fit_initial_font,
+                                        min_font_size=job_config.min_font_size_pt,
+                                        ja_font=ja_font_obj,
+                                        math_font=math_font_obj,
+                                        inline_math_spans=intrinsic_eval.active_math_spans,
+                                        first_baseline_em=first_baseline_em,
+                                        vertical_slack_em=vertical_slack_em,
+                                        symbol_font=symbol_font_obj,
+                                        source_font_size=intrinsic_eval.source_ref_font_size,
+                                    )
+                                    if d_fits:
+                                        fit_bbox = d_box
+                                        fitted_size, wrapped_lines, fits = d_sz, d_lines, True
+                                        heading_rescue_details = {
+                                            "rescue_mode": mode_name,
+                                            "orig_bbox": list(blk.bbox),
+                                            "fit_bbox": list(d_box),
+                                            "fitted_font_size_pt": d_sz,
+                                            "min_font_size_pt": intrinsic_eval.effective_min_font,
+                                        }
+                                        break
+
+                            # 3) Section-heading-specific font floor relaxation down to 7.5pt
+                            if not fits:
+                                heading_floor = min(
+                                    intrinsic_eval.effective_min_font,
+                                    _HEADING_RESCUE_MIN_FONT_PT,
+                                )
+                                floor_candidates: list[tuple[str, list[float]]] = [
+                                    ("heading_min_font_relaxed", list(blk.bbox))
+                                ]
+                                if right_box is not None:
+                                    floor_candidates.append(("expand_right_min_font_relaxed", right_box))
+                                if down_box_expanded is not None:
+                                    floor_candidates.append(("expand_down_min_font_relaxed", down_box_expanded))
+                                for mode_name, f_box in floor_candidates:
+                                    f_sz, f_lines, f_fits = fit_japanese_text_in_bbox(
+                                        text=intrinsic_eval.render_ready_text,
+                                        bbox=f_box,
+                                        initial_font_size=intrinsic_eval.fit_initial_font,
+                                        min_font_size=heading_floor,
+                                        ja_font=ja_font_obj,
+                                        math_font=math_font_obj,
+                                        inline_math_spans=intrinsic_eval.active_math_spans,
+                                        first_baseline_em=first_baseline_em,
+                                        vertical_slack_em=vertical_slack_em,
+                                        symbol_font=symbol_font_obj,
+                                        source_font_size=intrinsic_eval.source_ref_font_size,
+                                    )
+                                    if f_fits and f_sz + 1e-6 >= heading_floor:
+                                        fit_bbox = f_box
+                                        fitted_size, wrapped_lines, fits = f_sz, f_lines, True
+                                        heading_rescue_details = {
+                                            "rescue_mode": mode_name,
+                                            "orig_bbox": list(blk.bbox),
+                                            "fit_bbox": list(f_box),
+                                            "fitted_font_size_pt": f_sz,
+                                            "relaxed_min_font_pt": round(heading_floor, 2),
+                                        }
+                                        break
+                        elif _is_large_paragraph_bbox(blk.bbox):
+                            # Track A deterministic alternative: safe downward expansion up to +min(h, 14pt)
+                            down_box = _compute_safe_downward_expanded_bbox(
+                                blk.bbox,
+                                float(blk.bbox[2]),
+                                blk.id,
+                                page_blocks,
+                                page_manual,
+                                src_page,
+                            )
+                            if down_box is not None:
+                                d_sz, d_lines, d_fits = fit_japanese_text_in_bbox(
+                                    text=intrinsic_eval.render_ready_text,
+                                    bbox=down_box,
+                                    initial_font_size=intrinsic_eval.fit_initial_font,
+                                    min_font_size=job_config.min_font_size_pt,
+                                    ja_font=ja_font_obj,
+                                    math_font=math_font_obj,
+                                    inline_math_spans=intrinsic_eval.active_math_spans,
+                                    first_baseline_em=first_baseline_em,
+                                    vertical_slack_em=vertical_slack_em,
+                                    symbol_font=symbol_font_obj,
+                                    source_font_size=intrinsic_eval.source_ref_font_size,
+                                )
+                                if d_fits and not _has_broken_nested_math(
+                                    blk, intrinsic_eval.render_ready_text, d_lines
+                                ):
+                                    fit_bbox = down_box
+                                    fitted_size, wrapped_lines, fits = d_sz, d_lines, True
+                                    paragraph_expand_details = {
+                                        "rescue_mode": "expand_down",
+                                        "orig_bbox": list(blk.bbox),
+                                        "fit_bbox": list(down_box),
+                                        "fitted_font_size_pt": d_sz,
+                                        "min_font_size_pt": intrinsic_eval.effective_min_font,
+                                    }
+
+                            # Track B on Phase 1 intrinsic overflow:
+                            # 1) Line-height compression (1.28 -> 1.25 -> 1.22) at user min_font
+                            if not fits:
+                                b1_boxes: list[tuple[str, list[float], bool]] = [
+                                    ("line_height_compressed", list(blk.bbox), False)
+                                ]
+                                if down_box is not None:
+                                    b1_boxes.append(("expand_down_compressed", down_box, True))
+                                for mode_name, cand_box, is_exp in b1_boxes:
+                                    best_p1_b1: tuple[float, list[str], float] | None = None
+                                    for lhf in _LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS:
+                                        c_sz, c_lines, c_fits = fit_japanese_text_in_bbox(
+                                            text=intrinsic_eval.render_ready_text,
+                                            bbox=cand_box,
+                                            initial_font_size=intrinsic_eval.fit_initial_font,
+                                            min_font_size=job_config.min_font_size_pt,
+                                            ja_font=ja_font_obj,
+                                            math_font=math_font_obj,
+                                            inline_math_spans=intrinsic_eval.active_math_spans,
+                                            first_baseline_em=first_baseline_em,
+                                            vertical_slack_em=vertical_slack_em,
+                                            symbol_font=symbol_font_obj,
+                                            source_font_size=intrinsic_eval.source_ref_font_size,
+                                            line_height_factor=lhf,
+                                        )
+                                        if (
+                                            c_fits
+                                            and c_sz + 1e-6 >= intrinsic_eval.effective_min_font
+                                            and not _has_broken_nested_math(
+                                                blk, intrinsic_eval.render_ready_text, c_lines
+                                            )
+                                        ):
+                                            if best_p1_b1 is None or (c_sz, lhf) > (
+                                                best_p1_b1[0],
+                                                best_p1_b1[2],
+                                            ):
+                                                best_p1_b1 = (c_sz, c_lines, lhf)
+                                    if best_p1_b1 is not None:
+                                        fit_bbox = cand_box
+                                        fitted_size, wrapped_lines, fits = (
+                                            best_p1_b1[0],
+                                            best_p1_b1[1],
+                                            True,
+                                        )
+                                        item_line_height_factor = best_p1_b1[2]
+                                        b1_details = {
+                                            "rescue_mode": mode_name,
+                                            "orig_bbox": list(blk.bbox),
+                                            "fit_bbox": list(cand_box),
+                                            "fitted_font_size_pt": best_p1_b1[0],
+                                            "min_font_size_pt": intrinsic_eval.effective_min_font,
+                                            "line_height_factor": best_p1_b1[2],
+                                        }
+                                        if is_exp:
+                                            paragraph_expand_details = b1_details
+                                        else:
+                                            paragraph_rescue_details = b1_details
+                                        break
+
+                            # 2) Font floor relaxation max(7.0, min_font - 1.0) + line-height compression
+                            if not fits:
+                                p1_relaxed_floor = min(
+                                    intrinsic_eval.effective_min_font,
+                                    max(
+                                        _LARGE_PARAGRAPH_RESCUE_MIN_FONT_FLOOR_PT,
+                                        float(job_config.min_font_size_pt) - 1.0,
+                                    ),
+                                )
+                                if p1_relaxed_floor < intrinsic_eval.effective_min_font - 1e-6:
+                                    b2_boxes: list[tuple[str, list[float], bool]] = [
+                                        ("min_font_relaxed", list(blk.bbox), False)
+                                    ]
+                                    if down_box is not None:
+                                        b2_boxes.append(
+                                            ("expand_down_min_font_relaxed", down_box, True)
+                                        )
+                                    for mode_name, cand_box, is_exp in b2_boxes:
+                                        best_p1_b2: tuple[float, list[str], float] | None = None
+                                        for lhf in (1.32, *_LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS):
+                                            r_sz, r_lines, r_fits = fit_japanese_text_in_bbox(
+                                                text=intrinsic_eval.render_ready_text,
+                                                bbox=cand_box,
+                                                initial_font_size=intrinsic_eval.fit_initial_font,
+                                                min_font_size=p1_relaxed_floor,
+                                                ja_font=ja_font_obj,
+                                                math_font=math_font_obj,
+                                                inline_math_spans=intrinsic_eval.active_math_spans,
+                                                first_baseline_em=first_baseline_em,
+                                                vertical_slack_em=vertical_slack_em,
+                                                symbol_font=symbol_font_obj,
+                                                source_font_size=intrinsic_eval.source_ref_font_size,
+                                                line_height_factor=lhf,
+                                            )
+                                            if (
+                                                r_fits
+                                                and r_sz + 1e-6 >= p1_relaxed_floor
+                                                and not _has_broken_nested_math(
+                                                    blk, intrinsic_eval.render_ready_text, r_lines
+                                                )
+                                            ):
+                                                if best_p1_b2 is None or (r_sz, lhf) > (
+                                                    best_p1_b2[0],
+                                                    best_p1_b2[2],
+                                                ):
+                                                    best_p1_b2 = (r_sz, r_lines, lhf)
+                                        if best_p1_b2 is not None:
+                                            fit_bbox = cand_box
+                                            fitted_size, wrapped_lines, fits = (
+                                                best_p1_b2[0],
+                                                best_p1_b2[1],
+                                                True,
+                                            )
+                                            item_line_height_factor = best_p1_b2[2]
+                                            b2_details = {
+                                                "rescue_mode": mode_name,
+                                                "orig_bbox": list(blk.bbox),
+                                                "fit_bbox": list(cand_box),
+                                                "fitted_font_size_pt": best_p1_b2[0],
+                                                "line_height_factor": best_p1_b2[2],
+                                                "relaxed_min_font_pt": round(p1_relaxed_floor, 2),
+                                            }
+                                            if is_exp:
+                                                paragraph_expand_details = b2_details
+                                            else:
+                                                paragraph_rescue_details = b2_details
+                                            break
                     if not fits:
                         if blk.id in render_bbox_by_id:
                             loser_peers = sorted(loser_ids_by_winner.get(blk.id, []))
-                            _record_fallback(
+                            p1_ov_iss_id = _record_fallback(
                                 blk,
                                 "TRANSLATED_BLOCK_OVERLAP_FALLBACK",
                                 (
@@ -7490,7 +8909,9 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                     "min_font_size_pt": intrinsic_eval.effective_min_font,
                                 },
                             )
+                            phase1_overlap_winner_fallback_info[blk.id] = p1_ov_iss_id
                         else:
+                            phase1_overflow_fallback_ids.add(blk.id)
                             _record_fallback(
                                 blk,
                                 "TYPESETTING_OVERFLOW_FALLBACK",
@@ -7511,6 +8932,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         blk, intrinsic_eval.render_ready_text, wrapped_lines
                     )
                     if broken_nested_ctxs:
+                        intrinsic_error_fallback_ids.add(blk.id)
                         _record_fallback(
                             blk,
                             "INLINE_MATH_HIERARCHY_FALLBACK",
@@ -7543,8 +8965,221 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             precheck0_obstacle_boxes=[
                                 list(lb) for lb in loser_bboxes_by_winner.get(blk.id, [])
                             ],
+                            line_height_factor=item_line_height_factor,
+                            heading_rescue_details=heading_rescue_details,
+                            paragraph_expand_details=paragraph_expand_details,
+                            paragraph_rescue_details=paragraph_rescue_details,
                         )
                     )
+
+                for p_it in provisional_items:
+                    pre_phase2_state_by_id[p_it.blk.id] = (
+                        p_it.blk.status,
+                        p_it.blk.translation_provenance,
+                        list(p_it.blk.warnings),
+                        p_it.blk.fitted_font_size_pt,
+                    )
+
+                def _try_phase2_refit_with_rescue(
+                    it: _ProvisionalTypesetItem,
+                    cand_bbox: list[float],
+                    fb_em: float,
+                    vs_em: float,
+                    member_blocks_for_math: Sequence[Block],
+                    *,
+                    allow_non_large_b_rescue: bool = False,
+                ) -> tuple[
+                    tuple[float, list[str], float, float | None, float] | None,
+                    float,
+                    bool,
+                ]:
+                    """Attempt Phase 2 refit, falling back to line-height compression (1.32->1.22)
+                    and then large-paragraph floor relaxation (max(7.0, min_font-1.0)).
+
+                    Returns `(result_or_None, base_fitted_size, base_fits)`.
+                    When `base_fits` is already True (only failing the `phase1 - 1.0` drop guard),
+                    only line-height compression meeting `min_allowed_sz` is tried; floor
+                    relaxation only runs when `base_fits` is False at `effective_min_font`.
+                    """
+                    min_allowed_sz = max(
+                        it.effective_min_font,
+                        it.phase1_fitted_size - 1.0,
+                    )
+
+                    def _fits_clean(sz: float, lines: list[str], fits_flag: bool, floor_pt: float) -> bool:
+                        if not fits_flag or sz + 1e-6 < floor_pt:
+                            return False
+                        return not any(
+                            _has_broken_nested_math(mb, it.render_ready_text, lines)
+                            for mb in member_blocks_for_math
+                        )
+
+                    sz0, lines0, fits0 = fit_japanese_text_in_bbox(
+                        text=it.render_ready_text,
+                        bbox=cand_bbox,
+                        initial_font_size=it.fit_initial_font,
+                        min_font_size=job_config.min_font_size_pt,
+                        ja_font=ja_font_obj,
+                        math_font=math_font_obj,
+                        inline_math_spans=it.active_math_spans,
+                        first_baseline_em=fb_em,
+                        vertical_slack_em=vs_em,
+                        symbol_font=symbol_font_obj,
+                        source_font_size=it.source_ref_font_size,
+                        line_height_factor=1.32,
+                    )
+                    if _fits_clean(sz0, lines0, fits0, min_allowed_sz):
+                        return (sz0, lines0, 1.32, None, min_allowed_sz), sz0, fits0
+
+                    allow_b_rescue = (
+                        (_is_large_paragraph_bbox(it.orig_bbox) or allow_non_large_b_rescue)
+                        and it.blk.semantic_category != "section_heading"
+                    )
+                    if not allow_b_rescue:
+                        return None, sz0, fits0
+
+                    # Step B1: Line-height compression (1.32 -> 1.22) without breaking user floor.
+                    # If `fits0` is already True (only rejected by phase1 - 1.0 drop guard), do not
+                    # drop below `min_allowed_sz`.
+                    b1_floors = (
+                        (min_allowed_sz,)
+                        if fits0
+                        else (min_allowed_sz, it.effective_min_font)
+                    )
+                    for req_floor in b1_floors:
+                        best_b1: tuple[float, list[str], float] | None = None
+                        for lhf in _LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS:
+                            sz_c, lines_c, fits_c = fit_japanese_text_in_bbox(
+                                text=it.render_ready_text,
+                                bbox=cand_bbox,
+                                initial_font_size=it.fit_initial_font,
+                                min_font_size=job_config.min_font_size_pt,
+                                ja_font=ja_font_obj,
+                                math_font=math_font_obj,
+                                inline_math_spans=it.active_math_spans,
+                                first_baseline_em=fb_em,
+                                vertical_slack_em=vs_em,
+                                symbol_font=symbol_font_obj,
+                                source_font_size=it.source_ref_font_size,
+                                line_height_factor=lhf,
+                            )
+                            if _fits_clean(sz_c, lines_c, fits_c, req_floor):
+                                if best_b1 is None or (sz_c, lhf) > (best_b1[0], best_b1[2]):
+                                    best_b1 = (sz_c, lines_c, lhf)
+                        if best_b1 is not None:
+                            return (best_b1[0], best_b1[1], best_b1[2], None, min_allowed_sz), sz0, fits0
+
+                    if fits0:
+                        return None, sz0, fits0
+
+                    # Step B2: Large-paragraph font floor relaxation down to max(7.0, min_font - 1.0)
+                    relaxed_floor = min(
+                        it.effective_min_font,
+                        max(
+                            _LARGE_PARAGRAPH_RESCUE_MIN_FONT_FLOOR_PT,
+                            float(job_config.min_font_size_pt) - 1.0,
+                        ),
+                    )
+                    if relaxed_floor < it.effective_min_font - 1e-6:
+                        best_b2: tuple[float, list[str], float] | None = None
+                        for lhf in (1.32, *_LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS):
+                            sz_r, lines_r, fits_r = fit_japanese_text_in_bbox(
+                                text=it.render_ready_text,
+                                bbox=cand_bbox,
+                                initial_font_size=it.fit_initial_font,
+                                min_font_size=relaxed_floor,
+                                ja_font=ja_font_obj,
+                                math_font=math_font_obj,
+                                inline_math_spans=it.active_math_spans,
+                                first_baseline_em=fb_em,
+                                vertical_slack_em=vs_em,
+                                symbol_font=symbol_font_obj,
+                                source_font_size=it.source_ref_font_size,
+                                line_height_factor=lhf,
+                            )
+                            if _fits_clean(sz_r, lines_r, fits_r, relaxed_floor):
+                                if best_b2 is None or (sz_r, lhf) > (best_b2[0], best_b2[2]):
+                                    best_b2 = (sz_r, lines_r, lhf)
+                        if best_b2 is not None:
+                            return (
+                                (
+                                    best_b2[0],
+                                    best_b2[1],
+                                    best_b2[2],
+                                    round(relaxed_floor, 2),
+                                    round(relaxed_floor, 2),
+                                ),
+                                sz0,
+                                fits0,
+                            )
+
+                    return None, sz0, fits0
+
+                def _reconcile_rescue_details_after_trim(
+                    it: _ProvisionalTypesetItem,
+                    new_box: Sequence[float],
+                    new_sz: float,
+                ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                    ox0, oy0, ox1, oy1 = (
+                        float(it.orig_bbox[0]),
+                        float(it.orig_bbox[1]),
+                        float(it.orig_bbox[2]),
+                        float(it.orig_bbox[3]),
+                    )
+                    nx0, ny0, nx1, ny1 = (
+                        float(new_box[0]),
+                        float(new_box[1]),
+                        float(new_box[2]),
+                        float(new_box[3]),
+                    )
+                    exp_right = nx1 > ox1 + 0.1
+                    exp_down = ny1 > oy1 + 0.1
+
+                    new_h_details: dict[str, Any] | None = None
+                    if it.heading_rescue_details is not None:
+                        font_relaxed = new_sz < it.effective_min_font - 1e-6
+                        if exp_right or exp_down or font_relaxed:
+                            updated_h = dict(it.heading_rescue_details)
+                            updated_h["orig_bbox"] = list(it.orig_bbox)
+                            updated_h["fit_bbox"] = list(new_box)
+                            updated_h["fitted_font_size_pt"] = new_sz
+                            if exp_right and exp_down:
+                                updated_h["rescue_mode"] = (
+                                    "expand_down_min_font_relaxed"
+                                    if font_relaxed
+                                    else "expand_right_and_down"
+                                )
+                            elif exp_right:
+                                updated_h["rescue_mode"] = (
+                                    "expand_right_min_font_relaxed"
+                                    if font_relaxed
+                                    else "expand_right"
+                                )
+                            elif exp_down:
+                                updated_h["rescue_mode"] = (
+                                    "expand_down_min_font_relaxed"
+                                    if font_relaxed
+                                    else "expand_down"
+                                )
+                            else:
+                                updated_h["rescue_mode"] = "heading_min_font_relaxed"
+                            if not font_relaxed:
+                                updated_h.pop("relaxed_min_font_pt", None)
+                            else:
+                                updated_h["relaxed_min_font_pt"] = round(new_sz, 2)
+                            new_h_details = updated_h
+
+                    new_p_details: dict[str, Any] | None = None
+                    if it.paragraph_expand_details is not None and exp_down:
+                        updated_p = dict(it.paragraph_expand_details)
+                        updated_p["orig_bbox"] = list(it.orig_bbox)
+                        updated_p["fit_bbox"] = list(new_box)
+                        updated_p["fitted_font_size_pt"] = new_sz
+                        new_p_details = updated_p
+
+                    return new_h_details, new_p_details
+
+                phase2_rejected_info: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {}
 
                 # Phase 2: Order-independent fixed-point convergence with monotonic y-trim rescue.
                 # Each pass freezes `protected_entries` at pass start and applies rejections
@@ -7560,7 +9195,9 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     prev_prot_count = len(pass_protected_entries)
 
                     active_items_by_id = {it.blk.id: it for it in provisional_items}
-                    rejected_in_pass: list[tuple[Block, str, str, dict[str, Any] | None]] = []
+                    rejected_in_pass: list[
+                        tuple[_ProvisionalTypesetItem, str, str, dict[str, Any] | None]
+                    ] = []
                     next_provisional: list[_ProvisionalTypesetItem] = []
 
                     for item in provisional_items:
@@ -7584,7 +9221,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         if overbar_overlaps:
                             rejected_in_pass.append(
                                 (
-                                    item.blk,
+                                    item,
                                     "PROTECTED_REGION_OVERLAP_FALLBACK",
                                     "翻訳領域内の数式オーバーバーが保護対象（数式・図）と近接・重複するため、数式保護を優先して原文要素を保持しました。",
                                     {"reason": "overbar_protected_overlap"},
@@ -7668,7 +9305,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         if new_bbox is None:
                             rejected_in_pass.append(
                                 (
-                                    item.blk,
+                                    item,
                                     "PROTECTED_REGION_OVERLAP_FALLBACK",
                                     "翻訳領域が保護対象（数式・図）と重複し、回避後に利用可能な空き領域が残らないため原文要素を保持しました。",
                                     {"reason": "no_free_y_interval"},
@@ -7684,7 +9321,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         if orig_h <= 0.0 or height_loss_ratio > 0.40 + 1e-9:
                             rejected_in_pass.append(
                                 (
-                                    item.blk,
+                                    item,
                                     "PROTECTED_REGION_OVERLAP_FALLBACK",
                                     "保護対象（数式・図）を回避してトリムすると高さ損失が40%を超えるため、原文要素を保持しました。",
                                     {
@@ -7723,7 +9360,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         if has_dbl_risk:
                             rejected_in_pass.append(
                                 (
-                                    item.blk,
+                                    item,
                                     "PROTECTED_REGION_OVERLAP_FALLBACK",
                                     "保護対象との重複回避トリム帯に自身の原文スパンが過半数残存するため、二重印字を防ぎ原文要素を保持しました。",
                                     {
@@ -7740,34 +9377,28 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         new_vertical_slack_em = (
                             0.15 if (item.blk.split_role == "top" or new_trimmed_bot) else 0.45
                         )
-                        new_fitted_size, new_wrapped_lines, new_fits = fit_japanese_text_in_bbox(
-                            text=item.render_ready_text,
-                            bbox=new_bbox,
-                            initial_font_size=item.fit_initial_font,
-                            min_font_size=job_config.min_font_size_pt,
-                            ja_font=ja_font_obj,
-                            math_font=math_font_obj,
-                            inline_math_spans=item.active_math_spans,
-                            first_baseline_em=new_first_baseline_em,
-                            vertical_slack_em=new_vertical_slack_em,
-                            symbol_font=symbol_font_obj,
-                            source_font_size=item.source_ref_font_size,
+                        refit_res, base_fitted_sz, base_fits = _try_phase2_refit_with_rescue(
+                            item,
+                            new_bbox,
+                            new_first_baseline_em,
+                            new_vertical_slack_em,
+                            item.merged_member_blocks or [item.blk],
                         )
-                        min_allowed_sz = max(
-                            item.effective_min_font,
-                            item.phase1_fitted_size - 1.0,
-                        )
-                        if not new_fits or new_fitted_size + 1e-6 < min_allowed_sz:
+                        if refit_res is None:
+                            min_allowed_sz = max(
+                                item.effective_min_font,
+                                item.phase1_fitted_size - 1.0,
+                            )
                             rejected_in_pass.append(
                                 (
-                                    item.blk,
+                                    item,
                                     "PROTECTED_REGION_OVERLAP_FALLBACK",
                                     "保護対象との重複を回避した空き領域に許容フォントサイズで収まらないため、原文要素を保持しました。",
                                     {
                                         "reason": "refit_failed",
                                         "trimmed_bbox": new_bbox,
-                                        "new_fitted_size": new_fitted_size,
-                                        "new_fits": new_fits,
+                                        "new_fitted_size": base_fitted_sz,
+                                        "new_fits": base_fits,
                                         "min_allowed_size": round(min_allowed_sz, 2),
                                         "phase1_fitted_size": item.phase1_fitted_size,
                                     },
@@ -7775,22 +9406,27 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             )
                             continue
 
-                        if any(
-                            _has_broken_nested_math(
-                                mb, item.render_ready_text, new_wrapped_lines
-                            )
-                            for mb in (item.merged_member_blocks or [item.blk])
-                        ):
-                            rejected_in_pass.append(
-                                (
-                                    item.blk,
-                                    "PROTECTED_REGION_OVERLAP_FALLBACK",
-                                    "保護対象を回避して再折り返しするとネスト添字が分断されるため、原文要素を保持しました。",
-                                    {"reason": "nested_math_split", "trimmed_bbox": new_bbox},
-                                )
-                            )
-                            continue
+                        (
+                            new_fitted_size,
+                            new_wrapped_lines,
+                            new_line_height_factor,
+                            relaxed_min_font_pt,
+                            _,
+                        ) = refit_res
 
+                        prot_details: dict[str, Any] = {
+                            "orig_bbox": list(item.orig_bbox),
+                            "trimmed_bbox": list(new_bbox),
+                            "height_loss_ratio": round(height_loss_ratio, 4),
+                        }
+                        if new_line_height_factor != 1.32 or relaxed_min_font_pt is not None:
+                            prot_details["line_height_factor"] = new_line_height_factor
+                        if relaxed_min_font_pt is not None:
+                            prot_details["relaxed_min_font_pt"] = relaxed_min_font_pt
+
+                        upd_h_details, upd_p_details = _reconcile_rescue_details_after_trim(
+                            item, new_bbox, new_fitted_size
+                        )
                         item.blk.fitted_font_size_pt = new_fitted_size
                         next_provisional.append(
                             _ProvisionalTypesetItem(
@@ -7821,33 +9457,758 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 was_protected_trimmed=bool(
                                     new_trimmed_top or new_trimmed_bot
                                 ),
-                                protected_overlap_details={
-                                    "orig_bbox": list(item.orig_bbox),
-                                    "trimmed_bbox": list(new_bbox),
-                                    "height_loss_ratio": round(height_loss_ratio, 4),
-                                },
+                                protected_overlap_details=prot_details,
                                 trim_whiteout_rects=trim_whiteout_rects,
                                 source_text_for_checks=item.source_text_for_checks,
                                 merged_member_blocks=item.merged_member_blocks,
                                 merged_excluded_dup_ids=item.merged_excluded_dup_ids,
                                 merged_union_bbox=item.merged_union_bbox,
+                                line_height_factor=new_line_height_factor,
+                                heading_rescue_details=upd_h_details,
+                                paragraph_expand_details=upd_p_details,
                             )
                         )
 
-                    for fb_blk, fb_code, fb_msg, fb_details in rejected_in_pass:
+                    for rej_item, fb_code, fb_msg, fb_details in rejected_in_pass:
+                        fb_blk = rej_item.blk
                         fb_targets = (
                             merged_plan_by_rep_id[fb_blk.id].ordered_blocks
                             if fb_blk.id in merged_plan_by_rep_id
                             else [fb_blk]
                         )
                         for target_fb_blk in fb_targets:
-                            _record_fallback(target_fb_blk, fb_code, fb_msg, fb_details)
+                            iss_id = _record_fallback(target_fb_blk, fb_code, fb_msg, fb_details)
+                            if (
+                                fb_blk.id not in merged_plan_by_rep_id
+                                and target_fb_blk.id == fb_blk.id
+                            ):
+                                phase2_rejected_info[fb_blk.id] = (
+                                    rej_item,
+                                    str((fb_details or {}).get("reason", "")),
+                                    iss_id,
+                                )
                     provisional_items = next_provisional
                     pass_idx += 1
                     if not rejected_in_pass:
                         break
 
-                approved_typeset_items = provisional_items
+                approved_typeset_items = list(provisional_items)
+
+                def _is_bbox_expanded(it: _ProvisionalTypesetItem) -> bool:
+                    return (
+                        float(it.fit_bbox[0]) < float(it.orig_bbox[0]) - 0.1
+                        or float(it.fit_bbox[1]) < float(it.orig_bbox[1]) - 0.1
+                        or float(it.fit_bbox[2]) > float(it.orig_bbox[2]) + 0.1
+                        or float(it.fit_bbox[3]) > float(it.orig_bbox[3]) + 0.1
+                    )
+
+                # Mandatory 2: Post-Phase-2 pairwise check between D/A-expanded approved items
+                # and all other approved items; cancel collided expansions in deterministic order.
+                expanded_collision_cancelled_ids: set[str] = set()
+                if approved_typeset_items:
+                    non_expanded_items = [
+                        it for it in approved_typeset_items if not _is_bbox_expanded(it)
+                    ]
+                    expanded_items = sorted(
+                        (it for it in approved_typeset_items if _is_bbox_expanded(it)),
+                        key=lambda it: (
+                            round(float(it.orig_bbox[1]), 3),
+                            round(float(it.orig_bbox[0]), 3),
+                            round(float(it.orig_bbox[3]), 3),
+                            round(float(it.orig_bbox[2]), 3),
+                            it.blk.id,
+                        ),
+                    )
+                    if expanded_items:
+                        kept_expanded: list[_ProvisionalTypesetItem] = []
+                        cancelled_expanded: list[_ProvisionalTypesetItem] = []
+                        for exp_it in expanded_items:
+                            hits_non_exp = any(
+                                _bboxes_overlap(exp_it.fit_bbox, non_it.fit_bbox)
+                                for non_it in non_expanded_items
+                            )
+                            if hits_non_exp:
+                                cancelled_expanded.append(exp_it)
+                                continue
+                            hits_kept_exp = any(
+                                _bboxes_overlap(exp_it.fit_bbox, k_it.fit_bbox)
+                                for k_it in kept_expanded
+                            )
+                            if hits_kept_exp:
+                                cancelled_expanded.append(exp_it)
+                                continue
+                            kept_expanded.append(exp_it)
+
+                        if cancelled_expanded:
+                            cancelled_ids = {it.blk.id for it in cancelled_expanded}
+                            expanded_collision_cancelled_ids.update(cancelled_ids)
+                            approved_typeset_items = [
+                                it for it in approved_typeset_items if it.blk.id not in cancelled_ids
+                            ]
+                            for c_it in cancelled_expanded:
+                                pre_st = pre_typeset_state_by_id.get(c_it.blk.id)
+                                c_it.blk.fitted_font_size_pt = (
+                                    pre_st[3] if pre_st is not None else None
+                                )
+                                _record_fallback(
+                                    c_it.blk,
+                                    "TYPESETTING_OVERFLOW_FALLBACK",
+                                    (
+                                        f"領域拡張後の枠が他の組版領域と重複するため拡張を取り消し、"
+                                        f"最小フォントサイズ（{c_it.effective_min_font}pt）での原文要素を保持しました。"
+                                    ),
+                                    {
+                                        "min_font_size_pt": c_it.effective_min_font,
+                                        "reason": "expanded_bbox_collision",
+                                        "restored_text": unmask_inline_protected_elements(
+                                            c_it.blk.effective_translation or "",
+                                            c_it.blk.protected_items,
+                                        ),
+                                    },
+                                )
+
+                group_eval_protected_boxes_by_group: dict[str, list[list[float]]] = {}
+
+                # Track C: Post-convergence joint sibling rescue evaluated once against fixed
+                # converged protected entries (excluding only each candidate group's own boxes).
+                joint_candidates_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {
+                    bid: (r_item, r_reason, iss_id)
+                    for bid, (r_item, r_reason, iss_id) in phase2_rejected_info.items()
+                    if r_reason in ("double_printing_risk", "refit_failed")
+                    and not r_item.merged_member_blocks
+                    and bid not in merged_member_to_rep
+                    and bid not in merged_plan_by_rep_id
+                    and bid not in both_fallback_ids
+                    and bid not in phase1_overflow_fallback_ids
+                }
+                def _probe_joint_fallback_candidate(
+                    fb_blk: Block,
+                    reason_tag: str,
+                    fb_iss_id: str,
+                    *,
+                    allow_large_b_rescue: bool = False,
+                    diag_out: dict[str, Any] | None = None,
+                ) -> tuple[_ProvisionalTypesetItem, str, str] | None:
+                    pre_st = pre_typeset_state_by_id.get(fb_blk.id)
+                    if pre_st is None or not fb_blk.effective_translation:
+                        if diag_out is not None:
+                            diag_out["joint_rescue_pool_excluded_reason"] = (
+                                "missing_pre_typeset_state"
+                                if pre_st is None
+                                else "missing_effective_translation"
+                            )
+                        return None
+                    probe_blk = fb_blk.model_copy(
+                        update={
+                            "status": pre_st[0],
+                            "translation_provenance": pre_st[1],
+                            "warnings": [w for w in pre_st[2] if w not in TYPESETTING_ISSUE_CODES],
+                        }
+                    )
+                    sib_eval, sib_err = _evaluate_intrinsic_block(probe_blk)
+                    if sib_eval is None or sib_err is not None:
+                        if diag_out is not None:
+                            diag_out["joint_rescue_pool_excluded_reason"] = "probe_intrinsic_error"
+                            if sib_err is not None:
+                                diag_out["probe_intrinsic_code"] = sib_err[0]
+                        return None
+                    sib_fb_em = 1.20 if fb_blk.split_role == "bottom" else 0.95
+                    sib_vs_em = 0.15 if fb_blk.split_role == "top" else 0.45
+                    sib_sz, sib_lines, sib_fits = fit_japanese_text_in_bbox(
+                        text=sib_eval.render_ready_text,
+                        bbox=fb_blk.bbox,
+                        initial_font_size=sib_eval.fit_initial_font,
+                        min_font_size=job_config.min_font_size_pt,
+                        ja_font=ja_font_obj,
+                        math_font=math_font_obj,
+                        inline_math_spans=sib_eval.active_math_spans,
+                        first_baseline_em=sib_fb_em,
+                        vertical_slack_em=sib_vs_em,
+                        symbol_font=symbol_font_obj,
+                        source_font_size=sib_eval.source_ref_font_size,
+                    )
+                    sib_lhf = 1.32
+                    if (
+                        not sib_fits
+                        or _has_broken_nested_math(fb_blk, sib_eval.render_ready_text, sib_lines)
+                    ) and allow_large_b_rescue and fb_blk.semantic_category != "section_heading":
+                        best_probe_b1: tuple[float, list[str], float] | None = None
+                        for lhf in _LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS:
+                            c_sz, c_lines, c_fits = fit_japanese_text_in_bbox(
+                                text=sib_eval.render_ready_text,
+                                bbox=fb_blk.bbox,
+                                initial_font_size=sib_eval.fit_initial_font,
+                                min_font_size=job_config.min_font_size_pt,
+                                ja_font=ja_font_obj,
+                                math_font=math_font_obj,
+                                inline_math_spans=sib_eval.active_math_spans,
+                                first_baseline_em=sib_fb_em,
+                                vertical_slack_em=sib_vs_em,
+                                symbol_font=symbol_font_obj,
+                                source_font_size=sib_eval.source_ref_font_size,
+                                line_height_factor=lhf,
+                            )
+                            if (
+                                c_fits
+                                and c_sz + 1e-6 >= sib_eval.effective_min_font
+                                and not _has_broken_nested_math(
+                                    fb_blk, sib_eval.render_ready_text, c_lines
+                                )
+                            ):
+                                if best_probe_b1 is None or (c_sz, lhf) > (
+                                    best_probe_b1[0],
+                                    best_probe_b1[2],
+                                ):
+                                    best_probe_b1 = (c_sz, c_lines, lhf)
+                        if best_probe_b1 is not None:
+                            sib_sz, sib_lines, sib_fits, sib_lhf = (
+                                best_probe_b1[0],
+                                best_probe_b1[1],
+                                True,
+                                best_probe_b1[2],
+                            )
+                        else:
+                            r_floor = min(
+                                sib_eval.effective_min_font,
+                                max(
+                                    _LARGE_PARAGRAPH_RESCUE_MIN_FONT_FLOOR_PT,
+                                    float(job_config.min_font_size_pt) - 1.0,
+                                ),
+                            )
+                            if r_floor < sib_eval.effective_min_font - 1e-6:
+                                best_probe_b2: tuple[float, list[str], float] | None = None
+                                for lhf in (1.32, *_LARGE_PARAGRAPH_COMPRESSED_LINE_HEIGHTS):
+                                    r_sz, r_lines, r_fits = fit_japanese_text_in_bbox(
+                                        text=sib_eval.render_ready_text,
+                                        bbox=fb_blk.bbox,
+                                        initial_font_size=sib_eval.fit_initial_font,
+                                        min_font_size=r_floor,
+                                        ja_font=ja_font_obj,
+                                        math_font=math_font_obj,
+                                        inline_math_spans=sib_eval.active_math_spans,
+                                        first_baseline_em=sib_fb_em,
+                                        vertical_slack_em=sib_vs_em,
+                                        symbol_font=symbol_font_obj,
+                                        source_font_size=sib_eval.source_ref_font_size,
+                                        line_height_factor=lhf,
+                                    )
+                                    if (
+                                        r_fits
+                                        and r_sz + 1e-6 >= r_floor
+                                        and not _has_broken_nested_math(
+                                            fb_blk, sib_eval.render_ready_text, r_lines
+                                        )
+                                    ):
+                                        if best_probe_b2 is None or (r_sz, lhf) > (
+                                            best_probe_b2[0],
+                                            best_probe_b2[2],
+                                        ):
+                                            best_probe_b2 = (r_sz, r_lines, lhf)
+                                if best_probe_b2 is not None:
+                                    sib_sz, sib_lines, sib_fits, sib_lhf = (
+                                        best_probe_b2[0],
+                                        best_probe_b2[1],
+                                        True,
+                                        best_probe_b2[2],
+                                    )
+                    broken_math = _has_broken_nested_math(
+                        fb_blk, sib_eval.render_ready_text, sib_lines
+                    )
+                    if not sib_fits or broken_math:
+                        if diag_out is not None:
+                            if not sib_fits:
+                                diag_out["joint_rescue_pool_excluded_reason"] = "probe_fit_failed"
+                                diag_out["probe_fitted_size_pt"] = sib_sz
+                                diag_out["probe_min_font_size_pt"] = round(
+                                    sib_eval.effective_min_font, 2
+                                )
+                            else:
+                                diag_out["joint_rescue_pool_excluded_reason"] = (
+                                    "probe_broken_nested_math"
+                                )
+                        return None
+                    if sib_eval.active_math_spans and not fb_blk.inline_math_spans:
+                        fb_blk.inline_math_spans = list(probe_blk.inline_math_spans)
+                    return (
+                        _ProvisionalTypesetItem(
+                            blk=fb_blk,
+                            fitted_size=sib_sz,
+                            wrapped_lines=sib_lines,
+                            active_math_spans=sib_eval.active_math_spans,
+                            fit_bbox=list(fb_blk.bbox),
+                            first_baseline_em=sib_fb_em,
+                            vertical_slack_em=sib_vs_em,
+                            trimmed_top=False,
+                            trimmed_bot=False,
+                            orig_bbox=list(fb_blk.bbox),
+                            render_ready_text=sib_eval.render_ready_text,
+                            fit_initial_font=sib_eval.fit_initial_font,
+                            phase1_fitted_size=sib_sz,
+                            effective_min_font=sib_eval.effective_min_font,
+                            source_ref_font_size=sib_eval.source_ref_font_size,
+                            precheck0_obstacle_boxes=[
+                                list(lb) for lb in loser_bboxes_by_winner.get(fb_blk.id, [])
+                            ],
+                            line_height_factor=sib_lhf,
+                            dropped_ctrl_records=list(sib_eval.dropped_ctrl_records),
+                        ),
+                        reason_tag,
+                        fb_iss_id,
+                    )
+
+                for sib_bid, sib_iss_id in precheck0_sibling_fallback_info.items():
+                    if sib_bid in joint_candidates_by_id:
+                        continue
+                    sib_blk = block_by_id_page.get(sib_bid)
+                    if sib_blk is None:
+                        continue
+                    if (
+                        not _is_large_paragraph_bbox(sib_blk.bbox)
+                        or sib_blk.semantic_category == "section_heading"
+                        or (sib_blk.parent_block_id is None and sib_blk.split_spec_id is None)
+                    ):
+                        continue
+                    probed = _probe_joint_fallback_candidate(
+                        sib_blk, "precheck0_sibling", sib_iss_id
+                    )
+                    if probed is not None:
+                        joint_candidates_by_id[sib_bid] = probed
+
+                def _joint_sort_key(
+                    cand_tuple: tuple[_ProvisionalTypesetItem, str, str],
+                ) -> tuple[float, float, float, float, str]:
+                    bb = cand_tuple[0].blk.bbox
+                    return (
+                        round(float(bb[1]), 3),
+                        round(float(bb[0]), 3),
+                        round(float(bb[3]), 3),
+                        round(float(bb[2]), 3),
+                        cand_tuple[0].blk.id,
+                    )
+
+                eligible_joint_ids = sorted(
+                    joint_candidates_by_id.keys(),
+                    key=lambda bid: _joint_sort_key(joint_candidates_by_id[bid]),
+                )
+                joint_groups: list[list[str]] = []
+                assigned_primary: set[str] = set()
+                if len(eligible_joint_ids) >= 2:
+                    n_el = len(eligible_joint_ids)
+                    uf_parent = list(range(n_el))
+
+                    def _uf_find(x: int) -> int:
+                        while uf_parent[x] != x:
+                            uf_parent[x] = uf_parent[uf_parent[x]]
+                            x = uf_parent[x]
+                        return x
+
+                    def _uf_union(a: int, b: int) -> None:
+                        ra, rb = _uf_find(a), _uf_find(b)
+                        if ra != rb:
+                            uf_parent[rb] = ra
+
+                    # Primary grouping: shared non-None split_spec_id or parent_block_id
+                    for ia in range(n_el):
+                        ba = joint_candidates_by_id[eligible_joint_ids[ia]][0].blk
+                        for ib in range(ia + 1, n_el):
+                            bb = joint_candidates_by_id[eligible_joint_ids[ib]][0].blk
+                            if (
+                                (ba.split_spec_id is not None and ba.split_spec_id == bb.split_spec_id)
+                                or (ba.parent_block_id is not None and ba.parent_block_id == bb.parent_block_id)
+                            ):
+                                _uf_union(ia, ib)
+
+                    primary_comps_map: dict[int, list[str]] = {}
+                    for idx_e, eid in enumerate(eligible_joint_ids):
+                        primary_comps_map.setdefault(_uf_find(idx_e), []).append(eid)
+
+                    for comp_ids in primary_comps_map.values():
+                        if len(comp_ids) >= 2:
+                            joint_groups.append(comp_ids)
+                            assigned_primary.update(comp_ids)
+
+                # Secondary grouping (seeded by remaining Phase 2 rejected blocks):
+                # transitive closure over x-overlap >= 70% of narrower width and y-overlap > 0
+                # including eligible fallback blocks (any height, with translation, including
+                # TRANSLATED_BLOCK_OVERLAP_FALLBACK) and one-sided Pre-check 0 losers
+                # (`one_sided_loser_ids`) whose winner(s) belong to the same joint rescue group,
+                # while excluding glyph/overflow fallbacks, merged fragments, and losers whose
+                # winner(s) lie outside the group.
+                phase2_seed_ids = [
+                    eid
+                    for eid in eligible_joint_ids
+                    if eid not in assigned_primary and eid in phase2_rejected_info
+                ]
+                pre_joint_approved_ids: set[str] = {
+                    it.blk.id for it in approved_typeset_items
+                }
+
+                def _loser_winners_compatible(
+                    winner_ids: set[str] | None,
+                    target_group_ids: set[str],
+                ) -> bool:
+                    """Return True when winners mix in-group members with optional approved blocks."""
+                    return bool(
+                        winner_ids
+                        and (winner_ids & target_group_ids)
+                        and winner_ids.issubset(target_group_ids | pre_joint_approved_ids)
+                    )
+
+                def _sib_colliding_winners_for(blk_obj: Block) -> set[str]:
+                    return {
+                        pid
+                        for pid in colliding_block_ids.get(blk_obj.id, set())
+                        if pid in both_fallback_ids
+                        and pid in block_by_id_page
+                        and _overlap_keep_sort_key(block_by_id_page[pid])
+                        < _overlap_keep_sort_key(blk_obj)
+                    }
+
+                effective_winners_by_loser: dict[str, set[str]] = {
+                    lid: set(wids) for lid, wids in winners_by_loser.items()
+                }
+                if joint_groups or phase2_seed_ids:
+                    issues_by_id_sec = {iss_cur.id: iss_cur for iss_cur in issues}
+                    fallback_issue_by_block: dict[str, str] = {}
+                    for iss_cur in issues:
+                        if iss_cur.fallback_applied and iss_cur.block_id:
+                            fallback_issue_by_block[iss_cur.block_id] = iss_cur.id
+
+                    _sec_excluded_warnings = (
+                        "TYPESETTING_OVERFLOW_FALLBACK",
+                        "UNRENDERABLE_GLYPH_FALLBACK",
+                        "UNRESOLVED_PLACEHOLDER_FALLBACK",
+                        "AMBIGUOUS_INLINE_MATH_FALLBACK",
+                        "UNREPRESENTABLE_DEEP_NESTED_MATH_FALLBACK",
+                        "INLINE_MATH_HIERARCHY_FALLBACK",
+                    )
+                    sec_non_loser_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {}
+                    eligible_loser_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {}
+                    for b_cand in page_blocks:
+                        if (
+                            b_cand.id in assigned_primary
+                            or b_cand.status != BlockStatus.FALLBACK_ORIGINAL
+                            or b_cand.id not in pre_typeset_state_by_id
+                            or not b_cand.effective_translation
+                        ):
+                            continue
+                        if (
+                            b_cand.id in phase1_overflow_fallback_ids
+                            or b_cand.id in intrinsic_error_fallback_ids
+                            or b_cand.id in expanded_collision_cancelled_ids
+                            or b_cand.id in merged_member_to_rep
+                            or b_cand.id in merged_plan_by_rep_id
+                            or any(w in b_cand.warnings for w in _sec_excluded_warnings)
+                        ):
+                            continue
+                        if b_cand.id in phase2_rejected_info:
+                            _, r_reason, r_iss_id = phase2_rejected_info[b_cand.id]
+                            if r_reason == "overbar_protected_overlap":
+                                continue
+                            sib_winners = _sib_colliding_winners_for(b_cand)
+                            if not sib_winners:
+                                if (
+                                    r_reason == "no_free_y_interval"
+                                    and b_cand.id not in joint_candidates_by_id
+                                ):
+                                    nf_probe_diag: dict[str, Any] = {}
+                                    probed_nf = _probe_joint_fallback_candidate(
+                                        b_cand,
+                                        "secondary_fallback",
+                                        r_iss_id,
+                                        allow_large_b_rescue=True,
+                                        diag_out=nf_probe_diag,
+                                    )
+                                    if probed_nf is not None:
+                                        sec_non_loser_by_id[b_cand.id] = probed_nf
+                                    elif nf_probe_diag:
+                                        r_iss_obj = issues_by_id_sec.get(r_iss_id)
+                                        if r_iss_obj is not None:
+                                            r_iss_obj.details.update(nf_probe_diag)
+                                continue
+                            sib_probe_diag: dict[str, Any] = {}
+                            probed_sib_loser = joint_candidates_by_id.get(
+                                b_cand.id
+                            ) or _probe_joint_fallback_candidate(
+                                b_cand,
+                                "precheck0_sibling_loser",
+                                r_iss_id,
+                                allow_large_b_rescue=True,
+                                diag_out=sib_probe_diag,
+                            )
+                            if probed_sib_loser is not None:
+                                eligible_loser_by_id[b_cand.id] = probed_sib_loser
+                                effective_winners_by_loser[b_cand.id] = sib_winners
+                            elif sib_probe_diag:
+                                r_iss_obj = issues_by_id_sec.get(r_iss_id)
+                                if r_iss_obj is not None:
+                                    r_iss_obj.details.update(sib_probe_diag)
+                            continue
+                        if b_cand.id in joint_candidates_by_id:
+                            probed_cand = joint_candidates_by_id[b_cand.id]
+                        else:
+                            fb_iss_id = (
+                                precheck0_sibling_fallback_info.get(b_cand.id)
+                                or precheck0_winner_fallback_info.get(b_cand.id)
+                                or phase1_overlap_winner_fallback_info.get(b_cand.id)
+                                or fallback_issue_by_block.get(b_cand.id)
+                            )
+                            if fb_iss_id is None:
+                                continue
+                            cand_probe_diag: dict[str, Any] = {}
+                            probed_cand = _probe_joint_fallback_candidate(
+                                b_cand,
+                                "secondary_fallback",
+                                fb_iss_id,
+                                allow_large_b_rescue=True,
+                                diag_out=cand_probe_diag,
+                            )
+                            if probed_cand is None:
+                                if cand_probe_diag:
+                                    fb_iss_obj = issues_by_id_sec.get(fb_iss_id)
+                                    if fb_iss_obj is not None:
+                                        fb_iss_obj.details.update(cand_probe_diag)
+                                continue
+                        if b_cand.id in one_sided_loser_ids:
+                            eligible_loser_by_id[b_cand.id] = probed_cand
+                            cur_w = effective_winners_by_loser.get(b_cand.id, set())
+                            if cur_w and cur_w.issubset(pre_joint_approved_ids):
+                                sib_winners = _sib_colliding_winners_for(b_cand)
+                                if sib_winners:
+                                    effective_winners_by_loser[b_cand.id] = cur_w | sib_winners
+                        else:
+                            sec_non_loser_by_id[b_cand.id] = probed_cand
+
+                    # Allow primary joint groups to incorporate connected eligible one-sided
+                    # losers whose winner(s) belong to that group (or approved external blocks).
+                    if joint_groups and eligible_loser_by_id:
+                        for idx_grp, comp_ids in enumerate(joint_groups):
+                            comp_id_set = set(comp_ids)
+                            cand_losers = [
+                                lid
+                                for lid in eligible_loser_by_id
+                                if _loser_winners_compatible(
+                                    effective_winners_by_loser.get(lid),
+                                    comp_id_set,
+                                )
+                            ]
+                            if not cand_losers:
+                                continue
+                            prim_pool_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {
+                                cid: joint_candidates_by_id[cid] for cid in comp_ids
+                            }
+                            for lid in cand_losers:
+                                prim_pool_by_id[lid] = eligible_loser_by_id[lid]
+                            prim_nodes = sorted(
+                                prim_pool_by_id.keys(),
+                                key=lambda bid: _joint_sort_key(prim_pool_by_id[bid]),
+                            )
+                            prim_comps = _connected_components_by_joint_overlap(
+                                prim_nodes,
+                                {nid: prim_pool_by_id[nid][0].blk for nid in prim_nodes},
+                                pre_merged_ids=comp_ids,
+                            )
+                            anchor_id = comp_ids[0]
+                            anchor_comp = next(
+                                (c for c in prim_comps if anchor_id in c),
+                                list(comp_ids),
+                            )
+                            cand_loser_set = set(cand_losers)
+                            added_losers = [
+                                lid for lid in anchor_comp if lid in cand_loser_set
+                            ]
+                            if added_losers:
+                                for lid in added_losers:
+                                    joint_candidates_by_id[lid] = eligible_loser_by_id.pop(lid)
+                                    assigned_primary.add(lid)
+                                joint_groups[idx_grp] = anchor_comp
+
+                phase2_seed_ids = [
+                    eid for eid in phase2_seed_ids if eid not in assigned_primary
+                ]
+                if phase2_seed_ids:
+                    phase2_seed_set = set(phase2_seed_ids)
+                    sec_pool_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = {
+                        eid: joint_candidates_by_id[eid] for eid in phase2_seed_ids
+                    }
+                    sec_pool_by_id.update(sec_non_loser_by_id)
+                    non_loser_pool_ids = set(sec_pool_by_id.keys())
+                    active_sec_by_id: dict[str, tuple[_ProvisionalTypesetItem, str, str]] = dict(
+                        sec_pool_by_id
+                    )
+                    for lid, l_cand in eligible_loser_by_id.items():
+                        if _loser_winners_compatible(
+                            effective_winners_by_loser.get(lid),
+                            non_loser_pool_ids,
+                        ):
+                            active_sec_by_id[lid] = l_cand
+
+                    final_sec_comps: list[list[str]] = []
+                    while len(active_sec_by_id) >= 2:
+                        sec_node_ids = sorted(
+                            active_sec_by_id.keys(),
+                            key=lambda bid: _joint_sort_key(active_sec_by_id[bid]),
+                        )
+                        sec_comps = _connected_components_by_joint_overlap(
+                            sec_node_ids,
+                            {nid: active_sec_by_id[nid][0].blk for nid in sec_node_ids},
+                        )
+
+                        valid_comps: list[list[str]] = []
+                        invalid_loser_ids: set[str] = set()
+                        for comp_ids in sec_comps:
+                            comp_set = set(comp_ids)
+                            has_seed = len(comp_ids) >= 2 and any(
+                                cid in phase2_seed_set for cid in comp_ids
+                            )
+                            for cid in comp_ids:
+                                if cid in one_sided_loser_ids or (
+                                    cid in eligible_loser_by_id
+                                    and cid not in phase2_seed_set
+                                ):
+                                    w_ids = effective_winners_by_loser.get(cid, set())
+                                    if not has_seed or not _loser_winners_compatible(
+                                        w_ids, comp_set
+                                    ):
+                                        invalid_loser_ids.add(cid)
+                            if has_seed:
+                                valid_comps.append(comp_ids)
+
+                        if not invalid_loser_ids:
+                            final_sec_comps = valid_comps
+                            break
+                        for bad_lid in invalid_loser_ids:
+                            active_sec_by_id.pop(bad_lid, None)
+
+                    for comp_ids in final_sec_comps:
+                        for cid in comp_ids:
+                            if cid not in joint_candidates_by_id:
+                                joint_candidates_by_id[cid] = active_sec_by_id[cid]
+                        joint_groups.append(comp_ids)
+
+                if joint_groups:
+                    # Sort groups deterministically by their first member's geometry/id
+                    joint_groups.sort(
+                        key=lambda grp: _joint_sort_key(joint_candidates_by_id[grp[0]])
+                    )
+
+                    converged_protected_entries = list(protected_entries)
+                    approved_joint_member_ids: set[str] = set()
+                    removed_issue_ids: set[str] = set()
+                    issues_by_id_map = {iss.id: iss for iss in issues}
+
+                    def _mark_joint_rejection(
+                        target_grp_ids: Sequence[str],
+                        gate_reason: str,
+                        rejected_span: dict[str, Any] | None = None,
+                    ) -> None:
+                        grp_ids_list = list(target_grp_ids)
+                        for jbid in target_grp_ids:
+                            j_iss = issues_by_id_map.get(joint_candidates_by_id[jbid][2])
+                            if j_iss is not None:
+                                j_iss.details["joint_rescue_rejected_reason"] = gate_reason
+                                j_iss.details["joint_group_block_ids"] = grp_ids_list
+                                if rejected_span is not None:
+                                    j_iss.details["joint_rescue_rejected_span"] = dict(
+                                        rejected_span
+                                    )
+
+                    for grp_ids in joint_groups:
+                        grp_id_set = set(grp_ids)
+                        grp_items_orig = [joint_candidates_by_id[bid][0] for bid in grp_ids]
+                        grp_eval_prot_entries = [
+                            pe
+                            for pe in converged_protected_entries
+                            if pe.source_block_id not in grp_id_set
+                        ]
+                        grp_eval_prot_boxes = [pe.bbox for pe in grp_eval_prot_entries]
+                        external_approved_fit_boxes = [
+                            list(app_it.fit_bbox)
+                            for app_it in approved_typeset_items
+                            if app_it.blk.id not in grp_id_set
+                        ]
+                        joint_gid = f"joint-{p_idx}-{grp_ids[0]}"
+                        candidate_grp_items, gate_reason, rejected_span = (
+                            _evaluate_joint_rescue_group(
+                                src_page=src_page,
+                                joint_gid=joint_gid,
+                                grp_ids=grp_ids,
+                                grp_items_orig=grp_items_orig,
+                                grp_eval_prot_entries=grp_eval_prot_entries,
+                                external_approved_fit_boxes=external_approved_fit_boxes,
+                                try_refit_fn=lambda it, cb, fb_em, vs_em, mbs: _try_phase2_refit_with_rescue(
+                                    it,
+                                    cb,
+                                    fb_em,
+                                    vs_em,
+                                    mbs,
+                                    allow_non_large_b_rescue=True,
+                                ),
+                                reconcile_rescue_details_fn=_reconcile_rescue_details_after_trim,
+                            )
+                        )
+                        if gate_reason is not None or candidate_grp_items is None:
+                            _mark_joint_rejection(
+                                grp_ids,
+                                gate_reason or "refit_failed",
+                                rejected_span=rejected_span,
+                            )
+                            continue
+
+                        # Entire group approved: restore pre-Phase-2 block metadata and stage for drawing
+                        group_eval_protected_boxes_by_group[joint_gid] = grp_eval_prot_boxes
+                        approved_joint_member_ids.update(grp_id_set)
+                        for bid in grp_ids:
+                            removed_issue_ids.add(joint_candidates_by_id[bid][2])
+                            pre_state = pre_phase2_state_by_id.get(bid) or pre_typeset_state_by_id.get(bid)
+                            blk_obj = joint_candidates_by_id[bid][0].blk
+                            if pre_state is not None:
+                                blk_obj.status = pre_state[0]
+                                blk_obj.translation_provenance = pre_state[1]
+                                blk_obj.warnings = [
+                                    w
+                                    for w in pre_state[2]
+                                    if w not in TYPESETTING_ISSUE_CODES or w == "CONTROL_CHAR_DROPPED"
+                                ]
+                                blk_obj.fitted_font_size_pt = pre_state[3]
+                        for c_item in candidate_grp_items:
+                            c_item.blk.fitted_font_size_pt = c_item.fitted_size
+                            if c_item.dropped_ctrl_records:
+                                dropped_cps = [
+                                    rec["codepoint"] for rec in c_item.dropped_ctrl_records
+                                ]
+                                if "CONTROL_CHAR_DROPPED" not in c_item.blk.warnings:
+                                    c_item.blk.warnings.append("CONTROL_CHAR_DROPPED")
+                                issues.append(
+                                    ValidationIssue(
+                                        id=f"iss-{uuid.uuid4().hex[:10]}",
+                                        job_id=job_id,
+                                        document_id=document.id,
+                                        page_index=p_idx,
+                                        block_id=c_item.blk.id,
+                                        bbox=c_item.blk.bbox,
+                                        code="CONTROL_CHAR_DROPPED",
+                                        severity=IssueSeverity.WARNING,
+                                        message=(
+                                            f"空白に隣接する未マップ制御文字（{', '.join(dropped_cps)}）を除去して組版しました。"
+                                        ),
+                                        details={
+                                            "dropped_codepoints": dropped_cps,
+                                            "dropped_chars": c_item.dropped_ctrl_records,
+                                        },
+                                        fallback_applied=False,
+                                    )
+                                )
+                        approved_typeset_items.extend(candidate_grp_items)
+
+                    if approved_joint_member_ids:
+                        protected_entries = [
+                            pe
+                            for pe in protected_entries
+                            if pe.source_block_id not in approved_joint_member_ids
+                        ]
+                        issues = [iss for iss in issues if iss.id not in removed_issue_ids]
+
                 approved_ids = {it.blk.id for it in approved_typeset_items}
                 protected_boxes = [pe.bbox for pe in protected_entries]
 
@@ -7952,7 +10313,65 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 fallback_applied=False,
                             )
                         )
-                    if item.was_protected_trimmed:
+                    if item.heading_rescue_details is not None:
+                        if "HEADING_OVERFLOW_RESCUED" not in item.blk.warnings:
+                            item.blk.warnings.append("HEADING_OVERFLOW_RESCUED")
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=item.blk.id,
+                                bbox=item.blk.bbox,
+                                code="HEADING_OVERFLOW_RESCUED",
+                                severity=IssueSeverity.WARNING,
+                                message=(
+                                    "節見出しの枠内収容のため領域拡張または見出し専用フォント下限で組版しました。"
+                                ),
+                                details=dict(item.heading_rescue_details),
+                                fallback_applied=False,
+                            )
+                        )
+                    if item.paragraph_expand_details is not None:
+                        if "PARAGRAPH_OVERFLOW_EXPANDED" not in item.blk.warnings:
+                            item.blk.warnings.append("PARAGRAPH_OVERFLOW_EXPANDED")
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=item.blk.id,
+                                bbox=item.blk.bbox,
+                                code="PARAGRAPH_OVERFLOW_EXPANDED",
+                                severity=IssueSeverity.WARNING,
+                                message="本文段落の枠内収容のため下方向へ領域拡張して組版しました。",
+                                details=dict(item.paragraph_expand_details),
+                                fallback_applied=False,
+                            )
+                        )
+                    if item.paragraph_rescue_details is not None:
+                        if "PARAGRAPH_OVERFLOW_RESCUED" not in item.blk.warnings:
+                            item.blk.warnings.append("PARAGRAPH_OVERFLOW_RESCUED")
+                        issues.append(
+                            ValidationIssue(
+                                id=f"iss-{uuid.uuid4().hex[:10]}",
+                                job_id=job_id,
+                                document_id=document.id,
+                                page_index=p_idx,
+                                block_id=item.blk.id,
+                                bbox=item.blk.bbox,
+                                code="PARAGRAPH_OVERFLOW_RESCUED",
+                                severity=IssueSeverity.WARNING,
+                                message=(
+                                    "本文大段落の枠内収容のため行間圧縮または緩和フォント下限で組版しました。"
+                                ),
+                                details=dict(item.paragraph_rescue_details),
+                                fallback_applied=False,
+                            )
+                        )
+                    if item.was_protected_trimmed or item.joint_group_id is not None:
                         if "PROTECTED_OVERLAP_TRIMMED" not in item.blk.warnings:
                             item.blk.warnings.append("PROTECTED_OVERLAP_TRIMMED")
                         issues.append(
@@ -7976,33 +10395,20 @@ class NativePreservingAdapter(PdfEngineAdapter):
                 if approved_typeset_items:
                     # Redact ONLY the approved translated text bounding boxes while preserving 100% of images & vector line art
                     for item in approved_typeset_items:
-                        fit_bbox = item.fit_bbox
-                        rx0, ry0, rx1, ry1 = (
-                            float(fit_bbox[0]),
-                            float(fit_bbox[1]),
-                            float(fit_bbox[2]),
-                            float(fit_bbox[3]),
+                        item_prot_boxes = (
+                            group_eval_protected_boxes_by_group[item.joint_group_id]
+                            if item.joint_group_id is not None
+                            else protected_boxes
                         )
-                        # Ensure redaction rect never clips the border of any adjacent protected box
-                        # (top, bottom, left, right) so adjacent FALLBACK_ORIGINAL / PROTECTED_SKIP
-                        # glyphs are never erased by MuPDF's apply_redactions.
-                        for pb in protected_boxes:
-                            px0, py0, px1, py1 = float(pb[0]), float(pb[1]), float(pb[2]), float(pb[3])
-                            if min(rx1, px1) - max(rx0, px0) > 0:
-                                if py0 >= ry0 and py0 <= ry1 + 1.2 and py0 > (ry0 + ry1) / 2.0:
-                                    ry1 = min(ry1, py0 - 1.0)
-                                elif py1 <= ry1 and py1 >= ry0 - 1.2 and py1 < (ry0 + ry1) / 2.0:
-                                    ry0 = max(ry0, py1 + 1.0)
-                            if min(ry1, py1) - max(ry0, py0) > 0:
-                                if px0 >= rx0 and px0 <= rx1 + 1.2 and px0 > (rx0 + rx1) / 2.0:
-                                    rx1 = min(rx1, px0 - 1.0)
-                                elif px1 <= rx1 and px1 >= rx0 - 1.2 and px1 < (rx0 + rx1) / 2.0:
-                                    rx0 = max(rx0, px1 + 1.0)
-                        if rx1 > rx0 and ry1 > ry0:
+                        clamped_rect = _compute_clamped_redaction_rect(
+                            item.fit_bbox, item_prot_boxes
+                        )
+                        if clamped_rect is not None:
+                            rx0, ry0, rx1, ry1 = clamped_rect
                             if item.merged_member_blocks:
                                 safe_rects = _subtract_protected_boxes(
                                     [rx0, ry0, rx1, ry1],
-                                    protected_boxes,
+                                    item_prot_boxes,
                                     margin=1.0,
                                 )
                                 for sx0, sy0, sx1, sy1 in safe_rects:
@@ -8021,8 +10427,13 @@ class NativePreservingAdapter(PdfEngineAdapter):
 
                     # Clear any inline radical vinculum bar from the original English position
                     # and draw trim-band whiteout rects for outside-protected-box own spans,
-                    # subtracting all protected_boxes so adjacent protected glyphs/lines are never erased.
+                    # subtracting item_prot_boxes so adjacent protected glyphs/lines are never erased.
                     for item in approved_typeset_items:
+                        item_prot_boxes = (
+                            group_eval_protected_boxes_by_group[item.joint_group_id]
+                            if item.joint_group_id is not None
+                            else protected_boxes
+                        )
                         for mspan in item.active_math_spans:
                             if mspan.orig_overbar_bbox and len(mspan.orig_overbar_bbox) == 4:
                                 ox0, oy0, ox1, oy1 = (
@@ -8033,7 +10444,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 )
                                 white_rects = _subtract_protected_boxes(
                                     [ox0 - 0.5, oy0 - 1.0, ox1 + 0.5, oy1 + 1.0],
-                                    protected_boxes,
+                                    item_prot_boxes,
                                     margin=0.25,
                                 )
                                 for wx0, wy0, wx1, wy1 in white_rects:
@@ -8046,7 +10457,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                         for wr in item.trim_whiteout_rects:
                             final_white_rects = _subtract_protected_boxes(
                                 [float(wr[0]), float(wr[1]), float(wr[2]), float(wr[3])],
-                                protected_boxes,
+                                item_prot_boxes,
                                 margin=0.25,
                             )
                             for wx0, wy0, wx1, wy1 in final_white_rects:
@@ -8062,6 +10473,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                             Block,
                             float,
                             list[float],
+                            float,
                             float,
                             list[
                                 tuple[
@@ -8097,6 +10509,7 @@ class NativePreservingAdapter(PdfEngineAdapter):
                                 item.fitted_size,
                                 item.fit_bbox,
                                 item.first_baseline_em,
+                                item.line_height_factor,
                                 blk_plans,
                             )
                         )
@@ -8115,8 +10528,15 @@ class NativePreservingAdapter(PdfEngineAdapter):
                     ):
                         mpage.insert_font(fontname=symbol_font_tag, fontfile=str(symbol_font_path))
 
-                    for blk, fitted_size, fit_bbox, first_baseline_em, blk_plans in page_line_plans:
-                        line_height = fitted_size * 1.32
+                    for (
+                        blk,
+                        fitted_size,
+                        fit_bbox,
+                        first_baseline_em,
+                        item_lhf,
+                        blk_plans,
+                    ) in page_line_plans:
+                        line_height = fitted_size * item_lhf
                         cursor_y = fit_bbox[1] + fitted_size * first_baseline_em
                         base_x = float(fit_bbox[0])
                         for styled_runs, overbars in blk_plans:
@@ -8352,6 +10772,9 @@ TYPESETTING_ISSUE_CODES: frozenset[str] = frozenset(
         "OVERLAP_SEAM_SPLIT",
         "MERGED_FRAGMENT_RENDER",
         "CONTROL_CHAR_DROPPED",
+        "HEADING_OVERFLOW_RESCUED",
+        "PARAGRAPH_OVERFLOW_EXPANDED",
+        "PARAGRAPH_OVERFLOW_RESCUED",
     }
 )
 
@@ -8842,6 +11265,7 @@ def fit_japanese_text_in_bbox(
     *,
     symbol_font: pymupdf.Font | None = None,
     source_font_size: float | None = None,
+    line_height_factor: float = 1.32,
 ) -> tuple[float, list[str], bool]:
     """Find the largest font size in `[effective_min_font_size, initial_font_size]` (step 0.5pt)
     such that the wrapped text (including any superscript/hat/radical top ascent,
@@ -8882,7 +11306,7 @@ def fit_japanese_text_in_bbox(
         )
         if abs(sz - effective_min) <= 1e-6:
             min_size_lines = lines
-        line_h = sz * 1.32
+        line_h = sz * line_height_factor
         extra_bottom = 0.0
         if lines and inline_math_spans:
             _, _, _, _, last_bot_em = _build_styled_line_plan(

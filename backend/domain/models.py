@@ -359,7 +359,7 @@ class Block(BaseModel):
     )
     translation_provenance: str = Field(
         default="none",
-        description="'llm_inference' | 'cache_hit' | 'manual_edit' | 'reused_block' | 'protected_skip' | 'fallback_original' | 'none'",
+        description="'llm_inference' | 'shortened_regeneration' | 'cache_hit' | 'manual_edit' | 'reused_block' | 'protected_skip' | 'fallback_original' | 'none'",
     )
     translation_is_mock: bool = Field(
         default=False,

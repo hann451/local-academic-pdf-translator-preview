@@ -11,7 +11,9 @@ Handles:
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
+import logging
 import math
 import re
 import shutil
@@ -103,6 +105,7 @@ _TRANSIENT_BLOCK_WARNING_CODES: frozenset[str] = TYPESETTING_ISSUE_CODES | froze
         "ABNORMALLY_SHORT_TRANSLATION",
         "NUMERIC_VALUE_MISMATCH",
         "MATH_VARIABLE_MISSING",
+        "SHORTENED_REGENERATION_APPLIED",
     }
 )
 
@@ -216,6 +219,271 @@ def _resolve_block_llm_input(
         block.masked_source_text or block.source_text,
         PREPROCESSING_VERSION_RAW,
     )
+
+
+_SHORTEN_MAX_CANDIDATES_PER_JOB: int = 8
+_SHORTEN_MIN_LENGTH_RATIO: float = 0.5
+_SHORTEN_MAX_LENGTH_RATIO: float = 0.95
+_SHORTEN_UNCONDITIONAL_LEAK_PHRASES: tuple[str, ...] = (
+    "目標文字数",
+    "以下の制約",
+    "簡潔に翻訳",
+    "文字以内",
+    "元の訳文の約75%以下",
+    "重要な意味を落とさず",
+)
+_SHORTEN_INSTRUCTION_LEAK_PHRASES: tuple[str, ...] = (
+    "短縮",
+    "プレースホルダ",
+    "冗長表現",
+)
+_AXIS_UNIT_BRACKET_RE = re.compile(
+    r"[\[\(]\s*(?:dB|dBm|dBi|dBc|dBV|dBu|dBA|Hz|kHz|MHz|GHz|THz|ms|us|ns|ps|s|m|cm|mm|um|nm|km|V|mV|uV|kV|A|mA|uA|W|mW|kW|%|deg|rad|bps|kbps|Mbps|Gbps)\s*[\]\)]"
+)
+
+
+def _kana_kanji_ratio(text: str) -> tuple[int, float]:
+    """Return `(kana_kanji_count, ratio_excluding_placeholders_punct_and_ws)` for Japanese dominance check."""
+    cleaned = re.sub(r"\{v\d+\}|[\s、。．，・「」『』（）()\[\],.!?:;]+", "", text or "")
+    if not cleaned:
+        return 0, 0.0
+    ja_count = len(re.findall(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]", cleaned))
+    return ja_count, ja_count / len(cleaned)
+
+
+def _evaluate_shortened_translation(
+    *,
+    block: Block,
+    masked_src: str,
+    orig_translation: str,
+    candidate_text: str | None,
+    finish_reason: str | None,
+) -> tuple[bool, str | None]:
+    """Evaluate a shortened regeneration candidate and return `(accepted, rejection_reason)`."""
+    val_res = validate_translation_output(
+        source_text=block.source_text,
+        masked_source_text=masked_src,
+        translated_text=candidate_text,
+        protected_items=block.protected_items,
+        finish_reason=finish_reason,
+        unmasked_math_variables=block.unmasked_math_variables,
+    )
+    if not val_res.is_valid:
+        return False, "validation"
+    orig_s = (orig_translation or "").strip()
+    cand_s = (candidate_text or "").strip()
+    if not orig_s or not cand_s:
+        return False, "empty"
+    ratio = len(cand_s) / len(orig_s)
+    if ratio < _SHORTEN_MIN_LENGTH_RATIO - 1e-9 or ratio > _SHORTEN_MAX_LENGTH_RATIO + 1e-9:
+        return False, "ratio"
+    if any(phrase in cand_s for phrase in _SHORTEN_UNCONDITIONAL_LEAK_PHRASES):
+        return False, "leak"
+    src_s = block.source_text or ""
+    if any(
+        phrase in cand_s and phrase not in orig_s and phrase not in src_s
+        for phrase in _SHORTEN_INSTRUCTION_LEAK_PHRASES
+    ):
+        return False, "leak"
+    orig_ja_cnt, orig_ja_ratio = _kana_kanji_ratio(orig_s)
+    cand_ja_cnt, cand_ja_ratio = _kana_kanji_ratio(cand_s)
+    if cand_ja_cnt <= 0:
+        return False, "kana"
+    if orig_ja_cnt > 0 and cand_ja_ratio + 1e-9 < orig_ja_ratio:
+        return False, "kana"
+    return True, None
+
+
+def _is_shortened_translation_acceptable(
+    *,
+    block: Block,
+    masked_src: str,
+    orig_translation: str,
+    candidate_text: str | None,
+    finish_reason: str | None,
+) -> bool:
+    """Strictly validate a shortened regeneration candidate (items 1 & 6)."""
+    accepted, _ = _evaluate_shortened_translation(
+        block=block,
+        masked_src=masked_src,
+        orig_translation=orig_translation,
+        candidate_text=candidate_text,
+        finish_reason=finish_reason,
+    )
+    return accepted
+
+
+def _snapshot_blocks_for_typeset(blocks: list[Block]) -> dict[str, dict[str, Any]]:
+    """Capture mutable pre-typeset block fields (with deepcopied inline_math_spans)."""
+    return {
+        b.id: {
+            "status": b.status,
+            "warnings": list(b.warnings),
+            "fitted_font_size_pt": b.fitted_font_size_pt,
+            "translation_provenance": b.translation_provenance,
+            "inline_math_spans": copy.deepcopy(b.inline_math_spans),
+            "translation_text": b.translation_text,
+        }
+        for b in blocks
+    }
+
+
+def _restore_blocks_from_snapshot(
+    blocks: list[Block],
+    snapshot: dict[str, dict[str, Any]],
+) -> None:
+    """Restore mutable pre-typeset block fields from `snapshot`."""
+    for b in blocks:
+        snap = snapshot.get(b.id)
+        if snap is None:
+            continue
+        b.status = snap["status"]
+        b.warnings = list(snap["warnings"])
+        b.fitted_font_size_pt = snap["fitted_font_size_pt"]
+        b.translation_provenance = snap["translation_provenance"]
+        b.inline_math_spans = copy.deepcopy(snap["inline_math_spans"])
+        b.translation_text = snap["translation_text"]
+
+
+def _is_large_paragraph_block(blk: Block) -> bool:
+    """Return True when `blk` is a large paragraph bbox (width > 150pt and height > 30pt)."""
+    return (
+        len(blk.bbox) == 4
+        and (float(blk.bbox[2]) - float(blk.bbox[0])) > 150.0
+        and (float(blk.bbox[3]) - float(blk.bbox[1])) > 30.0
+    )
+
+
+def _is_harmless_fallback_block(blk: Block) -> bool:
+    """Deterministically identify harmless fallbacks (pure numbers/symbols or axis-label-like short text)."""
+    if (
+        _is_large_paragraph_block(blk)
+        or blk.semantic_category == "section_heading"
+        or blk.kind == BlockKind.HEADING
+    ):
+        return False
+    src = (blk.source_text or "").strip()
+    if not src:
+        return True
+    if not re.search(r"[A-Za-z\u3040-\u9fff]", src):
+        return True
+    words = src.split()
+    if len(src) <= 32 and len(words) <= 4:
+        if _AXIS_UNIT_BRACKET_RE.search(src):
+            return True
+        if (
+            len(src) <= 16
+            and len(words) <= 2
+            and re.fullmatch(r"[A-Za-z0-9_./+\-×*:%°℃\[\]\(\)\s]+", src)
+            and (
+                any(ch.isdigit() for ch in src)
+                or src.isupper()
+                or all((w[0].isupper() or not w[0].isalpha()) for w in words if w)
+            )
+        ):
+            return True
+    return False
+
+
+def _compute_fallback_breakdown(
+    blocks: list[Block],
+    issues: list[ValidationIssue],
+) -> dict[str, int]:
+    """Classify fallback blocks deterministically and count relaxed-font rescues for visual review."""
+    large_paragraph = 0
+    heading_or_fragment = 0
+    harmless = 0
+    other_small = 0
+
+    for blk in blocks:
+        if blk.status != BlockStatus.FALLBACK_ORIGINAL:
+            continue
+        if _is_large_paragraph_block(blk) and blk.semantic_category != "section_heading":
+            large_paragraph += 1
+        elif _is_harmless_fallback_block(blk):
+            harmless += 1
+        elif (
+            blk.semantic_category == "section_heading"
+            or blk.kind == BlockKind.HEADING
+            or blk.split_role is not None
+            or (
+                blk.semantic_category == "body"
+                and blk.kind == BlockKind.PARAGRAPH
+                and len(blk.bbox) == 4
+                and (
+                    (float(blk.bbox[2]) - float(blk.bbox[0])) > 60.0
+                    or len((blk.source_text or "").split()) >= 3
+                )
+            )
+        ):
+            heading_or_fragment += 1
+        else:
+            other_small += 1
+
+    review_keys: set[str] = set()
+    for iss in issues:
+        if iss.fallback_applied:
+            continue
+        is_relaxed = isinstance(iss.details, dict) and (
+            iss.details.get("relaxed_min_font_pt") is not None
+            or (
+                isinstance(iss.details.get("line_height_factor"), (int, float))
+                and float(iss.details["line_height_factor"]) < 1.32 - 1e-6
+            )
+        )
+        is_para_expanded = iss.code in (
+            "PARAGRAPH_OVERFLOW_EXPANDED",
+            "PARAGRAPH_OVERFLOW_RESCUED",
+        )
+        if is_relaxed or is_para_expanded:
+            review_keys.add(iss.block_id or iss.id)
+
+    total_fb = large_paragraph + heading_or_fragment + harmless + other_small
+    return {
+        "total_fallback_blocks": total_fb,
+        "large_paragraph": large_paragraph,
+        "heading_or_fragment": heading_or_fragment,
+        "harmless": harmless,
+        "other_small": other_small,
+        "actionable_fallback_blocks": large_paragraph + heading_or_fragment + other_small,
+        "visual_review_recommended_blocks": len(review_keys),
+    }
+
+
+def _extract_layout_regression_summary(
+    layout_regression_metrics: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract compact 4-metric summary fields from `layout_regression_metrics`."""
+    if not isinstance(layout_regression_metrics, dict):
+        return None
+    summary = layout_regression_metrics.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    return {
+        "total_pages_evaluated": int(
+            layout_regression_metrics.get("total_pages_evaluated", 0) or 0
+        ),
+        "flagged_page_count": int(summary.get("flagged_page_count", 0) or 0),
+        "flagged_pages": list(layout_regression_metrics.get("flagged_pages") or []),
+        "formula_count_mismatch_pages": list(
+            summary.get("formula_count_mismatch_pages") or []
+        ),
+        "min_numeric_preservation_ratio": summary.get("min_numeric_preservation_ratio"),
+        "min_body_masking_preservation_ratio": summary.get(
+            "min_body_masking_preservation_ratio"
+        ),
+        "total_column_order_inversions": int(
+            summary.get("total_column_order_inversions", 0) or 0
+        ),
+        "total_protected_misaligned": int(summary.get("total_protected_misaligned", 0) or 0),
+        "total_protected_overlaps": int(summary.get("total_protected_overlaps", 0) or 0),
+        "total_protected_order_inversions": int(
+            summary.get("total_protected_order_inversions", 0) or 0
+        ),
+        "total_protected_abnormal_gaps": int(
+            summary.get("total_protected_abnormal_gaps", 0) or 0
+        ),
+    }
 from backend.translation.validation.validator import (
     TRANSLATION_VALIDATION_ISSUE_CODES,
     validate_translation_output,
@@ -2821,6 +3089,8 @@ class JobManager:
                 self.db.save_blocks(doc.id, blocks)
 
             # Stage 8 & 9: Translation & Validation (skipped in roundtrip-only mode)
+            translator: TranslationAdapter | None = None
+            glossary_entries: list[GlossaryEntry] = []
             if not job.config.only_roundtrip_preservation and not skip_translation_stage:
                 if job.config.model_id:
                     _cat_lookup = self.model_registry.get_catalog().get_model(job.config.model_id)
@@ -2894,7 +3164,6 @@ class JobManager:
                     job.updated_at = utc_now_iso()
                 self.db.save_job(job)
 
-                glossary_entries: list[GlossaryEntry] = []
                 if job.config.glossary_id:
                     gl = self.db.get_glossary(job.config.glossary_id)
                     if gl:
@@ -3147,6 +3416,9 @@ class JobManager:
                     stage_detail=f"{label} ({done}/{total} ページ・P.{p_idx + 1})",
                 )
 
+            pre_typeset_snapshot = _snapshot_blocks_for_typeset(blocks)
+            pre_typeset_issues = list(issues)
+
             typeset_kwargs: dict[str, Any] = {
                 "document": doc,
                 "blocks": blocks,
@@ -3159,8 +3431,228 @@ class JobManager:
             }
             if isinstance(self.pdf_adapter, NativePreservingAdapter):
                 typeset_kwargs["progress_callback"] = _on_typeset_or_export
-            blocks, typeset_issues = self.pdf_adapter.typeset_and_export(**typeset_kwargs)
-            issues.extend(typeset_issues)
+            blocks, first_typeset_issues = self.pdf_adapter.typeset_and_export(**typeset_kwargs)
+            issues = list(pre_typeset_issues) + list(first_typeset_issues)
+            first_typeset_snapshot = _snapshot_blocks_for_typeset(blocks)
+            first_typeset_blocks = blocks
+
+            shortened_regeneration_calls = 0
+            shortened_regeneration_accepted = 0
+            shortened_regeneration_applied = 0
+            shortened_regeneration_errors = 0
+            shortened_regeneration_rejections: dict[str, int] = {}
+            if (
+                translator is not None
+                and not job.config.only_roundtrip_preservation
+                and not skip_translation_stage
+            ):
+                shorten_candidates = [
+                    b
+                    for b in blocks
+                    if b.id in pre_typeset_snapshot
+                    and pre_typeset_snapshot[b.id]["status"] == BlockStatus.TRANSLATED
+                    and pre_typeset_snapshot[b.id]["translation_text"]
+                    and b.manual_translation_text is None
+                    and (target_block_ids is None or b.id in target_block_ids)
+                    and b.status == BlockStatus.FALLBACK_ORIGINAL
+                    and "TYPESETTING_OVERFLOW_FALLBACK" in b.warnings
+                    and _is_large_paragraph_block(b)
+                    and b.semantic_category != "section_heading"
+                ]
+                shorten_candidates.sort(
+                    key=lambda b: (
+                        b.page_index,
+                        round(float(b.bbox[1]), 3),
+                        round(float(b.bbox[0]), 3),
+                        b.id,
+                    )
+                )
+                shorten_candidates = shorten_candidates[:_SHORTEN_MAX_CANDIDATES_PER_JOB]
+                if shorten_candidates:
+                    accepted_shortened: dict[str, str] = {}
+                    for cand_blk in shorten_candidates:
+                        if self._check_cancel_or_interrupt(job):
+                            return job
+                        orig_trans = str(pre_typeset_snapshot[cand_blk.id]["translation_text"])
+                        masked_src, _ = _resolve_block_llm_input(cand_blk, job.config)
+                        target_chars = max(10, int(len(orig_trans.strip()) * 0.75))
+                        shorten_ctx = (
+                            f"以下の制約で簡潔に翻訳してください: 目標文字数{target_chars}文字以内"
+                            f"（元の訳文の約75%以下）。数値・{{vN}}プレースホルダ・引用番号は保持し、"
+                            "重要な意味を落とさず簡潔にしてください。"
+                        )
+                        try:
+                            shortened_regeneration_calls += 1
+                            llm_api_calls_made += 1
+                            s_resp = translator.translate_segment(
+                                source_text=masked_src,
+                                source_lang=job.config.source_lang,
+                                target_lang=job.config.target_lang,
+                                form=job.config.form,
+                                context=shorten_ctx,
+                                history=None,
+                                glossary_entries=glossary_entries,
+                                context_budget_tokens=job.config.context_length,
+                            )
+                        except Exception as exc:
+                            shortened_regeneration_errors += 1
+                            logging.getLogger(__name__).warning(
+                                "Shortened regeneration LLM call failed for block %s: %s",
+                                cand_blk.id,
+                                exc,
+                            )
+                            continue
+                        shorten_ok, shorten_rej_reason = _evaluate_shortened_translation(
+                            block=cand_blk,
+                            masked_src=masked_src,
+                            orig_translation=orig_trans,
+                            candidate_text=s_resp.translated_text,
+                            finish_reason=s_resp.finish_reason,
+                        )
+                        if shorten_ok:
+                            accepted_shortened[cand_blk.id] = s_resp.translated_text.strip()
+                        else:
+                            rej_key = shorten_rej_reason or "unknown"
+                            shortened_regeneration_rejections[rej_key] = (
+                                shortened_regeneration_rejections.get(rej_key, 0) + 1
+                            )
+
+                    shortened_regeneration_accepted = len(accepted_shortened)
+                    if accepted_shortened:
+                        if self._check_cancel_or_interrupt(job):
+                            return job
+                        _restore_blocks_from_snapshot(blocks, pre_typeset_snapshot)
+                        for b in blocks:
+                            if b.id in accepted_shortened:
+                                b.translation_text = accepted_shortened[b.id]
+
+                        retry_mono = (
+                            work_dir / f"{doc.id}.ja.shorten_retry.pdf"
+                            if work_mono is not None
+                            else None
+                        )
+                        retry_dual = (
+                            work_dir / f"{doc.id}.dual.shorten_retry.pdf"
+                            if work_dual is not None
+                            else None
+                        )
+                        tracker.update(
+                            "typesetting",
+                            current=0,
+                            total=max(1, len(page_indices)),
+                            processed_pages=0,
+                            stage_detail="Stage 10: 短縮再組版を開始中",
+                            force_save=True,
+                        )
+
+                        def _on_shorten_typeset(stage: str, done: int, total: int, p_idx: int) -> None:
+                            label = (
+                                "Stage 12: 短縮再組版 見開き対訳PDF出力中"
+                                if stage == "exporting"
+                                else "Stage 10: 短縮再組版中"
+                            )
+                            tracker.update(
+                                stage,
+                                current=done,
+                                total=total,
+                                current_page=p_idx + 1,
+                                processed_pages=done,
+                                stage_detail=f"{label} ({done}/{total} ページ・P.{p_idx + 1})",
+                            )
+
+                        retry_kwargs: dict[str, Any] = {
+                            "document": doc,
+                            "blocks": blocks,
+                            "page_indices": page_indices,
+                            "mono_output_path": retry_mono,
+                            "dual_output_path": retry_dual,
+                            "job_id": job.id,
+                            "job_config": job.config,
+                            "manual_regions": manual_regions,
+                        }
+                        if isinstance(self.pdf_adapter, NativePreservingAdapter):
+                            retry_kwargs["progress_callback"] = _on_shorten_typeset
+
+                        retry_succeeded = False
+                        retry_typeset_issues: list[ValidationIssue] = []
+                        retry_blocks: list[Block] = []
+                        try:
+                            retry_blocks, retry_typeset_issues = self.pdf_adapter.typeset_and_export(
+                                **retry_kwargs
+                            )
+                            regressed_to_fallback = any(
+                                b.id in first_typeset_snapshot
+                                and first_typeset_snapshot[b.id]["status"]
+                                in (BlockStatus.TRANSLATED, BlockStatus.MANUALLY_EDITED)
+                                and b.status == BlockStatus.FALLBACK_ORIGINAL
+                                for b in retry_blocks
+                            )
+                            if regressed_to_fallback:
+                                blocks = first_typeset_blocks
+                                _restore_blocks_from_snapshot(blocks, first_typeset_snapshot)
+                                issues = list(pre_typeset_issues) + list(first_typeset_issues)
+                            else:
+                                if retry_mono is not None and retry_mono.exists() and work_mono is not None:
+                                    retry_mono.replace(work_mono)
+                                if retry_dual is not None and retry_dual.exists() and work_dual is not None:
+                                    retry_dual.replace(work_dual)
+                                blocks = retry_blocks
+                                retry_succeeded = True
+                        except Exception as exc:
+                            logging.getLogger(__name__).warning(
+                                "Shortened regeneration retry typesetting failed, restoring first pass: %s",
+                                exc,
+                            )
+                            blocks = first_typeset_blocks
+                            _restore_blocks_from_snapshot(blocks, first_typeset_snapshot)
+                            issues = list(pre_typeset_issues) + list(first_typeset_issues)
+                        finally:
+                            if retry_mono is not None and retry_mono.exists():
+                                retry_mono.unlink(missing_ok=True)
+                            if retry_dual is not None and retry_dual.exists():
+                                retry_dual.unlink(missing_ok=True)
+
+                        if retry_succeeded:
+                            retry_issues_list = list(retry_typeset_issues)
+                            for b in blocks:
+                                if b.id not in accepted_shortened:
+                                    continue
+                                if b.status == BlockStatus.FALLBACK_ORIGINAL:
+                                    b.translation_text = pre_typeset_snapshot[b.id]["translation_text"]
+                                else:
+                                    shortened_regeneration_applied += 1
+                                    b.translation_provenance = "shortened_regeneration"
+                                    if "SHORTENED_REGENERATION_APPLIED" not in b.warnings:
+                                        b.warnings.append("SHORTENED_REGENERATION_APPLIED")
+                                    retry_issues_list.append(
+                                        ValidationIssue(
+                                            id=f"iss-{uuid.uuid4().hex[:10]}",
+                                            job_id=job.id,
+                                            document_id=doc.id,
+                                            page_index=b.page_index,
+                                            block_id=b.id,
+                                            bbox=b.bbox,
+                                            code="SHORTENED_REGENERATION_APPLIED",
+                                            severity=IssueSeverity.WARNING,
+                                            message=(
+                                                "枠内収容のため短縮再生成した訳文を適用して再組版しました。"
+                                            ),
+                                            details={
+                                                "orig_chars": len(
+                                                    str(
+                                                        pre_typeset_snapshot[b.id]["translation_text"]
+                                                        or ""
+                                                    ).strip()
+                                                ),
+                                                "shortened_chars": len(
+                                                    (b.translation_text or "").strip()
+                                                ),
+                                            },
+                                            fallback_applied=False,
+                                        )
+                                    )
+                            issues = list(pre_typeset_issues) + retry_issues_list
+
             self.db.save_blocks(doc.id, blocks)
 
             # Stage 11: Verify visual preservation of protected formulas and figures
@@ -3374,6 +3866,11 @@ class JobManager:
                 ),
                 "reused_from_previous_provenance": reused_from_previous_provenance,
                 "resumed": bool(resume or (job.eta_calibration or {}).get("was_resumed")),
+                "shortened_regeneration_calls": shortened_regeneration_calls,
+                "shortened_regeneration_accepted": shortened_regeneration_accepted,
+                "shortened_regeneration_applied": shortened_regeneration_applied,
+                "shortened_regeneration_errors": shortened_regeneration_errors,
+                "shortened_regeneration_rejections": shortened_regeneration_rejections,
             }
             if active_reg_for_verify is not None and not job.is_mock_run:
                 try:
@@ -3440,6 +3937,11 @@ class JobManager:
                 dual_pdf_path=dual_for_metrics if (dual_for_metrics and dual_for_metrics.exists()) else None,
                 progress_callback=_on_layout_metric_page,
             )
+            fallback_breakdown = _compute_fallback_breakdown(blocks, issues)
+            layout_summary = _extract_layout_regression_summary(layout_regression_metrics)
+            job.execution_provenance["fallback_breakdown"] = fallback_breakdown
+            if layout_summary is not None:
+                job.execution_provenance["layout_summary"] = layout_summary
             report_path = final_dir / f"{doc.id}.report.json"
             report_payload = {
                 "job_id": job.id,
@@ -3461,10 +3963,12 @@ class JobManager:
                 ),
                 "protected_blocks": protected_skip_blocks,
                 "fallback_original_blocks": fallback_original_blocks,
+                "fallback_breakdown": fallback_breakdown,
                 "validation_issues_count": len(issues),
                 "validation_issues": [i.model_dump() for i in issues],
                 "visual_preservation_reports": visual_reports,
                 "layout_regression_metrics": layout_regression_metrics,
+                "layout_summary": layout_summary,
             }
             report_path.write_text(
                 json.dumps(report_payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -3714,6 +4218,20 @@ class JobManager:
                         if should_fallback:
                             blk.status = BlockStatus.FALLBACK_ORIGINAL
                             block_scopes.add("typesetting")
+                    if (
+                        blk.status == BlockStatus.TRANSLATED
+                        and blk.translation_provenance == "shortened_regeneration"
+                    ):
+                        for old_iss in existing_issues:
+                            if (
+                                old_iss.block_id == blk.id
+                                and old_iss.code == "SHORTENED_REGENERATION_APPLIED"
+                                and _issue_matches_block(old_iss, blk)
+                            ):
+                                if "SHORTENED_REGENERATION_APPLIED" not in blk.warnings:
+                                    blk.warnings.append("SHORTENED_REGENERATION_APPLIED")
+                                issues.append(old_iss)
+                                break
 
             next_rev = job.retypeset_revision + 1
             staging_dir = (
@@ -3949,6 +4467,12 @@ class JobManager:
                 dual_pdf_path=staging_dual if (staging_dual and staging_dual.exists()) else None,
                 progress_callback=_on_rt_layout_page,
             )
+            fallback_breakdown = _compute_fallback_breakdown(working_blocks, issues)
+            layout_summary = _extract_layout_regression_summary(layout_regression_metrics)
+            prov["fallback_breakdown"] = fallback_breakdown
+            if layout_summary is not None:
+                prov["layout_summary"] = layout_summary
+            job.execution_provenance = prov
             report_payload = {
                 "job_id": job.id,
                 "document_id": doc.id,
@@ -3976,10 +4500,12 @@ class JobManager:
                 "fallback_original_blocks": sum(
                     1 for b in working_blocks if b.status == BlockStatus.FALLBACK_ORIGINAL
                 ),
+                "fallback_breakdown": fallback_breakdown,
                 "validation_issues_count": len(issues),
                 "validation_issues": [i.model_dump() for i in issues],
                 "visual_preservation_reports": visual_reports,
                 "layout_regression_metrics": layout_regression_metrics,
+                "layout_summary": layout_summary,
             }
             staging_report.write_text(
                 json.dumps(report_payload, ensure_ascii=False, indent=2), encoding="utf-8"

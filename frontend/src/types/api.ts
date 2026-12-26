@@ -323,6 +323,30 @@ export interface AppliedBlockRevisionInfo {
   status: BlockStatus;
 }
 
+export interface FallbackBreakdown {
+  total_fallback_blocks: number;
+  large_paragraph: number;
+  heading_or_fragment: number;
+  harmless: number;
+  other_small: number;
+  actionable_fallback_blocks: number;
+  visual_review_recommended_blocks?: number;
+}
+
+export interface LayoutRegressionSummary {
+  total_pages_evaluated?: number;
+  flagged_page_count?: number;
+  flagged_pages?: number[];
+  formula_count_mismatch_pages?: number[];
+  min_numeric_preservation_ratio?: number | null;
+  min_body_masking_preservation_ratio?: number | null;
+  total_column_order_inversions?: number;
+  total_protected_misaligned?: number;
+  total_protected_overlaps?: number;
+  total_protected_order_inversions?: number;
+  total_protected_abnormal_gaps?: number;
+}
+
 export interface ExecutionProvenance {
   adapter_name?: string;
   engine_process?: string;
@@ -345,6 +369,13 @@ export interface ExecutionProvenance {
   fallback_original_blocks?: number;
   last_retypeset_revision?: number;
   last_retypeset_llm_calls_made?: number;
+  shortened_regeneration_calls?: number;
+  shortened_regeneration_accepted?: number;
+  shortened_regeneration_applied?: number;
+  shortened_regeneration_errors?: number;
+  shortened_regeneration_rejections?: Record<string, number>;
+  fallback_breakdown?: FallbackBreakdown;
+  layout_summary?: LayoutRegressionSummary;
 }
 
 export interface Job {

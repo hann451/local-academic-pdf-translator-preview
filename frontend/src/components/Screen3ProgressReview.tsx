@@ -1025,6 +1025,42 @@ export const Screen3ProgressReview: React.FC<Screen3Props> = ({
                 {job.execution_provenance.fallback_original_blocks ?? 0}（LLM呼出し{" "}
                 {job.execution_provenance.llm_api_calls_made ?? 0}回）
               </div>
+              {job.execution_provenance.fallback_breakdown && (
+                <div data-testid="job-fallback-breakdown">
+                  原文保持内訳: 本文大段落{" "}
+                  {job.execution_provenance.fallback_breakdown.large_paragraph} / 見出し・断片{" "}
+                  {job.execution_provenance.fallback_breakdown.heading_or_fragment} / 無害(数値等){" "}
+                  {job.execution_provenance.fallback_breakdown.harmless} / その他小ブロック{" "}
+                  {job.execution_provenance.fallback_breakdown.other_small}
+                  {(job.execution_provenance.fallback_breakdown.visual_review_recommended_blocks ?? 0) > 0 &&
+                    ` / フォント緩和の目視確認推奨 ${job.execution_provenance.fallback_breakdown.visual_review_recommended_blocks}件`}
+                </div>
+              )}
+              {job.execution_provenance.layout_summary && (
+                <div data-testid="job-layout-summary">
+                  目視確認推奨ページ数:{" "}
+                  {job.execution_provenance.layout_summary.flagged_page_count ?? 0}ページ
+                  {job.execution_provenance.layout_summary.flagged_pages &&
+                    job.execution_provenance.layout_summary.flagged_pages.length > 0 &&
+                    `（P.${job.execution_provenance.layout_summary.flagged_pages.join(", P.")}）`}
+                  {" / "}数式数差分{" "}
+                  {job.execution_provenance.layout_summary.formula_count_mismatch_pages?.length ?? 0}
+                  ページ / 数値保持最小{" "}
+                  {job.execution_provenance.layout_summary.min_numeric_preservation_ratio != null
+                    ? `${Math.round(
+                        job.execution_provenance.layout_summary.min_numeric_preservation_ratio * 100
+                      )}%`
+                    : "-"}
+                  {" / "}カラム順逆転{" "}
+                  {job.execution_provenance.layout_summary.total_column_order_inversions ?? 0}
+                  件 / 保護整列異常{" "}
+                  {(job.execution_provenance.layout_summary.total_protected_misaligned ?? 0) +
+                    (job.execution_provenance.layout_summary.total_protected_overlaps ?? 0) +
+                    (job.execution_provenance.layout_summary.total_protected_order_inversions ?? 0) +
+                    (job.execution_provenance.layout_summary.total_protected_abnormal_gaps ?? 0)}
+                  件
+                </div>
+              )}
             </div>
           )}
 
